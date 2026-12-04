@@ -2,10 +2,15 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/spf13/cobra"
 
 	"rigcontrol/internal/localapi"
 	"rigcontrol/internal/peerapi"
@@ -41,7 +46,35 @@ func dialNode(opts *Options) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &node{hc: localapi.Dial(cfg)}, nil
+	hc := localapi.Dial(cfg)
+	if tr, ok := hc.Transport.(*http.Transport); ok && tr.DialContext != nil {
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dial(ctx, network, addr)
+			if err != nil && ctx.Err() == nil {
+				return nil, &pipeDialError{err}
+			}
+			return c, err
+		}
+	}
+	return &node{hc: hc}, nil
+}
+
+// pipeDialError marks a failure to connect to the local node's control pipe
+// (as opposed to a request that reached the node and then failed or timed out).
+type pipeDialError struct{ err error }
+
+func (e *pipeDialError) Error() string { return "control pipe: " + e.err.Error() }
+func (e *pipeDialError) Unwrap() error { return e.err }
+
+// warn prints a non-fatal problem on stderr: plain text, or under --json one
+// {"warning":{"code","message"}} line.
+func warn(cmd *cobra.Command, opts *Options, code, msg string) {
+	if opts.JSON {
+		_ = json.NewEncoder(cmd.ErrOrStderr()).Encode(map[string]errorBody{"warning": {Code: code, Message: msg}})
+		return
+	}
+	fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+msg)
 }
 
 func (n *node) close() { n.hc.CloseIdleConnections() }
@@ -85,9 +118,15 @@ func mapErr(err error, target string) error {
 	}
 	var pe *peerapi.Error
 	if !errors.As(err, &pe) {
-		var ue *url.Error
-		if errors.As(err, &ue) || errors.Is(err, context.DeadlineExceeded) {
+		var pd *pipeDialError
+		if errors.As(err, &pd) {
 			return fail(ExitError, "node_down", nodeDownMsg)
+		}
+		// The request reached the node (or was cut short): a deadline or
+		// transport failure on a call about a machine means it did not answer.
+		var ue *url.Error
+		if target != "" && (errors.As(err, &ue) || errors.Is(err, context.DeadlineExceeded)) {
+			return fail(ExitUnreachable, localapi.CodeUnreachable, target+" is unreachable: no answer in time")
 		}
 		return fail(ExitError, "error", err.Error())
 	}

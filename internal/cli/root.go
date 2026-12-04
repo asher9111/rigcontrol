@@ -56,7 +56,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
 		code := exitCodeFor(err)
-		if asJSON, _ := root.PersistentFlags().GetBool("json"); asJSON {
+		if wantsJSON(root, args) {
 			_ = json.NewEncoder(stderr).Encode(errorDoc(err, code))
 		} else {
 			io.WriteString(stderr, "error: "+err.Error()+"\n")
@@ -90,4 +90,21 @@ func errorDoc(err error, exit int) map[string]errorBody {
 		}
 	}
 	return map[string]errorBody{"error": {Code: code, Message: err.Error()}}
+}
+
+// wantsJSON reports whether errors should be JSON: the parsed --json flag, or
+// (when parsing itself failed) a --json argument.
+func wantsJSON(root *cobra.Command, args []string) bool {
+	if v, _ := root.PersistentFlags().GetBool("json"); v {
+		return true
+	}
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" || a == "--json=true" {
+			return true
+		}
+	}
+	return false
 }

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -27,7 +26,7 @@ type diskRow struct {
 }
 
 // disksTimeout bounds each machine's answer.
-const disksTimeout = 15 * time.Second
+var disksTimeout = 15 * time.Second
 
 func newDisksCmd(opts *Options) *cobra.Command {
 	return &cobra.Command{
@@ -76,7 +75,7 @@ func newDisksCmd(opts *Options) *cobra.Command {
 					if len(args) == 1 {
 						return err
 					}
-					fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+err.Error())
+					warn(cmd, opts, errorDoc(err, ExitError)["error"].Code, err.Error())
 					if firstErr == nil {
 						firstErr = err
 					}

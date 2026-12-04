@@ -146,7 +146,7 @@ func newGroupCmd(opts *Options) *cobra.Command {
 			}
 			fmt.Fprintf(out, "joined the group of %s\n", args[0])
 			if w, ok := res["warning"].(string); ok {
-				fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+w)
+				warn(cmd, opts, "warning", w)
 			}
 			return nil
 		}),

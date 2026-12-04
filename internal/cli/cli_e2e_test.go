@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"rigcontrol/internal/cli"
 	"rigcontrol/internal/testenv"
 )
 
@@ -392,5 +393,57 @@ func TestCLI_JSONErrorShape(t *testing.T) {
 	mustJSON(t, errs, &e)
 	if code != 3 || e.Error.Code != "unreachable" {
 		t.Fatalf("unreachable doc: %d %s", code, errs)
+	}
+}
+
+func TestCLI_TimeoutIsUnreachableNotNodeDown(t *testing.T) {
+	ns := testenv.Group(t, "rig", "work")
+	defer cli.SetDisksTimeout(time.Nanosecond)()
+	_, errs, code := ns[0].RC("--json", "disks", "work")
+	var e struct {
+		Error struct{ Code, Message string } `json:"error"`
+	}
+	mustJSON(t, errs, &e)
+	if code != 3 || e.Error.Code != "unreachable" || !strings.Contains(e.Error.Message, "work") || strings.Contains(e.Error.Message, "isn't running") {
+		t.Fatalf("code %d: %s", code, errs)
+	}
+	// all machines timing out: exit 3, still unreachable
+	_, errs, code = ns[0].RC("--json", "disks")
+	if code != 3 || strings.Contains(errs, "node_down") {
+		t.Fatalf("all: %d %s", code, errs)
+	}
+}
+
+func TestCLI_JSONStderrAlwaysJSON(t *testing.T) {
+	ns := testenv.Group(t, "rig", "work")
+	// Every machine times out: each failure is a warning line, exit 3.
+	defer cli.SetDisksTimeout(time.Nanosecond)()
+	out, errs, code := ns[0].RC("--json", "disks")
+	if code != 3 || strings.TrimSpace(out) != "" {
+		t.Fatalf("code %d out %q %s", code, out, errs)
+	}
+	lines := strings.Split(strings.TrimSpace(errs), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatalf("expected a warning on stderr")
+	}
+	for _, l := range lines {
+		var w struct {
+			Warning *struct{ Code, Message string } `json:"warning"`
+			Error   *struct{ Code, Message string } `json:"error"`
+		}
+		mustJSON(t, l, &w)
+		if w.Warning == nil && w.Error == nil {
+			t.Fatalf("neither warning nor error: %s", l)
+		}
+	}
+	for _, args := range [][]string{{"--json", "nosuchcmd"}, {"nosuchcmd", "--json"}, {"--json", "--nosuchflag"}} {
+		_, errs, code = ns[0].RC(args...)
+		var e struct {
+			Error struct{ Code, Message string } `json:"error"`
+		}
+		mustJSON(t, errs, &e)
+		if code != 2 || e.Error.Code != "usage" {
+			t.Fatalf("%v: %d %s", args, code, errs)
+		}
 	}
 }
