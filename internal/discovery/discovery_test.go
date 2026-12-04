@@ -171,10 +171,10 @@ func TestRun_LoopbackQueryAnswered(t *testing.T) {
 	}
 }
 
-func TestRun_IgnoresGarbageAndAnnouncesToTargets(t *testing.T) {
+func TestRun_SurvivesOversizedAndGarbage(t *testing.T) {
 	ca, _ := identity.NewCA("g")
-	b := newNode(t, ca, "beta")
-	pb := freePort(t)
+	a, b := newNode(t, ca, "alpha"), newNode(t, ca, "beta")
+	pa, pb := freePort(t), freePort(t)
 	sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +182,10 @@ func TestRun_IgnoresGarbageAndAnnouncesToTargets(t *testing.T) {
 	defer sink.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go Run(ctx, Options{Port: pb, Interval: time.Hour, Targets: []string{sink.LocalAddr().String()}, Self: b.self, Key: b.id.Key, CACert: ca.Cert})
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{Port: pb, Interval: time.Hour, Targets: []string{sink.LocalAddr().String()}, Self: b.self, Key: b.id.Key, CACert: ca.Cert})
+	}()
 
 	buf := make([]byte, 2048)
 	sink.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -199,7 +202,82 @@ func TestRun_IgnoresGarbageAndAnnouncesToTargets(t *testing.T) {
 	c.Write(make([]byte, 5000))
 	c.Close()
 	time.Sleep(100 * time.Millisecond)
+
+	found, err := Query(ctx, Options{Port: pa, Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
+		Self: a.self, Key: a.id.Key, CACert: ca.Cert}, 500*time.Millisecond)
+	if err != nil || len(found) != 1 {
+		t.Fatalf("Run died after garbage: %v %v", found, err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned early: %v", err)
+	default:
+	}
 	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not stop")
+	}
+}
+
+func TestRun_NoReplyToNonMemberOrDisallowedSource(t *testing.T) {
+	ca, _ := identity.NewCA("g")
+	b := newNode(t, ca, "beta")
+	out := newNode(t, nil, "stranger")
+	member := newNode(t, ca, "alpha")
+	pb := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go Run(ctx, Options{Port: pb, Interval: time.Hour, Targets: []string{"127.0.0.1:1"}, Self: b.self, Key: b.id.Key, CACert: ca.Cert})
+	time.Sleep(200 * time.Millisecond)
+
+	ask := func(n node, allow func(net.IP) bool) int {
+		f, _ := Query(ctx, Options{Port: 0, Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
+			Self: n.self, Key: n.id.Key, CACert: ca.Cert, Allow: allow}, 400*time.Millisecond)
+		return len(f)
+	}
+	if got := ask(out, nil); got != 0 {
+		t.Fatalf("replied to non-member: %d", got)
+	}
+	if got := ask(member, func(net.IP) bool { return false }); got != 0 {
+		t.Fatalf("querier accepted disallowed source: %d", got)
+	}
+	if got := ask(member, nil); got != 1 {
+		t.Fatalf("member query: %d", got)
+	}
+}
+
+func TestVerify_NameAndPortBound(t *testing.T) {
+	ca, _ := identity.NewCA("g")
+	n := newNode(t, ca, "rig")
+	now := time.Now()
+	b := n.beacon(now)
+	b.Name = "other"
+	if _, err := Verify(Sign(b, n.id.Key), ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
+		t.Fatalf("name: %v", err)
+	}
+	b = n.beacon(now)
+	b.Port = 0
+	if _, err := Verify(Sign(b, n.id.Key), ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
+		t.Fatalf("port: %v", err)
+	}
+}
+
+func TestBucket(t *testing.T) {
+	b := &bucket{tokens: replyRate, last: time.Now()}
+	ok := 0
+	for i := 0; i < 100; i++ {
+		if b.take() {
+			ok++
+		}
+	}
+	if ok < replyRate || ok > replyRate+5 {
+		t.Fatalf("burst allowed %d", ok)
+	}
 }
 
 func TestDefaultTargets(t *testing.T) {

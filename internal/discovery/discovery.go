@@ -9,14 +9,19 @@ package discovery
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"rigcontrol/internal/identity"
+	"rigcontrol/internal/netguard"
 )
 
 // Beacon kinds.
@@ -29,6 +34,8 @@ const (
 	maxPacket   = 1400
 	maxSkew     = 5 * time.Minute
 	defaultIntv = 30 * time.Second
+	maxFound    = 256
+	replyRate   = 20 // replies per second, also the burst
 )
 
 var (
@@ -46,6 +53,8 @@ type Beacon struct {
 	Port        int
 	Time        time.Time
 	Cert        []byte
+	// Nonce is chosen by a querier and echoed in the signed reply.
+	Nonce string `json:",omitempty"`
 }
 
 // Packet is the datagram: a Beacon and its signature.
@@ -79,6 +88,9 @@ func Verify(p Packet, caCert *x509.Certificate, revoked map[string]bool, now tim
 	if !ok || len(pub) != ed25519.PublicKeySize {
 		return Beacon{}, ErrBadSig
 	}
+	if !strings.EqualFold(b.Name, cert.Subject.CommonName) || b.Port < 1 || b.Port > 65535 {
+		return Beacon{}, ErrBadSig
+	}
 	if b.Fingerprint != identity.Fingerprint(pub) || !ed25519.Verify(pub, signedBytes(b), p.Sig) {
 		return Beacon{}, ErrBadSig
 	}
@@ -99,13 +111,50 @@ type Options struct {
 	// Self returns this node's signed announce packet (fresh Time).
 	Self func() Packet
 	// Key signs query packets (Self().Beacon with Kind "query").
-	Key      ed25519.PrivateKey
-	CACert   *x509.Certificate
-	Revoked  func() map[string]bool // optional
+	Key     ed25519.PrivateKey
+	CACert  *x509.Certificate
+	Revoked func() map[string]bool // optional
+	// Allow filters packet sources; default netguard.Allowed (private,
+	// loopback, link-local).
+	Allow func(net.IP) bool
+	// OnBeacon is called for validly signed beacons from allowed sources.
+	// from and Beacon.Port are unauthenticated hints; identity is the
+	// fingerprint (and certificate).
 	OnBeacon func(b Beacon, from net.IP, member bool)
 }
 
-// Found is a beacon returned by Query.
+func (o Options) allow(ip net.IP) bool {
+	if o.Allow != nil {
+		return o.Allow(ip)
+	}
+	return netguard.Allowed(ip, nil)
+}
+
+// bucket is a simple global token bucket.
+type bucket struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+}
+
+func (b *bucket) take() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	b.tokens += now.Sub(b.last).Seconds() * replyRate
+	b.last = now
+	if b.tokens > replyRate {
+		b.tokens = replyRate
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Found is a beacon returned by Query. From and Beacon.Port are
+// unauthenticated hints; identity is the fingerprint.
 type Found struct {
 	Beacon Beacon
 	From   net.IP
@@ -165,10 +214,19 @@ func DefaultTargets(port int) []string {
 	return out
 }
 
-func (o Options) queryPacket() Packet {
+func (o Options) queryPacket(nonce string) Packet {
 	b := o.Self().Beacon
 	b.Kind = KindQuery
 	b.Time = time.Now()
+	b.Nonce = nonce
+	return Sign(b, o.Key)
+}
+
+func (o Options) replyPacket(nonce string) Packet {
+	b := o.Self().Beacon
+	b.Kind = KindAnnounce
+	b.Time = time.Now()
+	b.Nonce = nonce
 	return Sign(b, o.Key)
 }
 
@@ -212,14 +270,15 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	defer conn.Close()
 	go func() { <-ctx.Done(); conn.Close() }()
 
-	targets := o.targets()
 	go func() {
 		t := time.NewTicker(o.Interval)
 		defer t.Stop()
-		send(conn, o.Self(), targets)
+		send(conn, o.Self(), o.targets())
 		for {
 			select {
 			case <-ctx.Done():
@@ -230,18 +289,19 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
-	buf := make([]byte, 2048)
+	limiter := &bucket{tokens: replyRate, last: time.Now()}
+	selfFP := o.Self().Beacon.Fingerprint
+	buf := make([]byte, 65536)
 	for {
 		n, from, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
-			}
-			return err
+			continue // e.g. WSAEMSGSIZE on an oversized datagram
+		}
+		if !o.allow(from.IP) {
+			continue
 		}
 		p, ok := decode(buf[:n])
 		if !ok {
@@ -251,14 +311,15 @@ func Run(ctx context.Context, o Options) error {
 		if verr != nil && !errors.Is(verr, ErrNotMember) {
 			continue
 		}
-		if b.Fingerprint == o.Self().Beacon.Fingerprint {
+		if b.Fingerprint == selfFP {
 			continue
 		}
+		member := verr == nil
 		if o.OnBeacon != nil {
-			o.OnBeacon(b, from.IP, verr == nil)
+			o.OnBeacon(b, from.IP, member)
 		}
-		if b.Kind == KindQuery {
-			send(conn, o.Self(), []string{from.String()})
+		if b.Kind == KindQuery && member && limiter.take() {
+			send(conn, o.replyPacket(b.Nonce), []string{from.String()})
 		}
 	}
 }
@@ -271,7 +332,10 @@ func Query(ctx context.Context, o Options, wait time.Duration) ([]Found, error) 
 		return nil, err
 	}
 	defer conn.Close()
-	send(conn, o.queryPacket(), o.targets())
+	nb := make([]byte, 16)
+	_, _ = rand.Read(nb)
+	nonce := hex.EncodeToString(nb)
+	send(conn, o.queryPacket(nonce), o.targets())
 
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -280,11 +344,17 @@ func Query(ctx context.Context, o Options, wait time.Duration) ([]Found, error) 
 	self := o.Self().Beacon.Fingerprint
 	var res []Found
 	seen := map[string]bool{}
-	buf := make([]byte, 2048)
+	buf := make([]byte, 65536)
 	for {
 		n, from, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			return res, nil
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return res, nil
+			}
+			continue
+		}
+		if !o.allow(from.IP) {
+			continue
 		}
 		p, ok := decode(buf[:n])
 		if !ok {
@@ -294,10 +364,13 @@ func Query(ctx context.Context, o Options, wait time.Duration) ([]Found, error) 
 		if verr != nil && !errors.Is(verr, ErrNotMember) {
 			continue
 		}
-		if b.Fingerprint == self || seen[b.Fingerprint] {
+		if b.Nonce != nonce || b.Fingerprint == self || seen[b.Fingerprint] {
 			continue
 		}
 		seen[b.Fingerprint] = true
 		res = append(res, Found{Beacon: b, From: from.IP, Member: verr == nil})
+		if len(res) >= maxFound {
+			return res, nil
+		}
 	}
 }
