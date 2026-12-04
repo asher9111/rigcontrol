@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,50 @@ func TestMergeEnv(t *testing.T) {
 	want := []string{"A=1", "B=2", "PATH=over", "C=3", "=C:=D:\\"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("mergeEnv = %q, want %q", got, want)
+	}
+}
+
+func pids(ps []procEntry) []uint32 {
+	var out []uint32
+	for _, p := range ps {
+		out = append(out, p.pid)
+	}
+	return out
+}
+
+func TestDescendants_MultiLevel(t *testing.T) {
+	procs := []procEntry{
+		{pid: 40, ppid: 30, created: 400}, // great-grandchild listed before its parent
+		{pid: 10, ppid: 1, created: 100},  // root
+		{pid: 20, ppid: 10, created: 200},
+		{pid: 21, ppid: 10, created: 210},
+		{pid: 30, ppid: 20, created: 300},
+		{pid: 50, ppid: 2, created: 500},  // unrelated
+		{pid: 10, ppid: 10, created: 100}, // self-parent loop must not matter
+	}
+	got := pids(descendants(procs, 10, 100))
+	want := []uint32{20, 21, 30, 40} // parents before children
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("descendants = %v, want %v", got, want)
+	}
+	if got := descendants(procs, 99, 0); len(got) != 0 {
+		t.Fatalf("descendants of a childless PID = %v", got)
+	}
+}
+
+func TestDescendants_SkipsReusedPIDs(t *testing.T) {
+	procs := []procEntry{
+		{pid: 10, ppid: 1, created: 100},  // root
+		{pid: 11, ppid: 10, created: 90},  // older than root: its real parent was an earlier PID 10
+		{pid: 12, ppid: 11, created: 150}, // child of the impostor: not ours either
+		{pid: 13, ppid: 10, created: 100}, // same tick as root: accepted
+		{pid: 14, ppid: 13, created: 99},  // older than its named parent 13: reused PID, rejected
+		{pid: 15, ppid: 13, created: 130},
+	}
+	got := pids(descendants(procs, 10, 100))
+	want := []uint32{13, 15}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("descendants = %v, want %v", got, want)
 	}
 }
 

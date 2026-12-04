@@ -317,3 +317,59 @@ func TestStartUser_WaitDelay(t *testing.T) {
 		t.Fatalf("Wait took %v with a grandchild holding the pipe", d)
 	}
 }
+
+// When the job can't hold the child (cross-session on the real rig), Kill
+// walks the process tree instead.
+func TestStartUser_TreeKillFallback(t *testing.T) {
+	old := assignToJob
+	assignToJob = func(windows.Handle, windows.Handle) error { return windows.ERROR_ACCESS_DENIED }
+	t.Cleanup(func() { assignToJob = old })
+
+	p, _, _ := startCurrentUser(t, "cmd", "/c", "ping -n 30 127.0.0.1 >nul")
+	up := p.(*userProc)
+	if !up.treeKillFallback || up.job != 0 {
+		t.Fatalf("treeKillFallback = %v, job = %v; want fallback without a job", up.treeKillFallback, up.job)
+	}
+
+	// Wait for cmd to start ping, then find it the way Kill does.
+	var kids []procEntry
+	for deadline := time.Now().Add(5 * time.Second); len(kids) == 0 && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+		created, err := creationTime(up.process)
+		if err != nil {
+			t.Fatal(err)
+		}
+		procs, err := snapshotProcesses()
+		if err != nil {
+			t.Fatal(err)
+		}
+		kids = descendants(procs, uint32(up.pid), created)
+	}
+	if len(kids) == 0 {
+		t.Fatal("cmd never started a child")
+	}
+	var handles []windows.Handle
+	for _, k := range kids {
+		h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, k.pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(h)
+		handles = append(handles, h)
+	}
+
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := p.Wait(); code != 1 {
+		t.Fatalf("exit code = %d, want 1 (killed)", code)
+	}
+	for i, h := range handles {
+		if ev, _ := windows.WaitForSingleObject(h, 5000); ev != windows.WAIT_OBJECT_0 {
+			t.Fatalf("descendant %d still running after Kill", kids[i].pid)
+		}
+	}
+	if err := p.Kill(); err != nil {
+		t.Fatalf("second Kill (everything already gone) = %v, want nil", err)
+	}
+}

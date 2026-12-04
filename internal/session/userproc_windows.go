@@ -18,6 +18,9 @@ import (
 // process exits (grandchildren may hold them open); like exec.Cmd.WaitDelay.
 var waitDelay = 5 * time.Second
 
+// assignToJob is injectable so tests can exercise the tree-kill fallback.
+var assignToJob = windows.AssignProcessToJobObject
+
 func (wts) StartUser(spec UserSpec) (UserProcess, error) {
 	tok, app, env, err := userLaunch(spec.Argv, spec.Cwd, spec.Env)
 	if err != nil {
@@ -55,15 +58,17 @@ func (wts) StartUser(spec UserSpec) (UserProcess, error) {
 
 	p := &userProc{pid: int(pi.ProcessId), process: pi.Process, copied: make(chan struct{})}
 	// The job lets Kill end the whole tree. Without KILL_ON_JOB_CLOSE:
-	// closing it leaves deliberate survivors running. If the process can't
-	// be put in a job, Kill falls back to ending the process alone.
+	// closing it leaves deliberate survivors running. A job must be in the
+	// same session as its processes, so assigning a user-session child to
+	// our session-0 job can fail; Kill then walks the process tree instead.
 	if job, err := windows.CreateJobObject(nil, nil); err == nil {
-		if windows.AssignProcessToJobObject(job, pi.Process) == nil {
+		if assignToJob(job, pi.Process) == nil {
 			p.job = job
 		} else {
 			windows.CloseHandle(job)
 		}
 	}
+	p.treeKillFallback = p.job == 0
 	_, err = windows.ResumeThread(pi.Thread)
 	windows.CloseHandle(pi.Thread)
 	if err != nil {
@@ -146,8 +151,11 @@ type userProc struct {
 	pid     int
 	process windows.Handle
 	job     windows.Handle // 0: not in a job
-	gates   [2]*gate
-	copied  chan struct{} // closed when both output copiers are done
+	// treeKillFallback is set when the process is not in a job; Kill then
+	// walks the process tree (killTree).
+	treeKillFallback bool
+	gates            [2]*gate
+	copied           chan struct{} // closed when both output copiers are done
 
 	waitOnce sync.Once
 	code     int
@@ -191,10 +199,10 @@ func (p *userProc) Kill() error {
 	if p.closed {
 		return errClosed
 	}
-	if p.job != 0 {
-		return windows.TerminateJobObject(p.job, 1)
+	if p.treeKillFallback {
+		return killTree(p.process, p.pid)
 	}
-	return windows.TerminateProcess(p.process, 1)
+	return windows.TerminateJobObject(p.job, 1)
 }
 
 func (p *userProc) Close() {
