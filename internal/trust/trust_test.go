@@ -3,6 +3,8 @@ package trust
 import (
 	"crypto/ed25519"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -366,5 +368,89 @@ func TestConcurrentUse(t *testing.T) {
 	wg.Wait()
 	if holder.Revocations().Version != 9 {
 		t.Fatalf("version %d", holder.Revocations().Version)
+	}
+}
+
+func TestAcceptCAKey_RejectsSplicedKey(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	_, other, _ := ed25519.GenerateKey(nil)
+	spliced := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+	copy(spliced, other.Seed())
+	copy(spliced[32:], holder.CACert().PublicKey.(ed25519.PublicKey))
+	if err := joiner.AcceptCAKey(spliced); err == nil {
+		t.Fatal("spliced key accepted")
+	}
+	if joiner.IsCAHolder() {
+		t.Fatal("state changed on failure")
+	}
+}
+
+func TestLoad_RejectsMismatchedCAKey(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Load(dir, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	other := load(t, "o")
+	if err := other.CreateGroup("x", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.key"), encodeKey(other.caKeyForTest()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir, "h"); err == nil {
+		t.Fatal("Load accepted ca.key that does not match ca.crt")
+	}
+}
+
+func TestAcceptMembership_RefusesListRollback(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	stale := holder.Revocations() // v1
+	rl, err := holder.Revoke("deadbeef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := joiner.ApplyRevocations(rl); err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := holder.SignJoiner(pubOf(joiner), "j")
+	if err := joiner.AcceptMembership(cert, holder.CACert(), stale); err == nil {
+		t.Fatal("stale join response rolled back the revocation list")
+	}
+	if got := joiner.Revocations(); got.Version != 2 || len(got.Fingerprints) != 1 {
+		t.Fatalf("list changed: %+v", got)
+	}
+}
+
+func TestLoad_MissingRevocationsFailsClosed(t *testing.T) {
+	for _, holderRole := range []bool{true, false} {
+		hdir, jdir := t.TempDir(), t.TempDir()
+		holder, _ := Load(hdir, "h")
+		joiner, _ := Load(jdir, "j")
+		if err := holder.CreateGroup("home", false); err != nil {
+			t.Fatal(err)
+		}
+		join(t, holder, joiner)
+		dir := jdir
+		if holderRole {
+			dir = hdir
+		}
+		if err := os.Remove(filepath.Join(dir, "revocations.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(dir, "x"); err == nil {
+			t.Fatalf("Load succeeded without revocations.json (holder=%v)", holderRole)
+		}
 	}
 }

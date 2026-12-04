@@ -119,6 +119,11 @@ func Load(dir, name string) (*State, error) {
 	default:
 		return nil, err
 	}
+	if s.ca.Key != nil {
+		if err := checkCAKey(s.ca.Key, s.ca.Cert); err != nil {
+			return nil, err
+		}
+	}
 	data, err := os.ReadFile(filepath.Join(dir, revocationsFile))
 	switch {
 	case err == nil:
@@ -131,10 +136,9 @@ func Load(dir, name string) (*State, error) {
 		}
 		s.rl = rl.clone()
 	case errors.Is(err, os.ErrNotExist):
-		if s.ca.Key != nil {
-			s.rl = RevocationList{Version: 1, Fingerprints: []string{}}
-			s.rl.Sign(s.ca.Key)
-		}
+		// Fail closed: treating a lost list as empty would trust revoked
+		// machines again (or make a holder mint a list peers would ignore).
+		return nil, fmt.Errorf("trust: %s is missing although the machine is in a group", revocationsFile)
 	default:
 		return nil, err
 	}
@@ -258,6 +262,9 @@ func (s *State) AcceptMembership(memberCert, caCert *x509.Certificate, rl Revoca
 	}
 	ca := &identity.CA{Cert: caCert}
 	if s.ca != nil && s.ca.Cert.Equal(caCert) {
+		if rl.Version < s.rl.Version {
+			return fmt.Errorf("trust: refusing to roll back revocation list from version %d to %d", s.rl.Version, rl.Version)
+		}
 		ca.Key = s.ca.Key
 	}
 	rl = rl.clone()
@@ -276,12 +283,8 @@ func (s *State) AcceptCAKey(key ed25519.PrivateKey) error {
 	if s.ca == nil {
 		return identity.ErrNotMember
 	}
-	if len(key) != ed25519.PrivateKeySize {
-		return errors.New("trust: invalid CA key")
-	}
-	pub, ok := s.ca.Cert.PublicKey.(ed25519.PublicKey)
-	if !ok || !pub.Equal(key.Public()) {
-		return errors.New("trust: CA key does not match the group CA certificate")
+	if err := checkCAKey(key, s.ca.Cert); err != nil {
+		return err
 	}
 	if err := writeAtomic(filepath.Join(s.dir, "ca.key"), encodeKey(key), 0o600); err != nil {
 		return err
@@ -365,18 +368,21 @@ func verifyMember(cert, caCert *x509.Certificate, revoked map[string]bool) error
 // persist writes the full state for ca/cert/rl. The identity cert is written
 // last so a crash never leaves a member cert without its CA. Caller holds s.mu.
 func (s *State) persist(ca *identity.CA, cert *x509.Certificate, rl RevocationList) error {
+	// The list goes first: a crash must never leave ca.crt without a list
+	// (Load fails closed on that). A crash between files leaves a mismatched
+	// set that Load also rejects.
+	if err := writeAtomic(filepath.Join(s.dir, revocationsFile), encodeRL(rl), 0o644); err != nil {
+		return err
+	}
+	if err := writeAtomic(filepath.Join(s.dir, "ca.crt"), encodeCert(ca.Cert), 0o644); err != nil {
+		return err
+	}
 	keyPath := filepath.Join(s.dir, "ca.key")
 	if ca.Key != nil {
 		if err := writeAtomic(keyPath, encodeKey(ca.Key), 0o600); err != nil {
 			return err
 		}
 	} else if err := os.Remove(keyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := writeAtomic(filepath.Join(s.dir, "ca.crt"), encodeCert(ca.Cert), 0o644); err != nil {
-		return err
-	}
-	if err := writeAtomic(filepath.Join(s.dir, revocationsFile), encodeRL(rl), 0o644); err != nil {
 		return err
 	}
 	return writeAtomic(filepath.Join(s.dir, "identity.crt"), encodeCert(cert), 0o644)
@@ -432,5 +438,20 @@ func writeAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	ok = true
+	return nil
+}
+
+// checkCAKey verifies key is a well-formed Ed25519 key whose public half,
+// derived from its seed, is the CA certificate's key. ed25519.PrivateKey.Public
+// only returns the trailing bytes, so a spliced key would pass a naive compare.
+func checkCAKey(key ed25519.PrivateKey, caCert *x509.Certificate) error {
+	pub, ok := caCert.PublicKey.(ed25519.PublicKey)
+	if !ok || len(key) != ed25519.PrivateKeySize {
+		return errors.New("trust: invalid CA key")
+	}
+	derived := ed25519.NewKeyFromSeed(key.Seed())
+	if !derived.Equal(key) || !pub.Equal(derived.Public()) {
+		return errors.New("trust: CA key does not match the group CA certificate")
+	}
 	return nil
 }
