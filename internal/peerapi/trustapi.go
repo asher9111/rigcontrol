@@ -61,8 +61,9 @@ type pairFinishResp struct {
 }
 
 type revocationsPushResp struct {
-	Applied bool `json:"applied"`
-	Version int  `json:"version"`
+	Applied bool   `json:"applied"` // the receiver's list changed
+	Result  string `json:"result"`  // trust.RevocationUpdate as text
+	Version int    `json:"version"` // the receiver's version afterwards
 }
 
 // leafFingerprint returns the fingerprint of the Ed25519 leaf certificate the
@@ -309,12 +310,22 @@ func (s *Server) handlePushRevocations(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 		return
 	}
-	applied, err := s.Trust.ApplyRevocations(rl)
+	res, err := s.Trust.ApplyRevocations(rl)
 	if err != nil {
 		WriteError(w, http.StatusInternalServerError, CodeInternal, err.Error())
 		return
 	}
-	WriteJSON(w, http.StatusOK, revocationsPushResp{Applied: applied, Version: s.Trust.Revocations().Version})
+	noteAudit(r, "result", res.String())
+	if res == trust.RevocationsMerged && s.Peers != nil {
+		// The merged list is new to everyone, the pusher included; spread it
+		// without holding up this reply. Gossip bounds each push.
+		go Gossip(context.Background(), s.Trust, s.Peers.All())
+	}
+	WriteJSON(w, http.StatusOK, revocationsPushResp{
+		Applied: res == trust.RevocationsAdopted || res == trust.RevocationsMerged,
+		Result:  res.String(),
+		Version: s.Trust.Revocations().Version,
+	})
 }
 
 // Revocations fetches the peer's current revocation list.
@@ -324,30 +335,42 @@ func (c *Client) Revocations(ctx context.Context) (trust.RevocationList, error) 
 	return rl, err
 }
 
-// PushRevocations offers rl to the peer, which adopts it if it is newer. It
-// reports whether the peer's list changed.
+// PushRevocations offers rl to the peer, which folds it into its own list
+// (see trust.State.ApplyRevocations). It reports whether the peer's list
+// changed.
 func (c *Client) PushRevocations(ctx context.Context, rl trust.RevocationList) (bool, error) {
 	var out revocationsPushResp
 	err := c.Do(ctx, http.MethodPost, "/v1/trust/revocations", rl, &out)
 	return out.Applied, err
 }
 
-// SyncRevocations compares the peer's revocation version with ours and pulls
-// its list when it is newer. Call it on contact with a peer.
-func SyncRevocations(ctx context.Context, st *trust.State, c *Client) error {
+// SyncRevocations runs on contact with a peer: when its revocation version
+// differs from ours (higher or lower — two CA holders can diverge), it pulls
+// the peer's list and folds it in with ApplyRevocations, then pushes our list
+// back if the peer is now behind. It returns what happened locally; on
+// trust.RevocationsMerged the caller should Gossip the new list to all peers.
+func SyncRevocations(ctx context.Context, st *trust.State, c *Client) (trust.RevocationUpdate, error) {
 	info, err := c.Info(ctx)
 	if err != nil {
-		return err
+		return trust.RevocationsUnchanged, err
 	}
-	if info.RevocationVersion <= st.Revocations().Version {
-		return nil
+	if info.RevocationVersion == st.Revocations().Version {
+		return trust.RevocationsUnchanged, nil
 	}
 	rl, err := c.Revocations(ctx)
 	if err != nil {
-		return err
+		return trust.RevocationsUnchanged, err
 	}
-	_, err = st.ApplyRevocations(rl)
-	return err
+	res, err := st.ApplyRevocations(rl)
+	if err != nil {
+		return res, err
+	}
+	if mine := st.Revocations(); mine.Version > rl.Version {
+		if _, err := c.PushRevocations(ctx, mine); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
 }
 
 // Gossip pushes this machine's revocation list to every peer with a known

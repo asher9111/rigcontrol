@@ -411,15 +411,15 @@ func TestSyncRevocations_PullsNewerIgnoresStale(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := peerapi.SyncRevocations(ctx(t), b.Trust, b.Client(a)); err != nil {
-		t.Fatal(err)
+	if res, err := peerapi.SyncRevocations(ctx(t), b.Trust, b.Client(a)); err != nil || res != trust.RevocationsAdopted {
+		t.Fatalf("sync: %v %v", res, err)
 	}
 	if got := b.Trust.Revocations(); got.Version != v2.Version {
 		t.Fatalf("beta version %d after sync", got.Version)
 	}
-	// Syncing against an older peer changes nothing.
-	if err := peerapi.SyncRevocations(ctx(t), b.Trust, b.Client(a)); err != nil {
-		t.Fatal(err)
+	// Syncing with a peer at the same version changes nothing.
+	if res, err := peerapi.SyncRevocations(ctx(t), b.Trust, b.Client(a)); err != nil || res != trust.RevocationsUnchanged {
+		t.Fatalf("second sync: %v %v", res, err)
 	}
 
 	// A stale push is a no-op, not an error.
@@ -514,6 +514,112 @@ func TestPairingAndPromote_AuditedWithoutSecrets(t *testing.T) {
 		if strings.Contains(string(raw), secret) {
 			t.Errorf("audit log contains a secret %q", secret)
 		}
+	}
+}
+
+// promoteTo makes "to" a second CA holder.
+func promoteTo(t *testing.T, from, to *peertest.Node) {
+	t.Helper()
+	if err := peerapi.Promote(ctx(t), from.Trust, peerOf(to)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fps(rl trust.RevocationList) string { return strings.Join(rl.Fingerprints, ",") }
+
+// A holder syncing with a peer at a LOWER version that carries a fingerprint
+// the holder lacks still pulls it, merges both and pushes the union back.
+func TestSyncRevocations_HolderDetectsDivergence(t *testing.T) {
+	g := peertest.NewGroup(t, "alpha", "beta")
+	a, b := g[0], g[1]
+	promoteTo(t, a, b)
+	if _, err := a.Trust.Revoke("aaaa"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Trust.Revoke("cccc"); err != nil { // alpha v3
+		t.Fatal(err)
+	}
+	if _, err := b.Trust.Revoke("bbbb"); err != nil { // beta v2, diverged
+		t.Fatal(err)
+	}
+
+	res, err := peerapi.SyncRevocations(ctx(t), a.Trust, a.Client(b))
+	if err != nil || res != trust.RevocationsMerged {
+		t.Fatalf("sync: %v %v", res, err)
+	}
+	for _, n := range []*peertest.Node{a, b} {
+		if r := n.Trust.Revocations(); r.Version != 4 || fps(r) != "aaaa,bbbb,cccc" {
+			t.Fatalf("%s list %+v", n.Name, r)
+		}
+	}
+}
+
+// A non-holder never adopts a newer list that drops one of its revocations.
+func TestSyncRevocations_NonHolderIgnoresNonSuperset(t *testing.T) {
+	g := peertest.NewGroup(t, "alpha", "beta", "gamma")
+	a, b, c := g[0], g[1], g[2]
+	promoteTo(t, a, b)
+	v2, err := a.Trust.Revoke("aaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Trust.ApplyRevocations(v2); err != nil {
+		t.Fatal(err)
+	}
+	// beta never saw alpha's v2 and moves ahead on its own fork.
+	if _, err := b.Trust.Revoke("bbbb"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Trust.Revoke("dddd"); err != nil { // beta v3 {bbbb,dddd}
+		t.Fatal(err)
+	}
+	res, err := peerapi.SyncRevocations(ctx(t), c.Trust, c.Client(b))
+	if err != nil || res != trust.RevocationsDiverged {
+		t.Fatalf("sync: %v %v", res, err)
+	}
+	if r := c.Trust.Revocations(); r.Version != 2 || fps(r) != "aaaa" {
+		t.Fatalf("gamma list %+v", r)
+	}
+}
+
+// A holder that merges a pushed list gossips the union to the peers it knows.
+func TestPushRevocations_HolderMergesAndGossips(t *testing.T) {
+	g := peertest.NewGroup(t, "alpha", "beta", "gamma")
+	a, b, c := g[0], g[1], g[2]
+	promoteTo(t, a, b)
+	reg, err := peers.Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(peerOf(c)); err != nil {
+		t.Fatal(err)
+	}
+	b.Server.Peers = reg
+	av2, _ := a.Trust.Revoke("aaaa")
+	if _, err := b.Trust.Revoke("bbbb"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Trust.ApplyRevocations(av2); err != nil { // gamma follows alpha's fork
+		t.Fatal(err)
+	}
+
+	applied, err := a.Client(b).PushRevocations(ctx(t), av2)
+	if err != nil || !applied {
+		t.Fatalf("push: %v %v", applied, err)
+	}
+	if r := b.Trust.Revocations(); r.Version != 3 || fps(r) != "aaaa,bbbb" {
+		t.Fatalf("beta list %+v", r)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		r := c.Trust.Revocations()
+		if r.Version == 3 && fps(r) == "aaaa,bbbb" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gamma never received the merged list: %+v", r)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -205,19 +206,19 @@ func TestApplyRevocations_RejectsOlderOrForged(t *testing.T) {
 	if _, err := a.ApplyRevocations(forged); err == nil {
 		t.Fatal("forged list accepted")
 	}
-	changed, err := a.ApplyRevocations(v2)
-	if err != nil || !changed {
-		t.Fatalf("valid newer list: changed=%v err=%v", changed, err)
+	got, err := a.ApplyRevocations(v2)
+	if err != nil || got != RevocationsAdopted {
+		t.Fatalf("valid newer list: %v err=%v", got, err)
 	}
 	if err := a.VerifyPeer(b.Identity().Cert); !errors.Is(err, identity.ErrRevoked) {
 		t.Fatalf("a should reject revoked b: %v", err)
 	}
 	// Lists that are not newer are a no-op (gossip delivers them routinely).
-	if changed, err := a.ApplyRevocations(v1); err != nil || changed {
-		t.Fatalf("older list: changed=%v err=%v", changed, err)
+	if got, err := a.ApplyRevocations(v1); err != nil || got != RevocationsUnchanged {
+		t.Fatalf("older list: %v err=%v", got, err)
 	}
-	if changed, err := a.ApplyRevocations(v2); err != nil || changed {
-		t.Fatalf("same-version list: changed=%v err=%v", changed, err)
+	if got, err := a.ApplyRevocations(v2); err != nil || got != RevocationsUnchanged {
+		t.Fatalf("same-version list: %v err=%v", got, err)
 	}
 	if got := a.Revocations(); got.Version != 2 || len(got.Fingerprints) != 1 {
 		t.Fatalf("list changed: %+v", got)
@@ -227,6 +228,117 @@ func TestApplyRevocations_RejectsOlderOrForged(t *testing.T) {
 	forgedOld.Fingerprints = []string{a.Fingerprint()}
 	if _, err := a.ApplyRevocations(forgedOld); err == nil {
 		t.Fatal("forged older list not reported")
+	}
+}
+
+func fpsOf(rl RevocationList) string { return strings.Join(rl.Fingerprints, ",") }
+
+// Two CA holders revoking independently produce divergent lists; a holder
+// that sees the other list merges both and signs the union as max+1, and the
+// merged list supersedes both forks everywhere.
+func TestApplyRevocations_HolderMergesDivergentLists(t *testing.T) {
+	h, p, m := load(t, "h"), load(t, "p"), load(t, "m")
+	if err := h.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, h, p)
+	join(t, h, m)
+	if err := p.AcceptCAKey(h.caKeyForTest()); err != nil {
+		t.Fatal(err)
+	}
+	hv2, _ := h.Revoke("aaaa")
+	if _, err := h.Revoke("cccc"); err != nil { // h at v3 {aaaa,cccc}
+		t.Fatal(err)
+	}
+	pv2, _ := p.Revoke("bbbb") // p at v2 {bbbb}
+	if got, err := m.ApplyRevocations(hv2); err != nil || got != RevocationsAdopted {
+		t.Fatalf("m adopts h v2: %v %v", got, err)
+	}
+
+	// h receives p's lower-version fork with a fingerprint h lacks.
+	got, err := h.ApplyRevocations(pv2)
+	if err != nil || got != RevocationsMerged {
+		t.Fatalf("h merge: %v %v", got, err)
+	}
+	merged := h.Revocations()
+	if merged.Version != 4 || fpsOf(merged) != "aaaa,bbbb,cccc" {
+		t.Fatalf("merged list %+v", merged)
+	}
+	if err := merged.Verify(h.CACert()); err != nil {
+		t.Fatal(err)
+	}
+	// A non-holder and the other holder take the superset as is.
+	if got, err := m.ApplyRevocations(merged); err != nil || got != RevocationsAdopted {
+		t.Fatalf("m adopts merged: %v %v", got, err)
+	}
+	if got, err := p.ApplyRevocations(merged); err != nil || got != RevocationsAdopted {
+		t.Fatalf("p adopts merged: %v %v", got, err)
+	}
+	for _, s := range []*State{m, p} {
+		if r := s.Revocations(); r.Version != 4 || fpsOf(r) != "aaaa,bbbb,cccc" {
+			t.Fatalf("list %+v", r)
+		}
+	}
+	// Re-delivering an old fork changes nothing.
+	if got, err := p.ApplyRevocations(pv2); err != nil || got != RevocationsUnchanged {
+		t.Fatalf("old fork: %v %v", got, err)
+	}
+}
+
+// A holder receiving a newer list that lacks some of its fingerprints keeps
+// them and re-signs its list above the received version.
+func TestApplyRevocations_HolderResignsNewerSubset(t *testing.T) {
+	h, m := load(t, "h"), load(t, "m")
+	if err := h.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, h, m)
+	if _, err := h.Revoke("aaaa"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Revoke("bbbb"); err != nil { // v3 {aaaa,bbbb}
+		t.Fatal(err)
+	}
+	newer := RevocationList{Version: 7, Fingerprints: []string{"aaaa"}}
+	newer.Sign(h.caKeyForTest())
+	got, err := h.ApplyRevocations(newer)
+	if err != nil || got != RevocationsMerged {
+		t.Fatalf("%v %v", got, err)
+	}
+	if r := h.Revocations(); r.Version != 8 || fpsOf(r) != "aaaa,bbbb" {
+		t.Fatalf("list %+v", r)
+	}
+	// Same content at a higher version is simply adopted.
+	same := RevocationList{Version: 10, Fingerprints: []string{"bbbb", "aaaa"}}
+	same.Sign(h.caKeyForTest())
+	if got, err := h.ApplyRevocations(same); err != nil || got != RevocationsAdopted {
+		t.Fatalf("%v %v", got, err)
+	}
+	if r := h.Revocations(); r.Version != 10 {
+		t.Fatalf("list %+v", r)
+	}
+}
+
+// Non-holders never drop a revocation: a newer list that is not a superset of
+// theirs is ignored (a holder merge will follow).
+func TestApplyRevocations_NonHolderRefusesNewerNonSuperset(t *testing.T) {
+	h, m := load(t, "h"), load(t, "m")
+	if err := h.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, h, m)
+	v2, _ := h.Revoke("aaaa")
+	if _, err := m.ApplyRevocations(v2); err != nil {
+		t.Fatal(err)
+	}
+	other := RevocationList{Version: 9, Fingerprints: []string{"bbbb"}}
+	other.Sign(h.caKeyForTest())
+	got, err := m.ApplyRevocations(other)
+	if err != nil || got != RevocationsDiverged {
+		t.Fatalf("%v %v", got, err)
+	}
+	if r := m.Revocations(); r.Version != 2 || fpsOf(r) != "aaaa" {
+		t.Fatalf("list changed: %+v", r)
 	}
 }
 

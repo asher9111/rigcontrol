@@ -329,28 +329,98 @@ func (s *State) Revoke(fp string) (RevocationList, error) {
 	return next.clone(), nil
 }
 
-// ApplyRevocations adopts rl if it is correctly signed and newer than the
-// current list, reporting whether it did. A correctly signed list that is not
-// newer is a no-op (false, nil): gossip delivers such lists routinely. An
-// invalid signature is always an error.
-func (s *State) ApplyRevocations(rl RevocationList) (bool, error) {
+// RevocationUpdate says what ApplyRevocations did with a received list.
+type RevocationUpdate int
+
+const (
+	// RevocationsUnchanged: the received list adds nothing (not newer, or
+	// already covered by the local list).
+	RevocationsUnchanged RevocationUpdate = iota
+	// RevocationsAdopted: the received list was newer and a superset of the
+	// local one, and is now the local list as received.
+	RevocationsAdopted
+	// RevocationsMerged: CA holder only. The lists diverged, so the union was
+	// signed as a new version above both; the caller should gossip it.
+	RevocationsMerged
+	// RevocationsDiverged: non-holder only. The received list is newer but
+	// lacks local fingerprints; it was ignored until a holder merges both.
+	RevocationsDiverged
+)
+
+func (u RevocationUpdate) String() string {
+	switch u {
+	case RevocationsUnchanged:
+		return "unchanged"
+	case RevocationsAdopted:
+		return "adopted"
+	case RevocationsMerged:
+		return "merged"
+	case RevocationsDiverged:
+		return "diverged"
+	}
+	return fmt.Sprintf("RevocationUpdate(%d)", int(u))
+}
+
+// ApplyRevocations folds a received list into the local one. Revocations are
+// additive: a fingerprint, once revoked, is never dropped (un-revoking needs
+// a rekey). The signature must verify (else an error). Then:
+//   - a newer list that is a superset of the local one is adopted as is;
+//   - on a CA holder, a list carrying fingerprints the local one lacks (any
+//     version), or a newer list lacking local ones, is merged: the union is
+//     signed as max(local, received)+1 and persisted (RevocationsMerged);
+//   - on a non-holder, a newer list lacking local fingerprints is ignored
+//     (RevocationsDiverged);
+//   - anything else is RevocationsUnchanged.
+func (s *State) ApplyRevocations(rl RevocationList) (RevocationUpdate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ca == nil {
-		return false, identity.ErrNotMember
+		return RevocationsUnchanged, identity.ErrNotMember
 	}
 	if err := rl.Verify(s.ca.Cert); err != nil {
-		return false, err
+		return RevocationsUnchanged, err
 	}
-	if rl.Version <= s.rl.Version {
-		return false, nil
+	local, received := s.rl.set(), rl.set()
+	superset := true // received ⊇ local
+	for f := range local {
+		if !received[f] {
+			superset = false
+			break
+		}
 	}
-	rl = rl.clone()
-	if err := writeAtomic(filepath.Join(s.dir, revocationsFile), encodeRL(rl), 0o644); err != nil {
-		return false, err
+	extra := false // received has fingerprints local lacks
+	for f := range received {
+		if !local[f] {
+			extra = true
+			break
+		}
 	}
-	s.rl = rl
-	return true, nil
+	newer := rl.Version > s.rl.Version
+	var next RevocationList
+	var result RevocationUpdate
+	switch {
+	case newer && superset:
+		next, result = rl.clone(), RevocationsAdopted
+	case s.holder() && (extra || newer):
+		next = RevocationList{Version: max(s.rl.Version, rl.Version) + 1}
+		for f := range local {
+			received[f] = true
+		}
+		for f := range received {
+			next.Fingerprints = append(next.Fingerprints, f)
+		}
+		next.Sign(s.ca.Key)
+		result = RevocationsMerged
+	case newer:
+		return RevocationsDiverged, nil
+	default:
+		return RevocationsUnchanged, nil
+	}
+	if err := writeAtomic(filepath.Join(s.dir, revocationsFile), encodeRL(next), 0o644); err != nil {
+		return RevocationsUnchanged, err
+	}
+	s.rl = next
+	return result, nil
 }
 
 // Revocations returns a copy of the current revocation list.
