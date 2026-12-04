@@ -1,0 +1,131 @@
+// Package peerapi is the HTTP/2 mutual-TLS API machines use to talk to each other.
+package peerapi
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"net/http"
+	"runtime"
+	"sync"
+
+	"rigcontrol/internal/audit"
+	"rigcontrol/internal/config"
+	"rigcontrol/internal/identity"
+	"rigcontrol/internal/jobs"
+	"rigcontrol/internal/pairing"
+	"rigcontrol/internal/peers"
+	"rigcontrol/internal/trust"
+)
+
+// Version is the node version reported to peers; set with -ldflags.
+var Version = "dev"
+
+// Info describes a node.
+type Info struct {
+	Name              string `json:"name"`
+	Fingerprint       string `json:"fingerprint"`
+	Version           string `json:"version"`
+	OS                string `json:"os"`
+	RevocationVersion int    `json:"revocation_version"`
+	// RevocationDigest is trust.RevocationList.Digest of the live list.
+	RevocationDigest string `json:"revocation_digest"`
+}
+
+// Peer identifies the authenticated caller of a member route.
+type Peer struct {
+	Name string
+	FP   string
+}
+
+type peerKey struct{}
+
+// PeerFrom returns the caller recorded by Member.
+func PeerFrom(ctx context.Context) Peer {
+	p, _ := ctx.Value(peerKey{}).(Peer)
+	return p
+}
+
+// Server is the peer API router.
+type Server struct {
+	Trust *trust.State
+	Self  Info
+	Mux   *http.ServeMux
+	// Transfer tunes file sending; the zero value is unlimited with normal I/O
+	// priority. Set it before serving.
+	Transfer config.TransferConfig
+	// Audit, when non-nil, records every member request.
+	Audit *audit.Log
+	// Jobs runs submitted jobs; nil makes the job routes answer 503.
+	Jobs *jobs.Manager
+	// Pairing is the one-time pairing window (codes are made with
+	// Pairing.Open); nil means no code can be open. Set it before serving.
+	Pairing *pairing.Window
+	// Peers, when non-nil, receives every machine admitted through pairing.
+	// Set it before serving.
+	Peers *peers.Registry
+	// OnPaired, when non-nil, is called after a machine joined through this
+	// node, with the address it says it listens on (its connection's IP and
+	// the port it sent), before the reply is sent; it must not block. The
+	// address is unproven. Set it before serving.
+	OnPaired func(name, fp, addr string)
+
+	pairMu    sync.Mutex
+	pairNames map[string]string // pairing session -> requested machine name
+}
+
+// NewServer returns a server with the built-in routes registered. Self.OS and
+// Self.Version default to the running values.
+func NewServer(st *trust.State, self Info) *Server {
+	if self.OS == "" {
+		self.OS = runtime.GOOS
+	}
+	if self.Version == "" {
+		self.Version = Version
+	}
+	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux()}
+	s.Mux.Handle("GET /v1/info", s.Member(s.handleInfo))
+	s.Mux.Handle("GET /v1/audit", s.Member(s.handleAudit))
+	s.registerFS()
+	s.registerFile()
+	s.registerJobs()
+	s.registerTrust()
+	return s
+}
+
+// Member wraps h so only current group members (valid, unrevoked certificate)
+// reach it, plus local callers served through ServeLocal; the caller is
+// available through PeerFrom.
+func (s *Server) Member(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := localPeer(r); ok {
+			s.audited(p, h, w, r.WithContext(context.WithValue(r.Context(), peerKey{}, p)))
+			return
+		}
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			s.auditReject(r, nil, CodeNotMember)
+			WriteError(w, http.StatusForbidden, CodeNotMember, "client certificate required")
+			return
+		}
+		cert := r.TLS.PeerCertificates[0]
+		if err := s.Trust.VerifyPeer(cert); err != nil {
+			code := CodeNotMember
+			if errors.Is(err, identity.ErrRevoked) {
+				code = CodeRevoked
+			}
+			s.auditReject(r, cert, code)
+			WriteError(w, http.StatusForbidden, code, err.Error())
+			return
+		}
+		fp := identity.Fingerprint(cert.PublicKey.(ed25519.PublicKey)) // VerifyPeer guarantees Ed25519
+		p := Peer{Name: cert.Subject.CommonName, FP: fp}
+		s.audited(p, h, w, r.WithContext(context.WithValue(r.Context(), peerKey{}, p)))
+	})
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
+	info := s.Self
+	rl := s.Trust.Revocations()
+	info.RevocationVersion, info.RevocationDigest = rl.Version, rl.Digest()
+	WriteJSON(w, http.StatusOK, info)
+}
