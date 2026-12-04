@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 
+	"rigcontrol/internal/config"
 	"rigcontrol/internal/identity"
 	"rigcontrol/internal/trust"
 )
@@ -43,6 +44,9 @@ type Server struct {
 	Trust *trust.State
 	Self  Info
 	Mux   *http.ServeMux
+	// Transfer tunes file sending; the zero value is unlimited with normal I/O
+	// priority. Set it before serving.
+	Transfer config.TransferConfig
 }
 
 // NewServer returns a server with the built-in routes registered. Self.OS and
@@ -57,6 +61,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux()}
 	s.Mux.Handle("GET /v1/info", s.Member(s.handleInfo))
 	s.registerFS()
+	s.registerFile()
 	return s
 }
 
