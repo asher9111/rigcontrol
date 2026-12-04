@@ -168,12 +168,17 @@ func Move(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(LongPath(d)); err == nil {
+	return renameNoReplace(LongPath(s), LongPath(d))
+}
+
+// renameChecked is the non-atomic fallback: check dst, then rename.
+func renameChecked(src, dst string) error {
+	if _, err := os.Lstat(dst); err == nil {
 		return ErrExists
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return os.Rename(LongPath(s), LongPath(d))
+	return os.Rename(src, dst)
 }
 
 // Remove deletes a file or directory; recursive is required for a non-empty

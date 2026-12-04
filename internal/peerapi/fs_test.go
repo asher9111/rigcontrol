@@ -82,7 +82,7 @@ func TestPeerFS_BadRequests(t *testing.T) {
 		t.Errorf("relative: %v", err)
 	}
 	root := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
-	if err := c.Remove(ctx, root, true); !errors.As(err, &pe) || pe.Status != 400 {
+	if err := c.Remove(ctx, root, false); !errors.As(err, &pe) || pe.Status != 400 {
 		t.Errorf("volume root: %v", err)
 	}
 }

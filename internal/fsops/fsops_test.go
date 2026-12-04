@@ -131,7 +131,7 @@ func TestMkdirRemove(t *testing.T) {
 	if err := Remove(filepath.Join(root, "x"), true); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("got %v", err)
 	}
-	if err := Remove(filepath.VolumeName(root)+string(filepath.Separator), true); !errors.Is(err, ErrVolumeRoot) {
+	if err := Remove(filepath.VolumeName(root)+string(filepath.Separator), false); !errors.Is(err, ErrVolumeRoot) {
 		t.Fatalf("volume root: %v", err)
 	}
 }

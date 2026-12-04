@@ -2,13 +2,19 @@ package disks
 
 import (
 	"fmt"
+	"sync"
 
 	"golang.org/x/sys/windows"
 )
 
 // List enumerates logical drives. A drive that cannot be probed (an empty
 // card reader, say) is listed with empty label, filesystem and sizes.
+// errorModeMu serialises probing: the error mode is process-wide.
+var errorModeMu sync.Mutex
+
 func List() ([]Disk, error) {
+	errorModeMu.Lock()
+	defer errorModeMu.Unlock()
 	mask, err := windows.GetLogicalDrives()
 	if err != nil {
 		return nil, err
