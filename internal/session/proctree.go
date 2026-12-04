@@ -7,6 +7,19 @@ type procEntry struct {
 	created   uint64
 }
 
+// createdBefore keeps the processes created strictly before cutoff (the
+// time a snapshot was started). Anything newer may be an unrelated process
+// that reused the PID of one that exited after the snapshot.
+func createdBefore(procs []procEntry, cutoff uint64) []procEntry {
+	out := procs[:0:0]
+	for _, p := range procs {
+		if p.created < cutoff {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // descendants returns the processes descended from root (not root itself),
 // parents before children. Parent PIDs can be stale: a process whose parent
 // exited keeps the old PPID, which may since have been reused. A process is

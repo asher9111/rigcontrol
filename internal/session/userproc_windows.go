@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -56,7 +57,7 @@ func (wts) StartUser(spec UserSpec) (UserProcess, error) {
 		return nil, err
 	}
 
-	p := &userProc{pid: int(pi.ProcessId), process: pi.Process, copied: make(chan struct{})}
+	p := &userProc{pid: int(pi.ProcessId), process: pi.Process, readers: [2]*os.File{outR, errR}, copied: make(chan struct{})}
 	// The job lets Kill end the whole tree. Without KILL_ON_JOB_CLOSE:
 	// closing it leaves deliberate survivors running. A job must be in the
 	// same session as its processes, so assigning a user-session child to
@@ -73,20 +74,18 @@ func (wts) StartUser(spec UserSpec) (UserProcess, error) {
 	windows.CloseHandle(pi.Thread)
 	if err != nil {
 		windows.TerminateProcess(pi.Process, 1)
-		p.Close()
-		outR.Close()
-		errR.Close()
+		p.Close() // also closes the read ends
 		return nil, fmt.Errorf("session: resume %s: %w", app, err)
 	}
 
 	p.gates = [2]*gate{{w: spec.Stdout}, {w: spec.Stderr}}
 	var wg sync.WaitGroup
-	for i, r := range []*os.File{outR, errR} {
+	for i, r := range p.readers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer r.Close()
-			io.Copy(p.gates[i], r)
+			io.Copy(p.gates[i], r) // ends at EOF, or with an error once Close closes r
 		}()
 	}
 	go func() { wg.Wait(); close(p.copied) }()
@@ -122,30 +121,25 @@ func inheritablePipe() (r, w *os.File, err error) {
 
 // gate forwards output to w until shut; afterwards (and after a write
 // error) output is drained and dropped, so the child never blocks on a full
-// pipe and nothing reaches w once Wait has returned.
+// pipe. Each gate has a single writer goroutine. shut never waits: a write
+// already in flight when Wait gives up may still finish, but no new write
+// reaches w after shut.
 type gate struct {
-	mu  sync.Mutex
 	w   io.Writer
-	off bool
+	off atomic.Bool
 }
 
 func (g *gate) Write(b []byte) (int, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.off || g.w == nil {
+	if g.w == nil || g.off.Load() {
 		return len(b), nil
 	}
 	if _, err := g.w.Write(b); err != nil {
-		g.off = true
+		g.off.Store(true)
 	}
 	return len(b), nil
 }
 
-func (g *gate) shut() {
-	g.mu.Lock()
-	g.off = true
-	g.mu.Unlock()
-}
+func (g *gate) shut() { g.off.Store(true) }
 
 type userProc struct {
 	pid     int
@@ -154,6 +148,7 @@ type userProc struct {
 	// treeKillFallback is set when the process is not in a job; Kill then
 	// walks the process tree (killTree).
 	treeKillFallback bool
+	readers          [2]*os.File // stdout, stderr read ends; closed by the copiers or Close
 	gates            [2]*gate
 	copied           chan struct{} // closed when both output copiers are done
 
@@ -212,6 +207,12 @@ func (p *userProc) Close() {
 		return
 	}
 	p.closed = true
+	// Closing a pipe cancels a pending read (CancelIoEx), so copiers stuck
+	// behind grandchildren that still hold the write ends exit now. Closing
+	// an already closed reader just returns an error, ignored.
+	for _, r := range p.readers {
+		r.Close()
+	}
 	if p.job != 0 {
 		windows.CloseHandle(p.job)
 	}

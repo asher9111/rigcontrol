@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -38,6 +39,18 @@ func splitEnv(kv string) (name, value string) {
 		return kv[:i], kv[i+1:]
 	}
 	return kv, ""
+}
+
+// sortEnv returns env sorted by name, case-insensitively, as CreateProcess
+// requires for an environment block. Equal names keep their order.
+func sortEnv(env []string) []string {
+	out := slices.Clone(env)
+	slices.SortStableFunc(out, func(a, b string) int {
+		ka, _ := splitEnv(a)
+		kb, _ := splitEnv(b)
+		return strings.Compare(strings.ToUpper(ka), strings.ToUpper(kb))
+	})
+	return out
 }
 
 // lookupEnv returns the last value of name in env (case-insensitive).

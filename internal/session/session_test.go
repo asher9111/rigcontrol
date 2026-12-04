@@ -64,6 +64,42 @@ func TestDescendants_SkipsReusedPIDs(t *testing.T) {
 	}
 }
 
+func TestSnapshotFilter_DropsProcessesCreatedAfterSnapshot(t *testing.T) {
+	const cutoff = 1000
+	procs := []procEntry{
+		{pid: 10, ppid: 1, created: 100},  // root
+		{pid: 20, ppid: 10, created: 200}, // real child
+		// Listed child 30 exited after the snapshot and its PID went to an
+		// unrelated process; the creation time read later is the new one.
+		{pid: 30, ppid: 10, created: 1500},
+		{pid: 31, ppid: 30, created: 1600},
+		{pid: 40, ppid: 20, created: cutoff}, // same tick as the cutoff: dropped
+		{pid: 41, ppid: 20, created: cutoff - 1},
+	}
+	kept := createdBefore(procs, cutoff)
+	if got, want := pids(kept), []uint32{10, 20, 41}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("createdBefore = %v, want %v", got, want)
+	}
+	if got, want := pids(descendants(kept, 10, 100)), []uint32{20, 41}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("descendants = %v, want %v", got, want)
+	}
+	if len(procs) != 6 {
+		t.Fatal("createdBefore modified its input")
+	}
+}
+
+func TestSortEnv(t *testing.T) {
+	env := []string{"path=x", "B=2", "=C:=C:\\", "a=1", "Path=y", "_x=3"}
+	got := sortEnv(env)
+	want := []string{"=C:=C:\\", "a=1", "B=2", "path=x", "Path=y", "_x=3"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("sortEnv = %q, want %q", got, want)
+	}
+	if env[0] != "path=x" {
+		t.Fatal("sortEnv modified its input")
+	}
+}
+
 func touch(t *testing.T, path string) string {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

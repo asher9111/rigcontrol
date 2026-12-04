@@ -235,6 +235,9 @@ func TestStartUser_CreateArguments(t *testing.T) {
 	if extra != 1 || paths != 1 || len(env) < 5 {
 		t.Errorf("env = %q", env)
 	}
+	if s := sortEnv(env); strings.Join(s, "\x00") != strings.Join(env, "\x00") {
+		t.Errorf("environment block is not sorted: %q", env)
+	}
 }
 
 // syncBuffer is a bytes.Buffer safe for the copier goroutines.
@@ -257,15 +260,52 @@ func (s *syncBuffer) String() string {
 
 func startCurrentUser(t *testing.T, argv ...string) (UserProcess, *syncBuffer, *syncBuffer) {
 	t.Helper()
+	var out, errb syncBuffer
+	return startSpec(t, UserSpec{Argv: argv, Stdout: &out, Stderr: &errb}), &out, &errb
+}
+
+// startSpec runs spec as the current user through the createProcessAsUser
+// seam; the process tree is killed and closed at cleanup.
+func startSpec(t *testing.T, spec UserSpec) UserProcess {
+	t.Helper()
 	withOwnToken(t)
 	createProcessAsUser = createCurrentUser
-	var out, errb syncBuffer
-	p, err := NewWTS().StartUser(UserSpec{Argv: argv, Stdout: &out, Stderr: &errb})
+	p, err := NewWTS().StartUser(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.Kill(); p.Close() })
-	return p, &out, &errb
+	return p
+}
+
+// blockingWriter blocks every Write until release is closed.
+type blockingWriter struct{ release chan struct{} }
+
+func (w blockingWriter) Write(b []byte) (int, error) {
+	<-w.release
+	return len(b), nil
+}
+
+func shortWaitDelay(t *testing.T) {
+	old := waitDelay
+	waitDelay = 300 * time.Millisecond
+	t.Cleanup(func() { waitDelay = old })
+}
+
+// A Stdout that never returns must not hold Wait beyond waitDelay.
+func TestStartUser_WaitWithBlockedWriter(t *testing.T) {
+	shortWaitDelay(t)
+	w := blockingWriter{release: make(chan struct{})}
+	p := startSpec(t, UserSpec{Argv: []string{"cmd", "/c", "echo hi"}, Stdout: w})
+	t.Cleanup(func() { close(w.release) }) // runs before startSpec's cleanup
+
+	done := make(chan struct{})
+	go func() { p.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Wait blocked behind a stuck Stdout writer")
+	}
 }
 
 func TestStartUser_OutputAndExitCode(t *testing.T) {
@@ -304,9 +344,7 @@ func TestStartUser_KillEndsTree(t *testing.T) {
 
 // A grandchild holding the output pipe must not hang Wait beyond waitDelay.
 func TestStartUser_WaitDelay(t *testing.T) {
-	old := waitDelay
-	waitDelay = 300 * time.Millisecond
-	t.Cleanup(func() { waitDelay = old })
+	shortWaitDelay(t)
 	p, _, _ := startCurrentUser(t, "cmd", "/c", "start /b ping -n 20 127.0.0.1")
 	start := time.Now()
 	code, err := p.Wait()
@@ -315,6 +353,19 @@ func TestStartUser_WaitDelay(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("Wait took %v with a grandchild holding the pipe", d)
+	}
+	// The grandchild still holds the pipes; Close must release the copiers.
+	up := p.(*userProc)
+	select {
+	case <-up.copied:
+		t.Fatal("copiers finished although ping still holds the pipe")
+	default:
+	}
+	p.Close()
+	select {
+	case <-up.copied:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not release the output copiers")
 	}
 }
 

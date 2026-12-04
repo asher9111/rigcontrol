@@ -47,8 +47,9 @@ func terminatePID(d procEntry) error {
 		return fmt.Errorf("session: open process %d: %w", d.pid, err)
 	}
 	defer windows.CloseHandle(h)
-	if c, err := creationTime(h); err == nil && c != d.created {
-		return nil // PID reused since the snapshot
+	// Fail closed: never kill a process we can't verify.
+	if c, err := creationTime(h); err != nil || c != d.created {
+		return nil // unverifiable, or PID reused since the snapshot
 	}
 	return terminateIfRunning(h)
 }
@@ -66,7 +67,15 @@ func terminateIfRunning(h windows.Handle) error {
 
 // snapshotProcesses lists running processes with their creation times.
 // Processes we can't query are left out (we couldn't verify them anyway).
+// Creation times are read after the snapshot; a listed process may exit and
+// its PID be reused in between, so anything created at or after the moment
+// the snapshot was started is dropped (missing a kill is the safe side).
 func snapshotProcesses() ([]procEntry, error) {
+	// The coarse clock: at or behind both coarse and precise creation times
+	// of anything started later, so ">= cutoff" catches every such process.
+	var now windows.Filetime
+	windows.GetSystemTimeAsFileTime(&now)
+	cutoff := uint64(now.HighDateTime)<<32 | uint64(now.LowDateTime)
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil, fmt.Errorf("session: process snapshot: %w", err)
@@ -90,7 +99,7 @@ func snapshotProcesses() ([]procEntry, error) {
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 		return nil, fmt.Errorf("session: process snapshot: %w", err)
 	}
-	return out, nil
+	return createdBefore(out, cutoff), nil
 }
 
 // creationTime returns the process creation time as a FILETIME value.

@@ -222,10 +222,11 @@ func createAsUser(tok windows.Token, l launch) (windows.ProcessInformation, erro
 }
 
 // makeEnvBlock builds a CREATE_UNICODE_ENVIRONMENT block: NUL-terminated
-// "NAME=value" strings followed by an empty string.
+// "NAME=value" strings, sorted by name as CreateProcess requires, followed
+// by an empty string.
 func makeEnvBlock(env []string) (*uint16, error) {
 	var b []uint16
-	for _, kv := range env {
+	for _, kv := range sortEnv(env) {
 		for i := 0; i < len(kv); i++ {
 			if kv[i] == 0 {
 				return nil, fmt.Errorf("session: environment entry %q contains NUL", kv)
