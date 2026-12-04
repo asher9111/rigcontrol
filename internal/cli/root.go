@@ -2,6 +2,8 @@
 package cli
 
 import (
+	"encoding/json"
+	"errors"
 	"io"
 
 	"github.com/spf13/cobra"
@@ -46,13 +48,46 @@ func NewRoot(stdout, stderr io.Writer) *cobra.Command {
 	return root
 }
 
-// Execute runs rc with args and returns the process exit code.
+// Execute runs rc with args and returns the process exit code. A failure is
+// reported on stderr as "error: <message>", or with --json as
+// {"error":{"code":"...","message":"..."}}.
 func Execute(args []string, stdout, stderr io.Writer) int {
 	root := NewRoot(stdout, stderr)
 	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
-		io.WriteString(stderr, "error: "+err.Error()+"\n")
-		return exitCodeFor(err)
+		code := exitCodeFor(err)
+		if asJSON, _ := root.PersistentFlags().GetBool("json"); asJSON {
+			_ = json.NewEncoder(stderr).Encode(errorDoc(err, code))
+		} else {
+			io.WriteString(stderr, "error: "+err.Error()+"\n")
+		}
+		return code
 	}
 	return ExitOK
+}
+
+type errorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func errorDoc(err error, exit int) map[string]errorBody {
+	code := ""
+	var ae *apiError
+	if errors.As(err, &ae) {
+		code = ae.Code
+	}
+	if code == "" {
+		switch exit {
+		case ExitUsage:
+			code = "usage"
+		case ExitUnreachable:
+			code = "unreachable"
+		case ExitPartial:
+			code = "partial"
+		default:
+			code = "error"
+		}
+	}
+	return map[string]errorBody{"error": {Code: code, Message: err.Error()}}
 }
