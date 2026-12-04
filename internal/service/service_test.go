@@ -293,7 +293,7 @@ func waitProgress(t *testing.T, n *testenv.Node, id string) {
 		for sc.Scan() {
 			var rec struct {
 				Event struct {
-					BytesDone int64
+					BytesDone int64 `json:"bytes_done"`
 				} `json:"event"`
 			}
 			if json.Unmarshal(sc.Bytes(), &rec) == nil && rec.Event.BytesDone > 0 {

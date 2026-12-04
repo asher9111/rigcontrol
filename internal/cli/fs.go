@@ -43,7 +43,10 @@ func resolveArg(ctx context.Context, n *node, arg string) (machine, path string,
 }
 
 // parseNewer parses --newer: a Go duration ("90m", "18h") or whole days ("2d").
-func parseNewer(s string) (time.Duration, error) {
+func parseNewer(s string) (time.Duration, error) { return parseSpan("--newer", s) }
+
+// parseSpan parses the value of a duration flag; "" is zero.
+func parseSpan(flag, s string) (time.Duration, error) {
 	if s == "" {
 		return 0, nil
 	}
@@ -58,7 +61,7 @@ func parseNewer(s string) (time.Duration, error) {
 		d, err = time.ParseDuration(s)
 	}
 	if err != nil || d <= 0 {
-		return 0, usageFail(fmt.Sprintf("invalid --newer %q (use e.g. 90m, 18h or 2d)", s))
+		return 0, usageFail(fmt.Sprintf("invalid %s %q (use e.g. 90m, 18h or 2d)", flag, s))
 	}
 	return d, nil
 }

@@ -56,6 +56,9 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
 		code := exitCodeFor(err)
+		if errors.Is(err, errSilent) {
+			return code
+		}
 		if wantsJSON(root, args) {
 			_ = json.NewEncoder(stderr).Encode(errorDoc(err, code))
 		} else {

@@ -58,12 +58,14 @@ var (
 // Event reports transfer progress. Kind is one of file_start, file_done,
 // file_skip, file_error, file_locked or progress. Path is the source path.
 type Event struct {
-	Kind                  string
-	Path                  string
-	BytesDone, BytesTotal int64
-	FilesDone, FilesTotal int
-	RateBps               int64
-	Err                   string
+	Kind       string `json:"kind"`
+	Path       string `json:"path,omitempty"`
+	BytesDone  int64  `json:"bytes_done"`
+	BytesTotal int64  `json:"bytes_total"`
+	FilesDone  int    `json:"files_done"`
+	FilesTotal int    `json:"files_total"`
+	RateBps    int64  `json:"rate_bps"`
+	Err        string `json:"error,omitempty"`
 }
 
 // Source is the peer files are pulled from; *peerapi.Client satisfies it.
@@ -97,17 +99,21 @@ type FileResult struct {
 }
 
 // FileError is a file that could not be transferred.
-type FileError struct{ Path, Err string }
+type FileError struct {
+	Path string `json:"path"`
+	Err  string `json:"error"`
+}
 
 func (e FileError) Error() string { return e.Path + ": " + e.Err }
 
 // Summary is the outcome of PullTree. Bytes is the total size of the copied
 // files; Failed and Locked hold source paths.
 type Summary struct {
-	Copied, Skipped int
-	Bytes           int64
-	Failed          []FileError
-	Locked          []string
+	Copied  int         `json:"copied"`
+	Skipped int         `json:"skipped"`
+	Bytes   int64       `json:"bytes"`
+	Failed  []FileError `json:"failed"`
+	Locked  []string    `json:"locked"`
 }
 
 // PullFile copies the remote file src to the local path dst.

@@ -28,6 +28,13 @@ func (e *CodedError) Unwrap() error { return e.Err }
 // WithCode wraps err with an exit code.
 func WithCode(code int, err error) error { return &CodedError{Code: code, Err: err} }
 
+// errSilent marks an exit whose reason was already shown (or is the remote
+// command's own exit code): Execute prints nothing for it.
+var errSilent = errors.New("exit")
+
+// ExitWith ends the process with code and no message.
+func ExitWith(code int) error { return WithCode(code, errSilent) }
+
 // UsageError wraps err as a usage error (exit 2).
 func UsageError(err error) error { return WithCode(ExitUsage, err) }
 
