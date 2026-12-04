@@ -34,12 +34,18 @@ type Updater interface {
 	// exe already running and nothing was done. Errors: update.ErrNotService,
 	// ErrShaMismatch, ErrTooLarge, ErrInProgress.
 	Stage(ctx context.Context, body io.Reader, size int64, sha256hex, version string) (upToDate bool, err error)
+	// Updating reports whether an update is staged or still being swapped
+	// in (the new version may yet be rolled back).
+	Updating() bool
 }
 
 // VersionInfo identifies the build a node runs.
 type VersionInfo struct {
 	Version   string `json:"version"`
 	ExeSHA256 string `json:"exe_sha256"` // hex SHA-256 of the running exe
+	// Updating: an update is in progress; the running exe may still be
+	// rolled back.
+	Updating bool `json:"updating"`
 }
 
 // validVersion keeps the version (passed on the helper's command line and
@@ -60,7 +66,9 @@ func (s *Server) ExeSHA256() string {
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
-	WriteJSON(w, http.StatusOK, VersionInfo{Version: s.Self.Version, ExeSHA256: s.ExeSHA256()})
+	v := VersionInfo{Version: s.Self.Version, ExeSHA256: s.ExeSHA256()}
+	v.Updating = s.Update != nil && s.Update.Updating()
+	WriteJSON(w, http.StatusOK, v)
 }
 
 // handleUpdate receives a new rc.exe. It answers 200 {"up_to_date":true} when

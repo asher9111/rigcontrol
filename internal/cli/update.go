@@ -207,6 +207,9 @@ func updateMachine(ctx context.Context, n *node, m string, exe pushed, progress 
 	if err != nil {
 		return failWith(err)
 	}
+	if v.Updating {
+		return failWith(update.ErrInProgress)
+	}
 	if strings.EqualFold(v.ExeSHA256, exe.sha) {
 		row.Result = "up_to_date"
 		return row, true
@@ -230,7 +233,9 @@ func updateMachine(ctx context.Context, n *node, m string, exe pushed, progress 
 		return row, true
 	}
 
-	// The machine restarts its service with the new exe now (or rolls back).
+	// The machine restarts its service with the new exe now. It is updated
+	// once it runs the new exe and its helper no longer holds the update
+	// lock (until then it may still roll back).
 	fmt.Fprintf(progress, "%s: restarting with the new version\n", m)
 	deadline := time.Now().Add(updateWait)
 	for time.Now().Before(deadline) {
@@ -243,7 +248,7 @@ func updateMachine(ctx context.Context, n *node, m string, exe pushed, progress 
 		pctx, cancel := context.WithTimeout(ctx, pollTimeout)
 		v, err := c.Version(pctx)
 		cancel()
-		if err == nil && strings.EqualFold(v.ExeSHA256, exe.sha) {
+		if err == nil && strings.EqualFold(v.ExeSHA256, exe.sha) && !v.Updating {
 			row.Result = "updated"
 			return row, true
 		}

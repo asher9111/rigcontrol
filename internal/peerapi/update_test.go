@@ -92,6 +92,14 @@ func TestUpdateRoute_Staged202(t *testing.T) {
 	if got := u.launched[0][8]; got != "v9" { // exe service swap --service x --dir d --expect-version v9
 		t.Errorf("helper args %q", u.launched[0])
 	}
+	// Until the helper is done, the node says an update is in progress.
+	if v, err := u.a.Client(u.b).Version(context.Background()); err != nil || !v.Updating {
+		t.Errorf("version while staged: %+v, %v", v, err)
+	}
+	os.Remove(filepath.Join(u.dir, update.NewExe))
+	if v, err := u.a.Client(u.b).Version(context.Background()); err != nil || v.Updating {
+		t.Errorf("version after: %+v, %v", v, err)
+	}
 }
 
 func TestUpdateRoute_ShaMismatch400(t *testing.T) {
@@ -211,7 +219,7 @@ func TestVersionRoute(t *testing.T) {
 	g := peertest.NewGroup(t, "a", "b")
 	g[1].Server.ExeSHA = func() string { return "abc123" }
 	v, err := g[0].Client(g[1]).Version(context.Background())
-	if err != nil || v.Version != peerapi.Version || v.ExeSHA256 != "abc123" {
+	if err != nil || v.Version != peerapi.Version || v.ExeSHA256 != "abc123" || v.Updating {
 		t.Fatalf("Version = %+v, %v", v, err)
 	}
 	// Without an override it is this process's exe.

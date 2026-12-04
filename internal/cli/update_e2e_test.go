@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,8 +41,9 @@ func (l *stageLog) got() []string {
 }
 
 // fakeUpdater plays a node's update: "ok" comes back running the pushed exe
-// after a poll or two, "rollback" keeps running the old one, "not_service"
-// refuses without reading the upload.
+// after two polls but reports updating (its health window) for two more,
+// "rollback" keeps running the old one, "not_service" refuses without
+// reading the upload.
 type fakeUpdater struct {
 	name, mode string
 	log        *stageLog
@@ -49,7 +51,22 @@ type fakeUpdater struct {
 	mu      sync.Mutex
 	sha     string // the exe this node reports running
 	pending string // pushed, not yet "restarted" into
-	polls   int
+	polls   int    // version polls since the push
+	window  bool   // the swap helper is still at work
+}
+
+func (f *fakeUpdater) Updating() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.window
+}
+
+// pollsAfterPush is how often the node was asked for its version since the
+// last push.
+func (f *fakeUpdater) pollsAfterPush() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.polls
 }
 
 func (f *fakeUpdater) Stage(_ context.Context, body io.Reader, size int64, sha, version string) (bool, error) {
@@ -64,20 +81,25 @@ func (f *fakeUpdater) Stage(_ context.Context, body io.Reader, size int64, sha, 
 	if int64(len(b)) != size || hexSum(b) != sha || version == "" {
 		return false, update.ErrShaMismatch
 	}
+	f.mu.Lock()
+	f.polls, f.window = 0, true
 	if f.mode == "ok" {
-		f.mu.Lock()
-		f.pending, f.polls = sha, 0
-		f.mu.Unlock()
+		f.pending = sha
 	}
+	f.mu.Unlock()
 	return false, nil
 }
 
 func (f *fakeUpdater) exeSHA() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.pending != "" {
-		if f.polls++; f.polls > 2 {
+	if f.window {
+		f.polls++
+		if f.polls > 2 && f.pending != "" {
 			f.sha, f.pending = f.pending, ""
+		}
+		if f.polls > 4 {
+			f.window = false
 		}
 	}
 	return f.sha
@@ -152,6 +174,11 @@ func TestCLI_UpdateAllReportsPerMachine(t *testing.T) {
 	sent := log.got()
 	if len(sent) != 4 || sent[len(sent)-1] != "alpha" || slices.Contains(sent, "echo") {
 		t.Errorf("updates sent to %v: want alpha last, nothing to echo (up to date)", sent)
+	}
+	// "updated" only once the helper is done (the new exe answered at poll
+	// 3, the update window closed at poll 5).
+	if n := fakes["bravo"].pollsAfterPush(); n < 5 {
+		t.Errorf("bravo declared updated after %d polls, while still updating", n)
 	}
 	if !strings.Contains(errOut, "foxtrot") {
 		t.Errorf("offline foxtrot not mentioned on stderr:\n%s", errOut)
@@ -248,8 +275,10 @@ func TestCLI_UpdateOneMachine(t *testing.T) {
 // is faked: it swaps the files, restarts the "service", checks health over
 // the control pipe and logs to update.log.
 func TestServiceSwap_SwapsAndLogs(t *testing.T) {
-	const newSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	node := testenv.StartNode(t, "rig", service.WithExeSHA(func() string { return newSHA }))
+	newSHA, oldSHA := hexSum([]byte("new")), hexSum([]byte("old"))
+	var reported atomic.Value // the exe the "restarted" node reports
+	reported.Store(newSHA)
+	node := testenv.StartNode(t, "rig", service.WithExeSHA(func() string { return reported.Load().(string) }))
 	t.Cleanup(cli.SetSwapTiming(0, 300*time.Millisecond))
 
 	run := func(sha string) (string, int, *fakeSCM, string) {
@@ -283,9 +312,10 @@ func TestServiceSwap_SwapsAndLogs(t *testing.T) {
 		t.Errorf("update.log:\n%s", logText)
 	}
 
-	// The node keeps reporting another exe: rolled back, and logged.
-	other := strings.Repeat("f", 64)
-	dir, code, m, _ = run(other)
+	// The node comes back with the old exe, not the pushed one: rolled
+	// back, the rollback confirmed by the old SHA, and logged.
+	reported.Store(oldSHA)
+	dir, code, m, _ = run(newSHA)
 	if code == 0 {
 		t.Fatal("swap to an exe that never answers succeeded")
 	}
@@ -296,7 +326,7 @@ func TestServiceSwap_SwapsAndLogs(t *testing.T) {
 		t.Errorf("not rolled back")
 	}
 	logText = read(filepath.Join(node.Cfg.DataDir, "update.log"))
-	if !strings.Contains(logText, "FAILED") || !strings.Contains(logText, "rolled back") {
+	if !strings.Contains(logText, "FAILED") || !strings.Contains(logText, "rolled back; the previous version ("+oldSHA+") is running") {
 		t.Errorf("update.log:\n%s", logText)
 	}
 }

@@ -165,7 +165,16 @@ type swapController struct {
 }
 
 func (c *swapController) Stop(timeout time.Duration) error { return c.m.Stop(c.name, timeout) }
-func (c *swapController) Start() error                     { return c.m.Start(c.name) }
+
+// Start starts the stopped service. It refuses with update.ErrAlreadyRunning
+// when the service is not stopped (the SCM's restart-on-failure may have
+// started it), which the Manager's own Start would accept silently.
+func (c *swapController) Start() error {
+	if st, err := c.m.State(c.name); err == nil && st != "stopped" {
+		return fmt.Errorf("%w (%s)", update.ErrAlreadyRunning, st)
+	}
+	return c.m.Start(c.name)
+}
 
 func (c *swapController) Healthy(ctx context.Context) (string, bool) {
 	hc := localapi.Dial(c.cfg)

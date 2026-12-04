@@ -31,6 +31,9 @@ const (
 	FailedExe = "rc.failed.exe" // an update that was rolled back
 	LockFile  = "update.lock"   // held by the swap helper while it works
 	partExe   = "rc.new.exe.part"
+	// trashPattern names files a swap moved aside because they could not be
+	// deleted (a running exe); the next upload deletes them.
+	trashPattern = "rc.trash.*.exe"
 )
 
 // staleAfter: an rc.new.exe or update.lock older than this is left over from
@@ -141,6 +144,7 @@ func (s *Stager) Stage(ctx context.Context, body io.Reader, size int64, sha256he
 	if s.inProgress() {
 		return false, ErrInProgress
 	}
+	s.emptyTrash()
 
 	staged := filepath.Join(s.o.Dir, NewExe)
 	if err := s.receive(ctx, body, size, sha, staged); err != nil {
@@ -156,6 +160,19 @@ func (s *Stager) Stage(ctx context.Context, body io.Reader, size int64, sha256he
 		return false, fmt.Errorf("start the update helper: %w", err)
 	}
 	return false, nil
+}
+
+// Updating reports whether an update is staged or being swapped in (the
+// helper holds its lock while the new version proves itself).
+func (s *Stager) Updating() bool { return s.inProgress() }
+
+// emptyTrash deletes what earlier swaps moved aside (best effort: a file
+// still in use stays for the next time).
+func (s *Stager) emptyTrash() {
+	ms, _ := filepath.Glob(filepath.Join(s.o.Dir, trashPattern))
+	for _, m := range ms {
+		os.Remove(m)
+	}
 }
 
 // inProgress reports whether a staged exe or the helper's lock is fresh.
@@ -206,14 +223,41 @@ func (s *Stager) receive(ctx context.Context, body io.Reader, size int64, sha, d
 	return os.Rename(part, dst)
 }
 
+// lockRefresh is how often a held lock is touched, so it never looks stale
+// while a long rollback is still running.
+var lockRefresh = time.Minute
+
 // HoldLock marks an update as in progress in dir until release is called (or
-// for staleAfter, if the holder dies).
+// for staleAfter after its holder dies).
 func HoldLock(dir string) (release func(), err error) {
 	p := filepath.Join(dir, LockFile)
 	if err := os.WriteFile(p, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
 		return nil, err
 	}
-	return func() { os.Remove(p) }, nil
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(lockRefresh)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				now := time.Now()
+				_ = os.Chtimes(p, now, now)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(done)
+			<-stopped
+			os.Remove(p)
+		})
+	}, nil
 }
 
 // HashFile returns the hex SHA-256 of the file at path.
