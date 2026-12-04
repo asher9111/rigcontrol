@@ -1,0 +1,262 @@
+package cli_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"rigcontrol/internal/cli"
+	"rigcontrol/internal/config"
+	"rigcontrol/internal/winsvc"
+)
+
+// fakeSCM and fakeSystem stand in for the service manager and the system:
+// these tests never install a service or touch PATH, registry or firewall.
+type fakeSCM struct {
+	exists, running bool
+	calls           []string
+}
+
+func (m *fakeSCM) Exists(string) bool { return m.exists }
+func (m *fakeSCM) Stop(string, time.Duration) error {
+	m.calls = append(m.calls, "stop")
+	m.running = false
+	return nil
+}
+func (m *fakeSCM) Create(string, string, []string) error {
+	m.calls = append(m.calls, "create")
+	m.exists = true
+	return nil
+}
+func (m *fakeSCM) UpdateBinary(string, string, []string) error {
+	m.calls = append(m.calls, "update")
+	return nil
+}
+func (m *fakeSCM) Start(string) error {
+	m.calls = append(m.calls, "start")
+	m.running = true
+	return nil
+}
+func (m *fakeSCM) Delete(string) error {
+	m.calls = append(m.calls, "delete")
+	m.exists = false
+	return nil
+}
+func (m *fakeSCM) State(string) (string, error) {
+	if !m.exists {
+		return "", errors.New("not installed")
+	}
+	if m.running {
+		return "running", nil
+	}
+	return "stopped", nil
+}
+
+type fakeSystem struct {
+	elevated, pipeInUse, firewallOK, pathOK bool
+	version                                 string
+	calls                                   []string
+}
+
+func (e *fakeSystem) IsElevated() bool              { return e.elevated }
+func (e *fakeSystem) CurrentUserSID() string        { return "S-1-5-21-1-2-3-1001" }
+func (e *fakeSystem) CopyFile(string, string) error { e.calls = append(e.calls, "copy"); return nil }
+func (e *fakeSystem) AddToSystemPath(string) error {
+	e.calls = append(e.calls, "path add")
+	e.pathOK = true
+	return nil
+}
+func (e *fakeSystem) RemoveFromSystemPath(string) error {
+	e.calls = append(e.calls, "path remove")
+	e.pathOK = false
+	return nil
+}
+func (e *fakeSystem) PathHas(string) bool          { return e.pathOK }
+func (e *fakeSystem) SecureDataDir(string) error   { e.calls = append(e.calls, "acl"); return nil }
+func (e *fakeSystem) EnsureFirewall(int, int)      { e.firewallOK = true }
+func (e *fakeSystem) RemoveFirewall() error        { e.calls = append(e.calls, "firewall remove"); return nil }
+func (e *fakeSystem) FirewallOK() bool             { return e.firewallOK }
+func (e *fakeSystem) PipeInUse() bool              { return e.pipeInUse }
+func (e *fakeSystem) WaitPipe(time.Duration) error { return nil }
+func (e *fakeSystem) NodeVersion() (string, error) {
+	if e.version == "" {
+		return "", errors.New("no answer")
+	}
+	return e.version, nil
+}
+func (e *fakeSystem) RemoveAll(string) error { e.calls = append(e.calls, "remove all"); return nil }
+
+func fakeServiceSystem(t *testing.T, m *fakeSCM, e *fakeSystem) {
+	t.Cleanup(cli.FakeServiceSystem(func(config.Config, io.Writer, io.Writer) (winsvc.Manager, winsvc.Env, error) {
+		return m, e, nil
+	}))
+}
+
+func TestServiceInstall_NotElevated(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{}
+	fakeServiceSystem(t, m, e)
+	var out, errb bytes.Buffer
+	code := cli.Execute([]string{"--json", "--data-dir", t.TempDir(), "service", "install"}, &out, &errb)
+	if code != cli.ExitError {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	var doc struct {
+		Error struct{ Code, Message string }
+	}
+	if err := json.Unmarshal(errb.Bytes(), &doc); err != nil || doc.Error.Code != "need_admin" ||
+		!strings.Contains(doc.Error.Message, "run this in an admin console") {
+		t.Fatalf("stderr %q", errb.String())
+	}
+	if out.Len() != 0 || len(m.calls)+len(e.calls) != 0 {
+		t.Fatalf("out %q calls %q %q", out.String(), m.calls, e.calls)
+	}
+}
+
+func TestServiceInstall_ConsoleNodeRunning(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true, pipeInUse: true}
+	fakeServiceSystem(t, m, e)
+	var out, errb bytes.Buffer
+	code := cli.Execute([]string{"--data-dir", t.TempDir(), "service", "install"}, &out, &errb)
+	if code != cli.ExitError || !strings.Contains(errb.String(), "close the `rc service run` window first") {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if len(m.calls)+len(e.calls) != 0 {
+		t.Fatalf("calls %q %q", m.calls, e.calls)
+	}
+}
+
+func TestServiceInstall_PrintsStepsAndWhatsNext(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true}
+	fakeServiceSystem(t, m, e)
+	dir := t.TempDir()
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--data-dir", dir, "service", "install"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	for _, s := range []string{
+		`copied rc.exe to C:\Program Files\RigControl\rc.exe`,
+		"locked the data folder " + dir,
+		"created the RigControl service",
+		"started the RigControl service",
+		"rc group create",
+		"rc group pair",
+		"rc group join",
+	} {
+		if !strings.Contains(out.String(), s) {
+			t.Errorf("output lacks %q:\n%s", s, out.String())
+		}
+	}
+	// The installing user may now use rc from a normal console.
+	cfg, err := config.Load(dir)
+	if err != nil || len(cfg.AllowedSIDs) != 1 || cfg.AllowedSIDs[0] != "S-1-5-21-1-2-3-1001" {
+		t.Fatalf("config %+v, %v", cfg, err)
+	}
+}
+
+func TestServiceInstall_JSON(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true}
+	fakeServiceSystem(t, m, e)
+	dir := t.TempDir()
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--json", "--data-dir", dir, "service", "install"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	var doc struct {
+		Installed bool     `json:"installed"`
+		Exe       string   `json:"exe"`
+		DataDir   string   `json:"data_dir"`
+		Steps     []string `json:"steps"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("stdout %q: %v", out.String(), err)
+	}
+	if !doc.Installed || doc.DataDir != dir || len(doc.Steps) == 0 || filepath.Base(doc.Exe) != "rc.exe" {
+		t.Fatalf("doc %+v", doc)
+	}
+}
+
+func TestServiceUninstall_PurgeNeedsYes(t *testing.T) {
+	m, e := &fakeSCM{exists: true, running: true}, &fakeSystem{elevated: true}
+	fakeServiceSystem(t, m, e)
+	var out, errb bytes.Buffer
+	code := cli.Execute([]string{"--data-dir", t.TempDir(), "service", "uninstall", "--purge"}, &out, &errb)
+	if code != cli.ExitUsage || !strings.Contains(errb.String(), "--yes") {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if len(m.calls)+len(e.calls) != 0 {
+		t.Fatalf("calls %q %q", m.calls, e.calls)
+	}
+}
+
+func TestServiceUninstall_KeepsDataFolder(t *testing.T) {
+	m, e := &fakeSCM{exists: true, running: true}, &fakeSystem{elevated: true, pathOK: true}
+	fakeServiceSystem(t, m, e)
+	dir := t.TempDir()
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--data-dir", dir, "service", "uninstall"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if strings.Join(m.calls, ",") != "stop,delete" || strings.Join(e.calls, ",") != "path remove,firewall remove" {
+		t.Fatalf("calls %q %q", m.calls, e.calls)
+	}
+	if !strings.Contains(out.String(), "kept the data folder "+dir) {
+		t.Fatalf("out %q", out.String())
+	}
+
+	// --purge --yes deletes it.
+	m.exists, e.calls = true, nil
+	out.Reset()
+	if code := cli.Execute([]string{"--data-dir", dir, "service", "uninstall", "--purge", "--yes"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if !strings.Contains(strings.Join(e.calls, ","), "remove all") || !strings.Contains(out.String(), "deleted the data folder") {
+		t.Fatalf("calls %q out %q", e.calls, out.String())
+	}
+}
+
+func TestServiceUninstall_NotElevated(t *testing.T) {
+	m, e := &fakeSCM{exists: true}, &fakeSystem{}
+	fakeServiceSystem(t, m, e)
+	var out, errb bytes.Buffer
+	code := cli.Execute([]string{"--data-dir", t.TempDir(), "service", "uninstall"}, &out, &errb)
+	if code != cli.ExitError || !strings.Contains(errb.String(), "run this in an admin console") {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+}
+
+func TestServiceStatus(t *testing.T) {
+	m := &fakeSCM{exists: true, running: true}
+	e := &fakeSystem{version: "0.9.1", firewallOK: true, pathOK: true} // not elevated: status still works
+	fakeServiceSystem(t, m, e)
+	dir := t.TempDir()
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--json", "--data-dir", dir, "service", "status"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	var st map[string]any
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatalf("stdout %q: %v", out.String(), err)
+	}
+	want := map[string]any{"installed": true, "state": "running", "version": "0.9.1", "pipe_ok": true, "firewall_ok": true, "path_ok": true}
+	for k, v := range want {
+		if st[k] != v {
+			t.Fatalf("status %v, want %v", st, want)
+		}
+	}
+
+	m.exists, e.version, e.firewallOK, e.pathOK = false, "", false, false
+	out.Reset()
+	if code := cli.Execute([]string{"--data-dir", dir, "service", "status"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	for _, s := range []string{"not installed", "rc service install"} {
+		if !strings.Contains(out.String(), s) {
+			t.Fatalf("output lacks %q:\n%s", s, out.String())
+		}
+	}
+}

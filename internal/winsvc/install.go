@@ -1,0 +1,255 @@
+package winsvc
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"rigcontrol/internal/config"
+)
+
+// ServiceName is the SCM name (and display name) of the RigControl service.
+const ServiceName = "RigControl"
+
+const (
+	stopTimeout = 30 * time.Second // for the old service to stop
+	pipeTimeout = 30 * time.Second // for the new service's control pipe
+)
+
+// Seams for the RC_ADMIN_TESTS test, which installs RigControlTest into a temp
+// dir, and for the unit tests.
+var (
+	serviceName    = ServiceName
+	installDir     = InstallDir
+	builtinDataDir = config.BuiltinDataDir
+)
+
+var (
+	// ErrNeedAdmin: install and uninstall change the system.
+	ErrNeedAdmin = errors.New("run this in an admin console")
+	// ErrConsoleNodeRunning: a console `rc service run` holds the control
+	// pipe; the SCM cannot stop it and the service could not start.
+	ErrConsoleNodeRunning = errors.New("RigControl is already running in a console — close the `rc service run` window first, then run install again")
+)
+
+// Manager is the Windows service control manager.
+type Manager interface {
+	Exists(name string) bool
+	// Stop stops the service and waits up to timeout for it to stop; a
+	// stopped service is not an error.
+	Stop(name string, timeout time.Duration) error
+	// Create registers the service: LocalSystem, automatic start, restart
+	// on failure (5 s, three times), display name and description.
+	Create(name, exePath string, args []string) error
+	// UpdateBinary points an existing service at exePath args (and reapplies
+	// the settings Create makes).
+	UpdateBinary(name, exePath string, args []string) error
+	Start(name string) error
+	Delete(name string) error
+	// State is "running", "stopped", "start_pending", "stop_pending", ...
+	State(name string) (string, error)
+}
+
+// Env is the rest of the system install and uninstall change.
+type Env interface {
+	IsElevated() bool
+	CurrentUserSID() string
+	// CopyFile replaces dst with a copy of src, never leaving a half-written
+	// dst.
+	CopyFile(src, dst string) error
+	AddToSystemPath(dir string) error
+	RemoveFromSystemPath(dir string) error
+	PathHas(dir string) bool
+	SecureDataDir(dir string) error
+	// EnsureFirewall adds the missing rules (it reports problems itself).
+	EnsureFirewall(port, discoveryPort int)
+	RemoveFirewall() error
+	FirewallOK() bool
+	// PipeInUse reports whether something holds the control pipe's name.
+	PipeInUse() bool
+	// WaitPipe waits until the node answers on the control pipe.
+	WaitPipe(timeout time.Duration) error
+	// NodeVersion asks the node on the control pipe for its version.
+	NodeVersion() (string, error)
+	RemoveAll(dir string) error
+}
+
+// Result is what Install did, for the CLI to print.
+type Result struct {
+	Steps    []string `json:"steps"`
+	Warnings []string `json:"warnings"`
+	Exe      string   `json:"exe"`
+	DataDir  string   `json:"data_dir"`
+}
+
+func (r *Result) step(format string, a ...any) { r.Steps = append(r.Steps, fmt.Sprintf(format, a...)) }
+
+// Install installs (or upgrades) the service from self, the running rc.exe.
+// It needs an elevated process. Nothing in the data folder except config.json
+// (the installing user's SID) changes: keys and group membership stay.
+func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
+	res := Result{Exe: filepath.Join(installDir, exeName), DataDir: cfg.DataDir, Steps: []string{}, Warnings: []string{}}
+	if !e.IsElevated() {
+		return res, ErrNeedAdmin
+	}
+	name := serviceName
+	exists := m.Exists(name)
+	running := false
+	if exists {
+		st, err := m.State(name)
+		running = err == nil && st != "stopped"
+	}
+	if !running && e.PipeInUse() {
+		return res, ErrConsoleNodeRunning
+	}
+
+	if exists {
+		if err := m.Stop(name, stopTimeout); err != nil {
+			return res, fmt.Errorf("stop the %s service: %w", name, err)
+		}
+		res.step("stopped the %s service", name)
+	}
+	if sameFile(self, res.Exe) {
+		res.step("%s is already in place", res.Exe)
+	} else {
+		if err := e.CopyFile(self, res.Exe); err != nil {
+			return res, fmt.Errorf("copy %s to %s: %w", self, res.Exe, err)
+		}
+		res.step("copied rc.exe to %s", res.Exe)
+	}
+
+	// config.json first, so the lockdown below gives it its Users-readable
+	// DACL.
+	if sid := e.CurrentUserSID(); sid == "" {
+		res.Warnings = append(res.Warnings, "could not read your account's SID; only an admin console can use rc on this PC")
+	} else if !slices.ContainsFunc(cfg.AllowedSIDs, func(s string) bool { return strings.EqualFold(s, sid) }) {
+		cfg.AllowedSIDs = append(slices.Clone(cfg.AllowedSIDs), sid)
+	}
+	if err := cfg.Save(); err != nil {
+		return res, fmt.Errorf("save the configuration: %w", err)
+	}
+	res.step("saved %s (your account may use rc from a normal console)", filepath.Join(cfg.DataDir, "config.json"))
+	if err := e.SecureDataDir(cfg.DataDir); err != nil {
+		return res, fmt.Errorf("could not lock down the data folder, so the service was not started: %w", err)
+	}
+	res.step("locked the data folder %s to SYSTEM and Administrators", cfg.DataDir)
+
+	if cfg.Port != 0 {
+		e.EnsureFirewall(cfg.Port, cfg.DiscoveryPort)
+		ports := fmt.Sprintf("TCP %d", cfg.Port)
+		if cfg.DiscoveryPort != 0 {
+			ports += fmt.Sprintf(" and UDP %d", cfg.DiscoveryPort)
+		}
+		if e.FirewallOK() {
+			res.step("Windows Firewall allows %s from the local subnet", ports)
+		} else {
+			res.Warnings = append(res.Warnings, "the Windows Firewall rules for "+ports+" could not be added; other PCs may not reach this one")
+		}
+	}
+	if err := e.AddToSystemPath(installDir); err != nil {
+		return res, fmt.Errorf("add %s to the system PATH: %w", installDir, err)
+	}
+	res.step("%s is on the system PATH", installDir)
+
+	args := []string{"service", "run"}
+	if !samePathEntry(filepath.Clean(cfg.DataDir), filepath.Clean(builtinDataDir())) {
+		args = append(args, "--data-dir", cfg.DataDir)
+	}
+	if exists {
+		if err := m.UpdateBinary(name, res.Exe, args); err != nil {
+			return res, fmt.Errorf("update the %s service: %w", name, err)
+		}
+		res.step("updated the %s service", name)
+	} else {
+		if err := m.Create(name, res.Exe, args); err != nil {
+			return res, fmt.Errorf("create the %s service: %w", name, err)
+		}
+		res.step("created the %s service (starts with Windows, restarts on failure)", name)
+	}
+	if err := m.Start(name); err != nil {
+		return res, fmt.Errorf("start the %s service: %w (see %s)", name, err, filepath.Join(cfg.DataDir, "service.log"))
+	}
+	if err := e.WaitPipe(pipeTimeout); err != nil {
+		return res, fmt.Errorf("the %s service started but did not answer within %s (see %s): %w",
+			name, pipeTimeout, filepath.Join(cfg.DataDir, "service.log"), err)
+	}
+	res.step("started the %s service", name)
+	return res, nil
+}
+
+// sameFile reports whether a and b are the same existing file.
+func sameFile(a, b string) bool {
+	sa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	sb, err := os.Stat(b)
+	return err == nil && os.SameFile(sa, sb)
+}
+
+// Uninstall stops and removes the service, takes the install dir off the
+// system PATH and deletes RigControl's firewall rules. The data folder
+// (keys, group membership) is kept unless purge.
+func Uninstall(m Manager, e Env, dataDir string, purge bool) error {
+	if !e.IsElevated() {
+		return ErrNeedAdmin
+	}
+	name := serviceName
+	if m.Exists(name) {
+		if err := m.Stop(name, stopTimeout); err != nil {
+			return fmt.Errorf("stop the %s service: %w", name, err)
+		}
+		if err := m.Delete(name); err != nil {
+			return fmt.Errorf("delete the %s service: %w", name, err)
+		}
+	}
+	if err := e.RemoveFromSystemPath(installDir); err != nil {
+		return fmt.Errorf("remove %s from the system PATH: %w", installDir, err)
+	}
+	if err := e.RemoveFirewall(); err != nil {
+		return err
+	}
+	if purge {
+		if dataDir == "" {
+			return errors.New("no data folder to delete")
+		}
+		if err := e.RemoveAll(dataDir); err != nil {
+			return fmt.Errorf("delete the data folder %s: %w", dataDir, err)
+		}
+	}
+	return nil
+}
+
+// ServiceStatus is what `rc service status` reports.
+type ServiceStatus struct {
+	Installed  bool   `json:"installed"`
+	State      string `json:"state"` // "not_installed", "running", "stopped", ...
+	Version    string `json:"version"`
+	PipeOK     bool   `json:"pipe_ok"`
+	FirewallOK bool   `json:"firewall_ok"`
+	PathOK     bool   `json:"path_ok"`
+}
+
+// Status reports the service and what install set up. It needs no admin
+// rights.
+func Status(m Manager, e Env) ServiceStatus {
+	s := ServiceStatus{State: "not_installed"}
+	if m.Exists(serviceName) {
+		s.Installed = true
+		st, err := m.State(serviceName)
+		if err != nil {
+			st = "unknown"
+		}
+		s.State = st
+	}
+	if v, err := e.NodeVersion(); err == nil {
+		s.PipeOK, s.Version = true, v
+	}
+	s.FirewallOK = e.FirewallOK()
+	s.PathOK = e.PathHas(installDir)
+	return s
+}

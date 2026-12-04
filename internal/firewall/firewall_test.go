@@ -144,3 +144,72 @@ func TestEnsureNotElevatedExistingRuleSilent(t *testing.T) {
 		t.Fatalf("err=%q", errb.String())
 	}
 }
+
+func (f *fake) deletes() [][]string {
+	var d [][]string
+	for _, c := range f.calls {
+		if c[3] == "delete" {
+			d = append(d, c)
+		}
+	}
+	return d
+}
+
+func TestRemoveDeletesOnlyOurExistingRules(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl TCP 47800": true, "RigControl UDP 47801": true}}
+	f.install(t)
+	if err := Remove(47800, 47801); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"netsh", "advfirewall", "firewall", "delete", "rule", "name=RigControl TCP 47800"},
+		{"netsh", "advfirewall", "firewall", "delete", "rule", "name=RigControl UDP 47801"},
+	}
+	got := f.deletes()
+	if len(got) != len(want) {
+		t.Fatalf("deletes = %q", got)
+	}
+	for i := range want {
+		if strings.Join(got[i], "|") != strings.Join(want[i], "|") {
+			t.Fatalf("delete %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestRemoveMissingRulesIsNoop(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl UDP 47801": true}}
+	f.install(t)
+	if err := Remove(47800, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deletes()) != 0 {
+		t.Fatalf("deletes = %q", f.deletes())
+	}
+}
+
+func TestRemoveFailureIsAnError(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl TCP 47800": true}, addCode: 1, addOut: "boom"}
+	f.install(t)
+	err := Remove(47800, 0)
+	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "RigControl TCP 47800") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPresent(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl TCP 47800": true}}
+	f.install(t)
+	if !Present(47800, 0) {
+		t.Fatal("TCP rule present, no discovery port: want true")
+	}
+	if Present(47800, 47801) {
+		t.Fatal("UDP rule missing: want false")
+	}
+	if len(f.adds()) != 0 || len(f.deletes()) != 0 {
+		t.Fatalf("calls = %q", f.calls)
+	}
+	supported = false
+	if Present(47800, 0) {
+		t.Fatal("unsupported: want false")
+	}
+}

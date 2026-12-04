@@ -3,10 +3,13 @@ package cli
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"time"
 
+	"rigcontrol/internal/config"
 	"rigcontrol/internal/desktop"
+	"rigcontrol/internal/winsvc"
 )
 
 // SetDisksTimeout overrides the per-machine disks timeout; it returns a restore func.
@@ -39,6 +42,14 @@ func FakeSCM(run func(name string, start func(context.Context) (func() error, er
 	}
 	agentSession = func() (uint32, bool) { return 1, true } // console session 1, whatever the test PC has
 	return func() { isService, runSCM, spawnAgent, agentSession, secureDataDir = oi, or, osp, oas, osd }
+}
+
+// FakeServiceSystem replaces the service manager and system that
+// `rc service install|uninstall|status` act on. It returns a restore func.
+func FakeServiceSystem(f func(cfg config.Config, out, errw io.Writer) (winsvc.Manager, winsvc.Env, error)) func() {
+	old := serviceSystem
+	serviceSystem = f
+	return func() { serviceSystem = old }
 }
 
 // FakeAgentSpawn replaces session.SpawnAgent in service mode. It returns a

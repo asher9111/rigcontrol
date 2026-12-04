@@ -24,18 +24,18 @@ import (
 )
 
 // serviceName is the SCM name of the Windows service.
-const serviceName = "RigControl"
+const serviceName = winsvc.ServiceName
 
 // Seams for tests: nothing in tests talks to the SCM, spawns the desktop
 // helper, creates its SYSTEM-only pipe or touches the real desktop.
 var (
-	isService    = winsvc.IsService
-	runSCM       = winsvc.Run
-	spawnAgent   = session.SpawnAgent
-	agentSession = session.ActiveSession
-	waitParent   = winsvc.WaitProcess
-	listenAgent  = winsvc.ListenAgentPipe
-	agentDesktop = desktop.NewLocal
+	isService     = winsvc.IsService
+	runSCM        = winsvc.Run
+	spawnAgent    = session.SpawnAgent
+	agentSession  = session.ActiveSession
+	waitParent    = winsvc.WaitProcess
+	listenAgent   = winsvc.ListenAgentPipe
+	agentDesktop  = desktop.NewLocal
 	secureDataDir = acl.SecureDataDir
 )
 
@@ -47,7 +47,7 @@ func init() {
 func newServiceCmd(opts *Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "service",
-		Short: "Run the RigControl node",
+		Short: "Install, run and check the RigControl node",
 		Args:  UsageArgs(cobra.NoArgs),
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -70,7 +70,7 @@ func newServiceCmd(opts *Options) *cobra.Command {
 		},
 	}
 	run.Flags().BoolVar(&noFirewall, "no-firewall", false, "do not add Windows Firewall rules")
-	cmd.AddCommand(run)
+	cmd.AddCommand(run, newServiceInstallCmd(opts), newServiceUninstallCmd(opts), newServiceStatusCmd(opts))
 	return cmd
 }
 
