@@ -29,6 +29,10 @@ func NewClient(st *trust.State, addr string) *Client {
 			DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 			TLSHandshakeTimeout: 10 * time.Second,
 			IdleConnTimeout:     90 * time.Second,
+			// Detect a dead link in ~25 s instead of waiting for TCP
+			// keepalive. There is deliberately no http.Client.Timeout: long
+			// /wait polls and /output?follow streams must not be cut off.
+			HTTP2: &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
 		}},
 	}
 }

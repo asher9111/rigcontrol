@@ -11,6 +11,7 @@ import (
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
 	"rigcontrol/internal/identity"
+	"rigcontrol/internal/jobs"
 	"rigcontrol/internal/trust"
 )
 
@@ -50,6 +51,8 @@ type Server struct {
 	Transfer config.TransferConfig
 	// Audit, when non-nil, records every member request.
 	Audit *audit.Log
+	// Jobs runs submitted jobs; nil makes the job routes answer 503.
+	Jobs *jobs.Manager
 }
 
 // NewServer returns a server with the built-in routes registered. Self.OS and
@@ -66,6 +69,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.Mux.Handle("GET /v1/audit", s.Member(s.handleAudit))
 	s.registerFS()
 	s.registerFile()
+	s.registerJobs()
 	return s
 }
 

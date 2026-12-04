@@ -12,15 +12,16 @@ import (
 
 // Error codes used in the JSON error body.
 const (
-	CodeBadRequest = "bad_request"
-	CodeNotFound   = "not_found"
-	CodeExists     = "exists"
-	CodeLocked     = "locked"
-	CodeChanged    = "changed"
-	CodeNotMember  = "not_member"
-	CodeRevoked    = "revoked"
-	CodeForbidden  = "forbidden"
-	CodeInternal   = "internal"
+	CodeBadRequest  = "bad_request"
+	CodeNotFound    = "not_found"
+	CodeExists      = "exists"
+	CodeLocked      = "locked"
+	CodeChanged     = "changed"
+	CodeNotMember   = "not_member"
+	CodeRevoked     = "revoked"
+	CodeForbidden   = "forbidden"
+	CodeInternal    = "internal"
+	CodeUnavailable = "unavailable"
 )
 
 type errorBody struct {
