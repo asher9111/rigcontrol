@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"rigcontrol/internal/audit"
 )
@@ -22,7 +23,7 @@ const maxAuditBody = 64 << 10
 // secretKeys are argument names whose values are never logged.
 var secretKeys = map[string]bool{
 	"code": true, "proof": true, "ca_key": true, "key": true,
-	"msg_a": true, "msg_b": true, "joiner_confirm": true,
+	"text": true, "msg_a": true, "msg_b": true, "joiner_confirm": true,
 }
 
 // noBodyRoutes never have their request body logged.
@@ -97,11 +98,26 @@ func auditArgs(r *http.Request) map[string]any {
 			}
 		}
 	}
+	if r.Pattern == "POST /v1/input" {
+		scrubInput(args)
+	}
 	redact(args)
 	if len(args) == 0 {
 		return nil
 	}
 	return args
+}
+
+// scrubInput replaces typed text by its length and drops any non-object body,
+// so what was typed never reaches the log (it may be a password).
+func scrubInput(args map[string]any) {
+	if t, ok := args["text"].(string); ok {
+		args["text_len"] = utf8.RuneCountInString(t)
+	}
+	delete(args, "text")
+	if b, ok := args["body"].(string); !ok || !strings.HasPrefix(b, "[not captured") {
+		delete(args, "body")
+	}
 }
 
 func redact(v any) {

@@ -11,10 +11,12 @@ import (
 
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
+	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/identity"
 	"rigcontrol/internal/jobs"
 	"rigcontrol/internal/pairing"
 	"rigcontrol/internal/peers"
+	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/trust"
 )
 
@@ -58,6 +60,10 @@ type Server struct {
 	Audit *audit.Log
 	// Jobs runs submitted jobs; nil makes the job routes answer 503.
 	Jobs *jobs.Manager
+	// System answers sysinfo, ps and kill; nil makes those routes answer 503.
+	System sysinfo.System
+	// Desktop answers screenshot and input; nil makes those routes answer 503.
+	Desktop desktop.Desktop
 	// Pairing is the one-time pairing window (codes are made with
 	// Pairing.Open); nil means no code can be open. Set it before serving.
 	Pairing *pairing.Window
@@ -89,6 +95,8 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.registerFS()
 	s.registerFile()
 	s.registerJobs()
+	s.registerSystem()
+	s.registerDesktop()
 	s.registerTrust()
 	return s
 }
