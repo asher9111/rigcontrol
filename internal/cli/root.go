@@ -30,8 +30,10 @@ func NewRoot(stdout, stderr io.Writer) *cobra.Command {
 		Short:         "RigControl: remote control for PCs on your LAN",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		Args:          UsageArgs(cobra.NoArgs),
 		RunE:          func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return UsageError(err) })
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	pf := root.PersistentFlags()
@@ -50,7 +52,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
 		io.WriteString(stderr, "error: "+err.Error()+"\n")
-		return 1
+		return exitCodeFor(err)
 	}
-	return 0
+	return ExitOK
 }

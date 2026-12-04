@@ -47,7 +47,7 @@ func Default() Config {
 	return Config{
 		Name:          strings.ToLower(host),
 		DataDir:       defaultDataDir(),
-		Pipe:          `\.\pipe\rigcontrol`,
+		Pipe:          "\\\\.\\pipe\\rigcontrol",
 		Port:          47800,
 		DiscoveryPort: 47801,
 		Transfer:      TransferConfig{SendLimitBps: 0, LowIOPriority: true, Parallel: 4},

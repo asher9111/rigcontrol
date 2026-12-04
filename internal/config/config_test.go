@@ -18,7 +18,7 @@ func TestDefault_Values(t *testing.T) {
 	if c.Name != strings.ToLower(c.Name) {
 		t.Fatalf("name not lower-case: %q", c.Name)
 	}
-	if c.Pipe != `\.\pipe\rigcontrol` {
+	if c.Pipe != "\\\\.\\pipe\\rigcontrol" {
 		t.Fatalf("pipe = %q", c.Pipe)
 	}
 }
