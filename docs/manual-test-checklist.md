@@ -21,7 +21,8 @@ item when the expected result happens.
 5. [ ] On a PC where `rc service run` is open in a console, run
    `rc service install` in an admin console.
    Expect: refused with "close the `rc service run` window first"; nothing changed.
-6. [ ] Non-elevated console: `rc service status` and `rc machines`.
+6. [ ] Non-elevated console of the same account that ran the install:
+   `rc service status` and `rc machines`.
    Expect: both work without "access denied".
 
 ## 2. After reboot
@@ -107,8 +108,10 @@ item when the expected result happens.
 35. [ ] With a second local (non-admin) Windows account on the rig, try to
     read `type C:\ProgramData\RigControl\ca.key` and `identity.key`.
     Expect: access denied. `config.json` is readable.
-36. [ ] As that second account, `rc machines`. Expect: works (pipe is open to
-    local users) and it cannot read other data folder files.
+36. [ ] As that second non-admin account, `rc machines`. Expect: it FAILS (the
+    control pipe is limited to the installing account and Administrators). The
+    message wrongly says RigControl isn't running (known quirk). An admin
+    console still works.
 37. [ ] `rc service uninstall` in an admin console, then `rc service status`.
     Expect: service, PATH entry and firewall rules gone; data folder kept;
     the message tells how to remove `C:\Program Files\RigControl`.

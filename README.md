@@ -59,8 +59,10 @@ local network and starts the Windows service. There are no manual steps.
 
        rc machines
 
-After install, a normal (non-admin) console can use `rc` too. Only
-`rc service install` and `rc service uninstall` need an administrator console.
+After install, the account that ran `rc service install` can use `rc` from a
+normal (non-admin) console, and so can Administrators. Other local accounts
+cannot. Only `rc service install` and `rc service uninstall` need an
+administrator console.
 
 If a PC does not show up (different subnet, or UDP blocked so automatic
 discovery cannot see it), add it by address: `rc add 192.168.1.31`.
@@ -275,7 +277,9 @@ keeps the full code.
   log (`rc log`), rotated at 10 MB x 5 files.
 - On a PC with the service installed, everything in `C:\ProgramData\RigControl`
   (keys, group data, logs) is readable only by SYSTEM and Administrators. Only
-  `config.json` is readable by local users, so a normal console can use `rc`.
+  `config.json` is readable by local users, so `rc` can find the pipe name and
+  settings. Who may use the control pipe is set separately (`allowed_sids`):
+  SYSTEM, Administrators and the account that ran `rc service install`.
 
 ## Known limitations right now
 
