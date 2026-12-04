@@ -40,10 +40,11 @@ Do these once. You need an administrator console on each PC.
 
        rc group pair
 
-   It prints an 8-character code, valid 10 minutes, 3 tries.
+   It prints an 8-character code shown as XXXX-XXXX, valid 10 minutes, 3 tries.
+   Dashes and upper/lower case do not matter when you type it.
 4. On each other PC, join using the main PC's IP address and that code:
 
-       rc group join 192.168.1.20 K7QX2M4P
+       rc group join 192.168.1.20 K7QX-2M4P
 
 5. Check that everything is online (run on any PC):
 
@@ -96,7 +97,10 @@ Useful options on `pull`/`push`/`cp`:
 A transfer is a job running on the destination PC. Ctrl+C or a dropped
 connection never cancels it; it only stops you watching. Pick it up again with:
 
-    rc wait astrorig/<job-id>       (the id is printed when the job starts)
+    rc wait <machine>/<id>
+
+Copy the `job: ...` line that pull/push/cp/exec print when they start. The job
+lives on the destination PC, so for a pull the machine name is this PC's own.
 
 More commands:
 
@@ -134,7 +138,8 @@ print JSON lines, one event per line). Scripts and Claude should always use
 | 3 | Machine unreachable (or the connection to it was lost; job state unknown, check `rc jobs`) |
 | 4 | Partial transfer failure (some files copied, some failed) |
 
-`rc exec` and `rc wait` on an exec job exit with the remote command's own code.
+`rc exec` and `rc wait` on an exec job exit with the remote command's own code,
+so 3 or 4 can also come from the command itself; use `--json` to tell them apart.
 
 ## Security model
 
@@ -146,7 +151,7 @@ print JSON lines, one event per line). Scripts and Claude should always use
   group-signed certificate.
 - Joining uses a one-time 8-character code (CPace key exchange): valid 10
   minutes, 3 attempts, so it cannot be guessed or sniffed from the network.
-- Only LAN addresses are accepted (private, link-local, loopback or your allowlist).
+- Only LAN addresses are accepted (private, link-local, loopback or your allowlist, `allow_cidrs` in `config.json` in the data folder).
 - `rc group revoke <machine>` removes a PC for good; `rc group rekey` replaces
   the whole CA. Everything done through the peer API is written to an audit
   log (`rc log`), rotated at 10 MB x 5 files.
