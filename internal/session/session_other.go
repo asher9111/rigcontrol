@@ -2,14 +2,12 @@
 
 package session
 
-import "os/exec"
-
 type unsupported struct{}
 
 // NewWTS returns a Launcher whose methods all return ErrUnsupported.
 func NewWTS() Launcher { return unsupported{} }
 
-func (unsupported) PrepareUserCmd(*exec.Cmd) (func(), error)  { return func() {}, ErrUnsupported }
+func (unsupported) StartUser(UserSpec) (UserProcess, error)   { return nil, ErrUnsupported }
 func (unsupported) StartAsUser([]string, string) (int, error) { return 0, ErrUnsupported }
 
 // SpawnAgent returns ErrUnsupported.

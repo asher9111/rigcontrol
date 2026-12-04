@@ -6,7 +6,7 @@ package session
 
 import (
 	"errors"
-	"os/exec"
+	"io"
 
 	"rigcontrol/internal/desktop"
 )
@@ -22,12 +22,33 @@ var (
 
 // Launcher runs programs as the user logged in at the console.
 type Launcher interface {
-	// PrepareUserCmd makes cmd run as the logged-in user with the user's
-	// environment (cmd.Env entries the caller already set win). Other
-	// SysProcAttr fields are kept. cleanup is never nil and must be called
-	// after cmd.Wait (or if cmd is never started); it is safe to call twice.
-	PrepareUserCmd(cmd *exec.Cmd) (cleanup func(), err error)
+	// StartUser starts spec as the logged-in user on the interactive desktop,
+	// without a window, with output captured.
+	StartUser(spec UserSpec) (UserProcess, error)
 	// StartAsUser starts argv on the user's desktop in a new console and
 	// does not wait for it.
 	StartAsUser(argv []string, cwd string) (pid int, err error)
+}
+
+// UserSpec describes a process StartUser runs.
+type UserSpec struct {
+	Argv []string // Argv[0] is resolved on the user's PATH/PATHEXT
+	Cwd  string
+	Env  []string // extra entries; they override the user's environment
+	// Stdout and Stderr receive the output; nil discards it. Stdin is NUL.
+	Stdout, Stderr io.Writer
+}
+
+// UserProcess is a process started by StartUser.
+type UserProcess interface {
+	Pid() int
+	// Wait waits for the process to exit and for its output to be copied;
+	// output still held open by surviving grandchildren is dropped after a
+	// short delay.
+	Wait() (exitCode int, err error)
+	// Kill terminates the process and everything it started.
+	Kill() error
+	// Close releases the handles; survivors keep running. Call it after
+	// Wait. It is safe to call more than once.
+	Close()
 }

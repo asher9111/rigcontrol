@@ -5,10 +5,7 @@ package session
 import (
 	"errors"
 	"fmt"
-	"os/exec"
-	"strings"
-	"sync"
-	"syscall"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -18,11 +15,14 @@ import (
 // attached to the console (e.g. during a session switch).
 const noSession = 0xFFFFFFFF
 
-// userDesktop is the interactive window station and desktop.
+// userDesktop is the interactive window station and desktop. Processes we
+// start with a user token must land there: the service's own window station
+// lives in session 0 and is inaccessible to them (user32 init would fail
+// with STATUS_DLL_INIT_FAILED).
 const userDesktop = `winsta0\default`
 
-// Injectable for tests: tests never query real tokens or start processes as
-// another user.
+// Injectable for tests: tests never query real tokens or call
+// CreateProcessAsUser.
 var (
 	activeConsoleSessionID = windows.WTSGetActiveConsoleSessionId
 	queryUserToken         = func(session uint32) (windows.Token, error) {
@@ -30,8 +30,11 @@ var (
 		err := windows.WTSQueryUserToken(session, &tok)
 		return tok, err
 	}
-	runningAsSystem = isLocalSystem
+	runningAsSystem     = isLocalSystem
+	createProcessAsUser = windows.CreateProcessAsUser
 )
+
+var errEmptyCommand = errors.New("session: empty command")
 
 // isLocalSystem reports whether this process's token user is S-1-5-18.
 func isLocalSystem() bool {
@@ -65,58 +68,50 @@ func userToken() (windows.Token, error) {
 	return tok, nil
 }
 
+// userLaunch gets the user token and the user's environment (merged with
+// extra) and resolves argv[0] on the user's PATH. The caller closes tok.
+func userLaunch(argv []string, cwd string, extra []string) (tok windows.Token, app string, env []string, err error) {
+	if len(argv) == 0 {
+		return 0, "", nil, errEmptyCommand
+	}
+	if !runningAsSystem() {
+		return 0, "", nil, ErrNotService
+	}
+	if tok, err = userToken(); err != nil {
+		return 0, "", nil, err
+	}
+	userEnv, err := tok.Environ(false)
+	if err != nil {
+		tok.Close()
+		return 0, "", nil, fmt.Errorf("session: user environment: %w", err)
+	}
+	env = mergeEnv(userEnv, extra)
+	if app, err = resolveOnUserPath(argv[0], cwd, env); err != nil {
+		tok.Close()
+		return 0, "", nil, fmt.Errorf("session: %w", err)
+	}
+	return tok, app, env, nil
+}
+
 type wts struct{}
 
 // NewWTS returns the Launcher that uses the console session's user token.
 // Its methods need the process to run as SYSTEM (ErrNotService otherwise).
 func NewWTS() Launcher { return wts{} }
 
-func (wts) PrepareUserCmd(cmd *exec.Cmd) (func(), error) {
-	noop := func() {}
-	if !runningAsSystem() {
-		return noop, ErrNotService
-	}
-	tok, err := userToken()
-	if err != nil {
-		return noop, err
-	}
-	if err := ensureStationAccess(tok); err != nil {
-		tok.Close()
-		return noop, err
-	}
-	env, err := tok.Environ(false)
-	if err != nil {
-		tok.Close()
-		return noop, fmt.Errorf("session: user environment: %w", err)
-	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.Token = syscall.Token(tok)
-	cmd.Env = mergeEnv(env, cmd.Env)
-	var once sync.Once
-	return func() { once.Do(func() { tok.Close() }) }, nil
-}
-
 func (wts) StartAsUser(argv []string, cwd string) (int, error) {
-	if len(argv) == 0 {
-		return 0, errors.New("session: empty command")
-	}
-	if !runningAsSystem() {
-		return 0, ErrNotService
-	}
-	tok, err := userToken()
+	tok, app, env, err := userLaunch(argv, cwd, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tok.Close()
-	var env *uint16
-	if err := windows.CreateEnvironmentBlock(&env, tok, false); err != nil {
-		return 0, fmt.Errorf("session: user environment: %w", err)
+	pi, err := createAsUser(tok, launch{app: app, argv: argv, cwd: cwd, env: env, flags: windows.CREATE_NEW_CONSOLE})
+	if err != nil {
+		return 0, err
 	}
-	defer windows.DestroyEnvironmentBlock(env)
-	return createAsUser(tok, "", argv, cwd, env,
-		windows.CREATE_UNICODE_ENVIRONMENT|windows.CREATE_NEW_CONSOLE)
+	windows.CloseHandle(pi.Thread)
+	windows.CloseHandle(pi.Process)
+	return int(pi.ProcessId), nil
 }
 
 // SpawnAgent starts exe with args as SYSTEM in the active console session,
@@ -147,73 +142,101 @@ func SpawnAgent(exe string, args []string) (pid int, sessionID uint32, err error
 		return 0, 0, fmt.Errorf("session: set token session %d: %w", id, err)
 	}
 	argv := append([]string{exe}, args...)
-	pid, err = createAsUser(dup, exe, argv, "", nil, windows.CREATE_NO_WINDOW)
+	pi, err := createAsUser(dup, launch{app: exe, argv: argv, flags: windows.CREATE_NO_WINDOW})
 	if err != nil {
 		return 0, 0, err
 	}
-	return pid, id, nil
+	windows.CloseHandle(pi.Thread)
+	windows.CloseHandle(pi.Process)
+	return int(pi.ProcessId), id, nil
 }
 
-// createAsUser starts argv with tok on the interactive desktop, closes the
-// process and thread handles and returns the PID. app may be empty (argv[0]
-// is then searched for); env may be nil (inherit ours).
-func createAsUser(tok windows.Token, app string, argv []string, cwd string, env *uint16, flags uint32) (int, error) {
-	var appName, dir *uint16
-	var err error
-	if app != "" {
-		if appName, err = windows.UTF16PtrFromString(app); err != nil {
-			return 0, err
-		}
-	}
-	if cwd != "" {
-		if dir, err = windows.UTF16PtrFromString(cwd); err != nil {
-			return 0, err
-		}
-	}
-	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(argv))
+// launch describes one CreateProcessAsUser call.
+type launch struct {
+	app   string // resolved program path
+	argv  []string
+	cwd   string             // "" = ours
+	env   []string           // nil = inherit ours
+	flags uint32             // creation flags
+	std   *[3]windows.Handle // stdin, stdout, stderr (inheritable); nil = none
+}
+
+// createAsUser starts l with tok on the interactive desktop and returns the
+// process information; the caller closes pi.Process and pi.Thread. With std
+// handles set, only those handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
+func createAsUser(tok windows.Token, l launch) (windows.ProcessInformation, error) {
+	var pi windows.ProcessInformation
+	appName, err := windows.UTF16PtrFromString(l.app)
 	if err != nil {
-		return 0, err
+		return pi, err
+	}
+	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(l.argv))
+	if err != nil {
+		return pi, err
+	}
+	var dir *uint16
+	if l.cwd != "" {
+		if dir, err = windows.UTF16PtrFromString(l.cwd); err != nil {
+			return pi, err
+		}
 	}
 	desktop, err := windows.UTF16PtrFromString(userDesktop)
 	if err != nil {
-		return 0, err
+		return pi, err
 	}
-	si := windows.StartupInfo{Desktop: desktop}
-	si.Cb = uint32(unsafe.Sizeof(si))
-	var pi windows.ProcessInformation
-	if err := windows.CreateProcessAsUser(tok, appName, cmdLine, nil, nil, false, flags, env, dir, &si, &pi); err != nil {
-		return 0, fmt.Errorf("session: start %s: %w", argv[0], err)
-	}
-	windows.CloseHandle(pi.Thread)
-	windows.CloseHandle(pi.Process)
-	return int(pi.ProcessId), nil
-}
-
-// mergeEnv returns base with every variable that over also sets replaced by
-// over's entry (names compare case-insensitively, as on Windows).
-func mergeEnv(base, over []string) []string {
-	set := make(map[string]bool, len(over))
-	for _, kv := range over {
-		k, _ := splitEnv(kv)
-		set[strings.ToUpper(k)] = true
-	}
-	out := make([]string, 0, len(base)+len(over))
-	for _, kv := range base {
-		if k, _ := splitEnv(kv); !set[strings.ToUpper(k)] {
-			out = append(out, kv)
+	flags := l.flags
+	var envBlock *uint16
+	if l.env != nil {
+		if envBlock, err = makeEnvBlock(l.env); err != nil {
+			return pi, err
 		}
+		flags |= windows.CREATE_UNICODE_ENVIRONMENT
 	}
-	return append(out, over...)
+
+	var si windows.StartupInfoEx
+	si.Cb = uint32(unsafe.Sizeof(windows.StartupInfo{}))
+	si.Desktop = desktop
+	inherit := false
+	if l.std != nil {
+		al, err := windows.NewProcThreadAttributeList(1)
+		if err != nil {
+			return pi, fmt.Errorf("session: attribute list: %w", err)
+		}
+		defer al.Delete()
+		handles := l.std[:]
+		if err := al.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+			unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
+			return pi, fmt.Errorf("session: handle list: %w", err)
+		}
+		si.Cb = uint32(unsafe.Sizeof(si))
+		si.ProcThreadAttributeList = al.List()
+		si.Flags = windows.STARTF_USESTDHANDLES
+		si.StdInput, si.StdOutput, si.StdErr = l.std[0], l.std[1], l.std[2]
+		flags |= windows.EXTENDED_STARTUPINFO_PRESENT
+		inherit = true
+	}
+	if err := createProcessAsUser(tok, appName, cmdLine, nil, nil, inherit, flags, envBlock, dir, &si.StartupInfo, &pi); err != nil {
+		return windows.ProcessInformation{}, fmt.Errorf("session: start %s: %w", l.app, err)
+	}
+	return pi, nil
 }
 
-// splitEnv splits "NAME=value". A leading '=' belongs to the name, as in the
-// per-drive "=C:=C:\dir" entries.
-func splitEnv(kv string) (name, value string) {
-	if kv == "" {
-		return "", ""
+// makeEnvBlock builds a CREATE_UNICODE_ENVIRONMENT block: NUL-terminated
+// "NAME=value" strings followed by an empty string.
+func makeEnvBlock(env []string) (*uint16, error) {
+	var b []uint16
+	for _, kv := range env {
+		for i := 0; i < len(kv); i++ {
+			if kv[i] == 0 {
+				return nil, fmt.Errorf("session: environment entry %q contains NUL", kv)
+			}
+		}
+		b = append(b, utf16.Encode([]rune(kv))...)
+		b = append(b, 0)
 	}
-	if i := strings.IndexByte(kv[1:], '=') + 1; i > 0 {
-		return kv[:i], kv[i+1:]
+	if len(b) == 0 {
+		b = append(b, 0) // an empty block still needs its terminator pair
 	}
-	return kv, ""
+	b = append(b, 0)
+	return &b[0], nil
 }
