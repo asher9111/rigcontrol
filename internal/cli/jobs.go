@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -253,11 +254,14 @@ func plural(n int, one, many string) string {
 }
 
 // record is one line of a job's output.jsonl.
+// stdout/stderr bytes are in Data (UTF-8 text) or DataB64 (any other bytes,
+// e.g. an OEM code page, base64).
 type record struct {
-	T      string          `json:"t"`
-	Stream string          `json:"stream"`
-	Data   *string         `json:"data,omitempty"`
-	Event  json.RawMessage `json:"event,omitempty"`
+	T       string          `json:"t"`
+	Stream  string          `json:"stream"`
+	Data    *string         `json:"data,omitempty"`
+	DataB64 string          `json:"data_b64,omitempty"`
+	Event   json.RawMessage `json:"event,omitempty"`
 }
 
 // recordPrinter shows job output records: raw JSON lines under --json,
@@ -294,7 +298,16 @@ func (p *recordPrinter) print(line []byte) {
 	}
 	switch rec.Stream {
 	case "stdout", "stderr":
-		if rec.Data == nil {
+		var b []byte
+		switch {
+		case rec.Data != nil:
+			b = []byte(*rec.Data)
+		case rec.DataB64 != "":
+			var err error
+			if b, err = base64.StdEncoding.DecodeString(rec.DataB64); err != nil {
+				return
+			}
+		default:
 			return
 		}
 		p.clear()
@@ -302,7 +315,7 @@ func (p *recordPrinter) print(line []byte) {
 		if rec.Stream == "stderr" {
 			w = p.cmd.ErrOrStderr()
 		}
-		io.WriteString(w, *rec.Data)
+		w.Write(b) // raw bytes: the terminal decodes them as the program meant
 	case "event":
 		if !p.progress {
 			return

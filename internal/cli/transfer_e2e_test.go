@@ -412,3 +412,27 @@ func TestE2E_WaitNodeStoppedExits3(t *testing.T) {
 		t.Fatalf("code %d, want 3 naming %s: %q", code, ref, errs)
 	}
 }
+
+// Command output that is not UTF-8 (an OEM code page) reaches the terminal
+// byte for byte, live and through rc output.
+func TestE2E_ExecNonUTF8OutputByteExact(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses cmd.exe")
+	}
+	ns := testenv.Group(t, "rig", "work")
+	work := ns[1]
+	raw := "\x8f\xe0\xa8\xa2\xa5\xe2 caf\x82 \xe2\x9c\x93\r\n" // CP866, CP437, then UTF-8
+	f := filepath.Join(t.TempDir(), "oem.txt")
+	if err := os.WriteFile(f, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errs, code := work.RC("exec", "rig", "--", "cmd", "/c", "type", f)
+	if code != 0 || out != raw {
+		t.Fatalf("exec: %d out=%q err=%q", code, out, errs)
+	}
+	ref := regexp.MustCompile(`rig/[0-9a-f]+`).FindString(errs)
+	out, errs, code = work.RC("output", ref, "--follow")
+	if code != 0 || out != raw {
+		t.Fatalf("output --follow: %d out=%q want %q err=%q", code, out, raw, errs)
+	}
+}

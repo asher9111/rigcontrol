@@ -8,6 +8,7 @@ package jobs
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Job states.
@@ -395,6 +397,7 @@ func (m *Manager) run(ctx context.Context, e *entry) {
 	out := &Output{f: f, e: e, now: m.now}
 
 	code, summary, runErr := safeRun(ctx, m.runners[snap.Spec.Kind], snap, out)
+	out.flush()
 	f.Close()
 
 	m.mu.Lock()
@@ -611,13 +614,20 @@ type Output struct {
 	f   *os.File
 	e   *entry
 	now func() time.Time
+
+	smu     sync.Mutex
+	streams map[string]*streamWriter
 }
 
+// record is one line of output.jsonl. A stdout/stderr chunk that is valid
+// UTF-8 is stored as text in Data; any other chunk (e.g. a console program's
+// OEM code page) is stored byte-exact as base64 in DataB64.
 type record struct {
-	T      string          `json:"t"`
-	Stream string          `json:"stream"`
-	Data   *string         `json:"data,omitempty"`
-	Event  json.RawMessage `json:"event,omitempty"`
+	T       string          `json:"t"`
+	Stream  string          `json:"stream"`
+	Data    *string         `json:"data,omitempty"`
+	DataB64 string          `json:"data_b64,omitempty"`
+	Event   json.RawMessage `json:"event,omitempty"`
 }
 
 func (o *Output) write(r record) {
@@ -633,20 +643,97 @@ func (o *Output) write(r record) {
 	o.e.notify()
 }
 
+// streamWriter records one output stream. A UTF-8 sequence cut off at the end
+// of a chunk is held back and prepended to the next one (or flushed when the
+// job ends), so a character split across two pipe reads stays whole.
 type streamWriter struct {
 	o      *Output
 	stream string
+
+	mu    sync.Mutex
+	carry []byte
 }
 
-// Write records the whole chunk (possibly a partial line) as one record.
-func (w streamWriter) Write(p []byte) (int, error) {
-	s := string(p)
-	w.o.write(record{Stream: w.stream, Data: &s})
+// Write records the chunk (possibly a partial line) as one record.
+func (w *streamWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	data := append(w.carry, p...)
+	w.carry = nil
+	if cut := incompleteTail(data); cut < len(data) {
+		w.carry = append([]byte(nil), data[cut:]...)
+		data = data[:cut]
+	}
+	w.emit(data)
 	return len(p), nil
 }
 
-func (o *Output) Stdout() io.Writer { return streamWriter{o, "stdout"} }
-func (o *Output) Stderr() io.Writer { return streamWriter{o, "stderr"} }
+// flush records any held-back bytes.
+func (w *streamWriter) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	data := w.carry
+	w.carry = nil
+	w.emit(data)
+}
+
+func (w *streamWriter) emit(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	r := record{Stream: w.stream}
+	if utf8.Valid(data) {
+		s := string(data)
+		r.Data = &s
+	} else {
+		r.DataB64 = base64.StdEncoding.EncodeToString(data)
+	}
+	w.o.write(r)
+}
+
+// incompleteTail returns where a trailing, possibly incomplete UTF-8 sequence
+// starts in b (len(b) when b ends on a complete character or invalid byte).
+func incompleteTail(b []byte) int {
+	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax+1; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return i
+			}
+			break
+		}
+	}
+	return len(b)
+}
+
+func (o *Output) streamWriter(name string) *streamWriter {
+	o.smu.Lock()
+	defer o.smu.Unlock()
+	if o.streams == nil {
+		o.streams = map[string]*streamWriter{}
+	}
+	w := o.streams[name]
+	if w == nil {
+		w = &streamWriter{o: o, stream: name}
+		o.streams[name] = w
+	}
+	return w
+}
+
+func (o *Output) Stdout() io.Writer { return o.streamWriter("stdout") }
+func (o *Output) Stderr() io.Writer { return o.streamWriter("stderr") }
+
+// flush records bytes the streams still hold back; the job has ended.
+func (o *Output) flush() {
+	o.smu.Lock()
+	ws := make([]*streamWriter, 0, len(o.streams))
+	for _, w := range o.streams {
+		ws = append(ws, w)
+	}
+	o.smu.Unlock()
+	for _, w := range ws {
+		w.flush()
+	}
+}
 
 // Event records a structured progress event.
 func (o *Output) Event(v any) {
