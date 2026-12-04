@@ -54,16 +54,3 @@ var (
 	// ErrNoDesktop is returned when no interactive desktop is available.
 	ErrNoDesktop = errors.New("desktop: no interactive desktop available")
 )
-
-type unavailable struct{}
-
-// Unavailable returns a Desktop whose methods all return ErrNoDesktop. The
-// Windows service uses it where the in-process desktop cannot work (session 0
-// cannot see the user's screen) until a session agent backs the desktop.
-func Unavailable() Desktop { return unavailable{} }
-
-func (unavailable) Monitors(context.Context) ([]Monitor, error) { return nil, ErrNoDesktop }
-func (unavailable) Screenshot(context.Context, int) ([]byte, Rect, error) {
-	return nil, Rect{}, ErrNoDesktop
-}
-func (unavailable) Input(context.Context, InputEvent) error { return ErrNoDesktop }

@@ -87,13 +87,13 @@ func pipeDialer(name string) func(context.Context) (net.Conn, error) {
 }
 
 // startAgent serves d on a test pipe until the test ends.
-func startAgent(t *testing.T, d Desktop, idle time.Duration) (string, <-chan error, context.CancelFunc) {
+func startAgent(t *testing.T, d Desktop) (string, <-chan error, context.CancelFunc) {
 	t.Helper()
 	ln, name := testPipe(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	stopped := make(chan struct{})
-	go func() { done <- serveAgent(ctx, ln, d, idle); close(stopped) }()
+	go func() { done <- ServeAgent(ctx, ln, d); close(stopped) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -116,7 +116,7 @@ func TestAgent_RoundTripOverPipe(t *testing.T) {
 		png:  png,
 		rect: Rect{X: -3840, Y: 0, W: 7680, H: 2160},
 	}
-	name, _, _ := startAgent(t, fake, time.Hour)
+	name, _, _ := startAgent(t, fake)
 	c := NewAgentClient(pipeDialer(name))
 	ctx := context.Background()
 
@@ -174,7 +174,7 @@ func TestAgent_RoundTripOverPipe(t *testing.T) {
 
 func TestAgent_RejectsBadRequests(t *testing.T) {
 	fake := &fakeDesktop{}
-	name, _, _ := startAgent(t, fake, time.Hour)
+	name, _, _ := startAgent(t, fake)
 	c := NewAgentClient(pipeDialer(name))
 	ctx := context.Background()
 
@@ -211,7 +211,7 @@ func TestAgent_CallTimeout(t *testing.T) {
 	defer func(old time.Duration) { agentCallTimeout = old }(agentCallTimeout)
 	agentCallTimeout = 200 * time.Millisecond
 	fake := &fakeDesktop{block: true}
-	name, _, _ := startAgent(t, fake, time.Hour)
+	name, _, _ := startAgent(t, fake)
 	c := NewAgentClient(pipeDialer(name))
 	start := time.Now()
 	_, _, err := c.Screenshot(context.Background(), -1)
@@ -223,32 +223,8 @@ func TestAgent_CallTimeout(t *testing.T) {
 	}
 }
 
-// The agent exits once no client has been connected for the idle time; an
-// open connection keeps it alive.
-func TestAgent_ExitsWhenIdle(t *testing.T) {
-	name, done, _ := startAgent(t, &fakeDesktop{}, 300*time.Millisecond)
-	conn, err := winio.DialPipeContext(context.Background(), name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		t.Fatalf("agent exited with a client connected: %v", err)
-	case <-time.After(time.Second):
-	}
-	conn.Close()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("ServeAgent = %v, want nil after idle", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("agent did not exit when idle")
-	}
-}
-
 func TestAgent_StopsOnCancel(t *testing.T) {
-	_, done, cancel := startAgent(t, &fakeDesktop{}, time.Hour)
+	_, done, cancel := startAgent(t, &fakeDesktop{})
 	cancel()
 	select {
 	case err := <-done:

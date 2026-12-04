@@ -92,8 +92,9 @@ func newAgentCmd(_ *Options) *cobra.Command {
 	return cmd
 }
 
-// runAgent serves the console desktop on pipe until ctx is done, the parent
-// process exits, or no client has connected for 10 minutes.
+// runAgent serves the console desktop on pipe until ctx is done or the
+// parent process (the service) exits. It has no idle exit: it stays up for
+// as long as the service runs, so desktop calls never hit a restart gap.
 func runAgent(ctx context.Context, pipe string, parent int) error {
 	ln, err := listenAgent(pipe)
 	if err != nil {

@@ -1,10 +1,6 @@
 package desktop
 
-import (
-	"context"
-	"errors"
-	"testing"
-)
+import "testing"
 
 func TestToAbsolute_SingleMonitor(t *testing.T) {
 	v := Rect{0, 0, 1920, 1080}
@@ -58,18 +54,5 @@ func TestScreenshotAndClickShareCoordinates(t *testing.T) {
 		if ax != wantX || ay != wantY {
 			t.Errorf("pixel %v: got %d,%d want %d,%d", p, ax, ay, wantX, wantY)
 		}
-	}
-}
-
-func TestUnavailable(t *testing.T) {
-	d := Unavailable()
-	if _, err := d.Monitors(context.Background()); !errors.Is(err, ErrNoDesktop) {
-		t.Fatalf("Monitors: %v", err)
-	}
-	if _, _, err := d.Screenshot(context.Background(), -1); !errors.Is(err, ErrNoDesktop) {
-		t.Fatalf("Screenshot: %v", err)
-	}
-	if err := d.Input(context.Background(), InputEvent{Kind: "move"}); !errors.Is(err, ErrNoDesktop) {
-		t.Fatalf("Input: %v", err)
 	}
 }

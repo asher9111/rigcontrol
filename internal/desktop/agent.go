@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -28,13 +27,12 @@ const (
 	agentCodeInternal  = "internal"
 )
 
-var (
-	agentIdle        = 10 * time.Minute // ServeAgent exits after this long without a client
-	agentCallTimeout = 10 * time.Second // per AgentClient call
-)
+// agentCallTimeout bounds each AgentClient call.
+var agentCallTimeout = 10 * time.Second
 
-// ServeAgent serves d on ln until ctx is done or no client has been connected
-// for 10 minutes; either way it returns nil. It closes ln.
+// ServeAgent serves d on ln until ctx is done, then returns nil. It closes
+// ln. The agent lives as long as the service does (its parent watch), so it
+// is always there when a screenshot is asked for.
 //
 //	GET  /monitors            → []Monitor
 //	GET  /screenshot?monitor= → PNG, X-RC-Rect: x,y,w,h
@@ -42,63 +40,24 @@ var (
 //
 // Errors are {"error":{"code","message"}}; code no_desktop is ErrNoDesktop.
 func ServeAgent(ctx context.Context, ln net.Listener, d Desktop) error {
-	return serveAgent(ctx, ln, d, agentIdle)
-}
-
-func serveAgent(ctx context.Context, ln net.Listener, d Desktop, idle time.Duration) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	w := newIdleWatch(idle, cancel)
-	defer w.stop()
 	srv := &http.Server{
 		Handler:           agentHandler(d),
 		ReadHeaderTimeout: 10 * time.Second,
-		ConnState:         w.connState,
 	}
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
-		<-ctx.Done()
-		srv.Close()
+		select {
+		case <-ctx.Done():
+			srv.Close()
+		case <-stop:
+		}
 	}()
 	err := srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
-}
-
-// idleWatch calls fire once no connection has been open for idle.
-type idleWatch struct {
-	mu     sync.Mutex
-	open   int
-	idle   time.Duration
-	timer  *time.Timer
-	closed bool
-}
-
-func newIdleWatch(idle time.Duration, fire func()) *idleWatch {
-	return &idleWatch{idle: idle, timer: time.AfterFunc(idle, fire)}
-}
-
-func (w *idleWatch) connState(_ net.Conn, s http.ConnState) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	switch s {
-	case http.StateNew:
-		w.open++
-		w.timer.Stop()
-	case http.StateClosed, http.StateHijacked:
-		w.open--
-		if w.open == 0 && !w.closed {
-			w.timer.Reset(w.idle)
-		}
-	}
-}
-
-func (w *idleWatch) stop() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.closed = true
-	w.timer.Stop()
 }
 
 func agentHandler(d Desktop) http.Handler {
@@ -192,7 +151,7 @@ func NewAgentClient(dial func(ctx context.Context) (net.Conn, error)) *AgentClie
 			return c, nil
 		},
 		// A fresh connection per call always reaches the current session's
-		// agent, and lets an idle agent see that nobody is connected.
+		// agent.
 		DisableKeepAlives:  true,
 		DisableCompression: true,
 	}}}
