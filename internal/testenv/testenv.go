@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
+	"time"
 
 	"rigcontrol/internal/cli"
 	"rigcontrol/internal/config"
@@ -141,6 +142,17 @@ func Group(t *testing.T, names ...string) []*Node {
 		}
 		must(t, host.LocalJSON(http.MethodPost, "/local/group/pair-code", struct{}{}, &pc))
 		must(t, n.LocalJSON(http.MethodPost, "/local/group/join", map[string]any{"addr": host.Addr(), "code": pc.Code}, nil))
+		// The host learns the joiner's address in the background; wait for
+		// it, so it cannot land later and undo a test's registry changes.
+		fp := n.Svc.Trust().Fingerprint()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if p, ok := host.Svc.Peers().ByFingerprint(fp); ok && p.Addr != "" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("host %s never learned the address of %s", host.Name, n.Name)
+			}
+		}
 	}
 	for _, a := range nodes {
 		for _, b := range nodes {
