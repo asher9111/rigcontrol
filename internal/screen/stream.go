@@ -1,0 +1,179 @@
+package screen
+
+import (
+	"context"
+	"fmt"
+	"image"
+	"sync"
+	"time"
+)
+
+const (
+	diffTile      = 64
+	keepaliveIdle = 2 * time.Second
+)
+
+// Capturer produces screen images of one monitor.
+type Capturer interface {
+	// Rect is the captured area in virtual-desktop coordinates.
+	Rect() image.Rectangle
+	// Next returns the newest image and the monitor-relative tiles that
+	// changed since the previous call. img == nil means nothing changed
+	// before timeout.
+	Next(timeout time.Duration) (img *image.RGBA, dirty []image.Rectangle, err error)
+	Close() error
+}
+
+// Options configures a stream.
+type Options struct {
+	Monitor int
+	FPS     int
+	Quality Quality
+}
+
+// Validate checks the option values.
+func (o Options) Validate() error {
+	switch o.FPS {
+	case 5, 10, 20:
+	default:
+		return fmt.Errorf("fps must be 5, 10 or 20, got %d", o.FPS)
+	}
+	if o.Monitor < 0 {
+		return fmt.Errorf("monitor must be >= 0, got %d", o.Monitor)
+	}
+	if _, err := ParseQuality(string(o.Quality)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// config holds the injectable parts of the loop (tests replace the ticker).
+type config struct {
+	newTicker func(d time.Duration) (<-chan time.Time, func())
+}
+
+func realTicker(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+	return t.C, t.Stop
+}
+
+// Stream writes the header, then frames for everything the capturer reports,
+// until ctx is cancelled (nil) or capturing/writing fails. Capturing never
+// waits for the network: while the sender is busy, dirty tiles accumulate
+// and only the newest image is kept.
+func Stream(ctx context.Context, c Capturer, o Options, w *Writer) error {
+	return stream(ctx, c, o, w, config{newTicker: realTicker})
+}
+
+// pending is the hand-off slot between the capture loop and the sender.
+type pending struct {
+	mu        sync.Mutex
+	img       *image.RGBA
+	dirty     []image.Rectangle
+	keepalive bool
+}
+
+func stream(ctx context.Context, c Capturer, o Options, w *Writer, cfg config) error {
+	if err := o.Validate(); err != nil {
+		return err
+	}
+	q := o.Quality
+	if q == "" {
+		q = QualityBalanced
+	}
+	if err := w.Header(Header{Rect: c.Rect(), Monitor: o.Monitor}); err != nil {
+		return err
+	}
+
+	var slot pending
+	notify := make(chan struct{}, 1) // capacity 1: "slot has something"
+	stop := make(chan struct{})
+	senderErr := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var seq uint32
+		for {
+			select {
+			case <-stop:
+				return
+			case <-notify:
+			}
+			slot.mu.Lock()
+			img, dirty, ka := slot.img, slot.dirty, slot.keepalive
+			slot.img, slot.dirty, slot.keepalive = nil, nil, false
+			slot.mu.Unlock()
+			var err error
+			if img != nil {
+				seq++
+				err = sendFrame(w, seq, img, dirty, q)
+			} else if ka {
+				err = w.Keepalive()
+			}
+			if err != nil {
+				senderErr <- err
+				return
+			}
+		}
+	}()
+	finish := func() { close(stop); wg.Wait() }
+
+	interval := time.Second / time.Duration(o.FPS)
+	ticks, stopTicker := cfg.newTicker(interval)
+	defer stopTicker()
+	var lastSend time.Time
+	for {
+		var now time.Time
+		select {
+		case <-ctx.Done():
+			finish()
+			return nil
+		case err := <-senderErr:
+			finish()
+			return err
+		case now = <-ticks:
+		}
+		if lastSend.IsZero() {
+			lastSend = now
+		}
+		img, dirty, err := c.Next(interval)
+		if err != nil {
+			finish()
+			_ = w.Error("capture_failed", err.Error())
+			return err
+		}
+		queued := false
+		if img != nil && len(dirty) > 0 {
+			slot.mu.Lock()
+			slot.img = img
+			slot.dirty = Merge(slot.dirty, dirty)
+			slot.mu.Unlock()
+			queued = true
+		} else if now.Sub(lastSend) >= keepaliveIdle {
+			slot.mu.Lock()
+			slot.keepalive = true
+			slot.mu.Unlock()
+			queued = true
+		}
+		if queued {
+			lastSend = now
+			select {
+			case notify <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func sendFrame(w *Writer, seq uint32, img *image.RGBA, dirty []image.Rectangle, q Quality) error {
+	f := Frame{Seq: seq}
+	for _, r := range dirty {
+		t, err := EncodeTile(img, r, q)
+		if err != nil {
+			return err
+		}
+		f.Tiles = append(f.Tiles, t)
+	}
+	return w.Frame(f)
+}
