@@ -354,3 +354,61 @@ func TestE2E_LogShowsCommands(t *testing.T) {
 		t.Fatalf("bad since: %d", code)
 	}
 }
+
+func waitRunning(t *testing.T, n *testenv.Node, machine string) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		js, err := n.Peer(machine).Jobs(context.Background())
+		if err == nil && len(js) > 0 && js[0].State == "running" {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("job never started running")
+}
+
+func TestE2E_FollowDroppedExits3(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses cmd.exe")
+	}
+	ns := testenv.Group(t, "rig", "work")
+	rig, work := ns[0], ns[1]
+	type res struct {
+		out, errs string
+		code      int
+	}
+	done := make(chan res, 1)
+	go func() {
+		o, e, c := work.RC("exec", "rig", "--", "cmd", "/c", "ping -n 30 127.0.0.1 >nul")
+		done <- res{o, e, c}
+	}()
+	waitRunning(t, rig, "rig")
+	rig.Stop()
+	r := <-done
+	if r.code != 3 || !regexp.MustCompile(`detached: rig/[0-9a-f]+ .*rc wait rig/[0-9a-f]+`).MatchString(r.errs) {
+		t.Fatalf("code %d, want 3 with detached line\n%s\n%s", r.code, r.out, r.errs)
+	}
+}
+
+func TestE2E_WaitNodeStoppedExits3(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses cmd.exe")
+	}
+	ns := testenv.Group(t, "rig", "work")
+	rig, work := ns[0], ns[1]
+	out, _, _ := work.RC("exec", "rig", "--detach", "--", "cmd", "/c", "ping -n 30 127.0.0.1 >nul")
+	ref := strings.TrimSpace(out)
+	waitRunning(t, rig, "rig")
+	done := make(chan int, 1)
+	var errs string
+	go func() {
+		_, e, c := work.RC("wait", ref)
+		errs = e
+		done <- c
+	}()
+	time.Sleep(300 * time.Millisecond)
+	rig.Stop()
+	if code := <-done; code != 3 || !strings.Contains(errs, ref) {
+		t.Fatalf("code %d, want 3 naming %s: %q", code, ref, errs)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"rigcontrol/internal/jobs"
+	"rigcontrol/internal/localapi"
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/rpath"
 	"rigcontrol/internal/transfer"
@@ -104,6 +105,24 @@ func detached(cmd *cobra.Command, opts *Options, ref jobRef) error {
 	return nil
 }
 
+// lostTrack reports that the connection to the job's machine failed while
+// following it, so the outcome is not known here: the job is left alone and
+// the exit status is 3. running says the job was seen still running.
+func lostTrack(cmd *cobra.Command, opts *Options, ref jobRef, running bool) error {
+	state, text := "unknown", "state unknown (lost connection to "+ref.machine+")"
+	if running {
+		state, text = "running", "still running"
+	}
+	if opts.JSON {
+		if err := writeLine(cmd.OutOrStdout(), map[string]string{"detached": ref.String(), "state": state}); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(cmd.ErrOrStderr(), "detached: %s %s — rc wait %s\n", ref, text, ref)
+	}
+	return ExitWith(ExitUnreachable)
+}
+
 // followJob streams the job's output until it finishes, then reports the
 // result and exits with the job's exit code. Ctrl+C or a lost connection
 // detaches instead: the job keeps running.
@@ -114,8 +133,11 @@ func followJob(cmd *cobra.Command, opts *Options, n *node, ref jobRef, kind stri
 	body, err := c.JobOutput(ctx, ref.id, true)
 	if err != nil {
 		var pe *peerapi.Error
-		if ctx.Err() != nil || !errors.As(err, &pe) {
+		if ctx.Err() != nil {
 			return detached(cmd, opts, ref)
+		}
+		if !errors.As(err, &pe) {
+			return lostTrack(cmd, opts, ref, false)
 		}
 		return mapErr(err, ref.machine)
 	}
@@ -141,9 +163,15 @@ func followJob(cmd *cobra.Command, opts *Options, n *node, ref jobRef, kind stri
 		return detached(cmd, opts, ref)
 	}
 	j, err := c.Job(ctx, ref.id)
-	if err != nil || !terminalState(j.State) {
-		// The stream ended without the job finishing: the connection dropped.
+	if ctx.Err() != nil {
 		return detached(cmd, opts, ref)
+	}
+	if err != nil {
+		return lostTrack(cmd, opts, ref, false)
+	}
+	if !terminalState(j.State) {
+		// The stream ended without the job finishing: the connection dropped.
+		return lostTrack(cmd, opts, ref, true)
 	}
 	return finishJob(cmd, opts, ref, j, true)
 }
@@ -383,6 +411,15 @@ transfer. Ctrl+C stops waiting; the job keeps running.`,
 					return detached(cmd, opts, ref)
 				}
 				return mapErr(err, ref.machine)
+			}
+			if !terminalState(j.State) {
+				// The node shut down while we waited: it answered with the
+				// job still running (it resumes after a restart).
+				if opts.JSON {
+					writeLine(cmd.OutOrStdout(), map[string]string{"detached": ref.String(), "state": "running"})
+					return ExitWith(ExitUnreachable)
+				}
+				return fail(ExitUnreachable, localapi.CodeUnreachable, fmt.Sprintf("%s is still running but %s stopped answering — run rc wait %s again", ref, ref.machine, ref))
 			}
 			return finishJob(cmd, opts, refOf(ref.machine, j), j, false)
 		}),
