@@ -60,3 +60,14 @@ func exitCodeFor(err error) int {
 	}
 	return ExitError
 }
+
+// processExitCode makes code usable as a process exit status on goos. Windows
+// keeps the full 32-bit code (a remote command's own, e.g. 0xC0000005);
+// elsewhere only 0..255 survive, and a larger or negative code would wrap
+// (256 would read as success), so it becomes 1.
+func processExitCode(code int, goos string) int {
+	if goos != "windows" && (code < 0 || code > 255) {
+		return ExitError
+	}
+	return code
+}

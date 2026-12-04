@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime"
 
 	"github.com/spf13/cobra"
 )
@@ -52,6 +53,10 @@ func NewRoot(stdout, stderr io.Writer) *cobra.Command {
 // reported on stderr as "error: <message>", or with --json as
 // {"error":{"code":"...","message":"..."}}.
 func Execute(args []string, stdout, stderr io.Writer) int {
+	return processExitCode(execute(args, stdout, stderr), runtime.GOOS)
+}
+
+func execute(args []string, stdout, stderr io.Writer) int {
 	root := NewRoot(stdout, stderr)
 	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
