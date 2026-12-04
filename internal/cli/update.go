@@ -21,7 +21,7 @@ func init() { Register(newUpdateCmd) }
 // How `rc update` waits for a machine to come back with the pushed exe.
 var (
 	updatePoll = 2 * time.Second
-	updateWait = 120 * time.Second
+	updateWait = 150 * time.Second // a slow success takes about 124 s
 )
 
 const (
@@ -214,6 +214,7 @@ func updateMachine(ctx context.Context, n *node, m string, exe pushed, progress 
 		row.Result = "up_to_date"
 		return row, true
 	}
+	oldSHA := v.ExeSHA256
 
 	f, err := os.Open(exe.path)
 	if err != nil {
@@ -238,6 +239,7 @@ func updateMachine(ctx context.Context, n *node, m string, exe pushed, progress 
 	// lock (until then it may still roll back).
 	fmt.Fprintf(progress, "%s: restarting with the new version\n", m)
 	deadline := time.Now().Add(updateWait)
+	stillUpdating := false // what the last poll said
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
@@ -248,12 +250,27 @@ func updateMachine(ctx context.Context, n *node, m string, exe pushed, progress 
 		pctx, cancel := context.WithTimeout(ctx, pollTimeout)
 		v, err := c.Version(pctx)
 		cancel()
-		if err == nil && strings.EqualFold(v.ExeSHA256, exe.sha) && !v.Updating {
+		if err != nil {
+			stillUpdating = false // restarting, or gone
+			continue
+		}
+		stillUpdating = v.Updating
+		switch {
+		case v.Updating:
+		case strings.EqualFold(v.ExeSHA256, exe.sha):
 			row.Result = "updated"
+			return row, true
+		case strings.EqualFold(v.ExeSHA256, oldSHA):
+			// The helper is done and the previous exe runs again.
+			row.Error = "the new version didn't come up; rolled back to the previous version (see update.log on " + m + ")"
 			return row, true
 		}
 	}
-	row.Error = "did not come back with the new version (it rolls back automatically — check update.log on " + m + ")"
+	if stillUpdating {
+		row.Error = fmt.Sprintf("still updating after %g s — check update.log on %s", updateWait.Seconds(), m)
+	} else {
+		row.Error = "did not come back with the new version (it rolls back automatically — check update.log on " + m + ")"
+	}
 	return row, true
 }
 

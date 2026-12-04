@@ -105,11 +105,9 @@ func Swap(c Controller, fs FS, dir, expectSHA string, wait time.Duration) error 
 		}
 		return fmt.Errorf("%w; the old version was started again", cause)
 	}
-	if fs.Exists(old) {
-		if err := fs.Remove(old); err != nil {
-			return restartOld(fmt.Errorf("remove the older backup %s: %w", old, err))
-		}
-	}
+	// An older backup may still be running (a console started it): moved
+	// aside rather than deleted.
+	trash(fs, dir, old)
 	if err := fs.Link(cur, old); err != nil {
 		return restartOld(fmt.Errorf("back up %s: %w", cur, err))
 	}
@@ -149,6 +147,11 @@ func replace(fs FS, dir, src, dst string) error {
 	logf("update: %s was in use; moved it aside as %s", dst, aside)
 	return nil
 }
+
+// Discard gets rid of a staged <dir>\rc.new.exe (the swap helper's own
+// running image, so it is renamed aside rather than deleted), so a failed
+// update does not block the next one.
+func Discard(dir string) { trash(OSFS{}, dir, filepath.Join(dir, NewExe)) }
 
 // trash gets rid of path: renamed to a trash name (works for a running exe,
 // which cannot be deleted; the next upload deletes it), else removed.
@@ -199,11 +202,7 @@ func rollback(c Controller, fs FS, dir, oldSHA string, wait time.Duration, cause
 	if err := c.Stop(stopTimeout); err != nil {
 		logf("update: stop the new version: %v", err)
 	}
-	if fs.Exists(failed) {
-		if err := fs.Remove(failed); err != nil {
-			logf("update: remove %s: %v", failed, err)
-		}
-	}
+	trash(fs, dir, failed)
 	if err := fs.Link(cur, failed); err != nil {
 		logf("update: keep the failed version as %s: %v", failed, err)
 	}

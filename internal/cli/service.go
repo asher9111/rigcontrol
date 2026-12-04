@@ -121,6 +121,7 @@ func runSwap(opts *Options, name, dir, version, sha string) error {
 	}
 	f, err := os.OpenFile(filepath.Join(dataDir, "update.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
+		update.Discard(dir)
 		return err
 	}
 	defer f.Close()
@@ -139,18 +140,24 @@ func runSwap(opts *Options, name, dir, version, sha string) error {
 
 func swap(opts *Options, name, dir, version, sha string) error {
 	log.Printf("update: swapping in version %s (sha256 %s) in %s, service %s", version, sha, dir, name)
+	// Failing before update.Swap: drop the staged exe so it does not block
+	// the next update (Swap itself cleans up after its own failures).
+	early := func(err error) error {
+		update.Discard(dir)
+		return fmt.Errorf("%w (nothing was changed)", err)
+	}
 	release, err := update.HoldLock(dir)
 	if err != nil {
-		return fmt.Errorf("mark the update as in progress: %w", err)
+		return early(fmt.Errorf("mark the update as in progress: %w", err))
 	}
 	defer release()
 	cfg, err := loadConfig(opts)
 	if err != nil {
-		return err
+		return early(err)
 	}
 	m, _, err := serviceSystem(cfg, io.Discard, io.Discard)
 	if err != nil {
-		return err
+		return early(err)
 	}
 	time.Sleep(swapDelay)
 	return update.Swap(&swapController{m: m, name: name, cfg: cfg}, update.OSFS{}, dir, sha, swapWait)

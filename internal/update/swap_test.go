@@ -413,3 +413,49 @@ func TestHoldLock_StaysFreshAndReleases(t *testing.T) {
 		t.Error("lock left after release")
 	}
 }
+
+// An older rc.old.exe still running (a console started it) cannot be
+// deleted: it is moved aside and the update goes on.
+type busyOld struct{ OSFS }
+
+func (busyOld) Remove(n string) error {
+	if filepath.Base(n) == OldExe {
+		return errors.New("access denied: in use")
+	}
+	return os.Remove(n)
+}
+
+func TestSwap_BusyOlderBackupMovedAside(t *testing.T) {
+	fastPoll(t)
+	dir := swapDir(t)
+	write(t, filepath.Join(dir, OldExe), "older")
+	c := &fakeController{dir: dir, running: "old"}
+	if err := Swap(c, busyOld{}, dir, sha("new"), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	wantFiles(t, dir, map[string]string{CurExe: "new", OldExe: "old"})
+	ms, _ := filepath.Glob(filepath.Join(dir, trashPattern))
+	if len(ms) != 1 || content(t, ms[0]) != "older" {
+		t.Fatalf("trash = %v", ms)
+	}
+}
+
+func TestHoldLock_StopsRefreshingAfterLimit(t *testing.T) {
+	or, of := lockRefresh, lockRefreshFor
+	lockRefresh, lockRefreshFor = 5*time.Millisecond, 30*time.Millisecond
+	t.Cleanup(func() { lockRefresh, lockRefreshFor = or, of })
+	dir := t.TempDir()
+	release, err := HoldLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	time.Sleep(60 * time.Millisecond) // past the limit
+	p := filepath.Join(dir, LockFile)
+	past := time.Now().Add(-time.Hour)
+	os.Chtimes(p, past, past)
+	time.Sleep(30 * time.Millisecond)
+	if fi, err := os.Stat(p); err != nil || time.Since(fi.ModTime()) < time.Minute {
+		t.Fatalf("a hung holder's lock is still refreshed: %v %v", fi, err)
+	}
+}

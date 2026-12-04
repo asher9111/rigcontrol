@@ -223,9 +223,13 @@ func (s *Stager) receive(ctx context.Context, body io.Reader, size int64, sha, d
 	return os.Rename(part, dst)
 }
 
-// lockRefresh is how often a held lock is touched, so it never looks stale
-// while a long rollback is still running.
-var lockRefresh = time.Minute
+// A held lock is touched every lockRefresh so it never looks stale while a
+// long rollback runs, but only for lockRefreshFor (more than the helper's
+// worst case, about 6 minutes): a hung helper's lock goes stale after that.
+var (
+	lockRefresh    = time.Minute
+	lockRefreshFor = 8 * time.Minute
+)
 
 // HoldLock marks an update as in progress in dir until release is called (or
 // for staleAfter after its holder dies).
@@ -240,9 +244,14 @@ func HoldLock(dir string) (release func(), err error) {
 		defer close(stopped)
 		t := time.NewTicker(lockRefresh)
 		defer t.Stop()
+		limit := time.NewTimer(lockRefreshFor)
+		defer limit.Stop()
 		for {
 			select {
 			case <-done:
+				return
+			case <-limit.C:
+				<-done
 				return
 			case <-t.C:
 				now := time.Now()

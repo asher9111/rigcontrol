@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,9 +18,11 @@ import (
 	"time"
 
 	"rigcontrol/internal/cli"
+	"rigcontrol/internal/config"
 	"rigcontrol/internal/service"
 	"rigcontrol/internal/testenv"
 	"rigcontrol/internal/update"
+	"rigcontrol/internal/winsvc"
 )
 
 // stageLog records the order in which machines were sent an update.
@@ -42,17 +45,26 @@ func (l *stageLog) got() []string {
 
 // fakeUpdater plays a node's update: "ok" comes back running the pushed exe
 // after two polls but reports updating (its health window) for two more,
-// "rollback" keeps running the old one, "not_service" refuses without
-// reading the upload.
+// "rollback" keeps running the old one (and closes its window), "stuck"
+// never closes its window, "not_service" refuses without reading the upload.
+// onStage, when set, runs after an accepted upload.
 type fakeUpdater struct {
 	name, mode string
 	log        *stageLog
+	onStage    func()
 
 	mu      sync.Mutex
 	sha     string // the exe this node reports running
 	pending string // pushed, not yet "restarted" into
 	polls   int    // version polls since the push
 	window  bool   // the swap helper is still at work
+}
+
+// setMode changes the behaviour for the next push.
+func (f *fakeUpdater) setMode(m string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mode, f.window = m, false
 }
 
 func (f *fakeUpdater) Updating() bool {
@@ -71,7 +83,10 @@ func (f *fakeUpdater) pollsAfterPush() int {
 
 func (f *fakeUpdater) Stage(_ context.Context, body io.Reader, size int64, sha, version string) (bool, error) {
 	f.log.add(f.name)
-	if f.mode == "not_service" {
+	f.mu.Lock()
+	mode := f.mode
+	f.mu.Unlock()
+	if mode == "not_service" {
 		return false, update.ErrNotService
 	}
 	b, err := io.ReadAll(body)
@@ -83,10 +98,13 @@ func (f *fakeUpdater) Stage(_ context.Context, body io.Reader, size int64, sha, 
 	}
 	f.mu.Lock()
 	f.polls, f.window = 0, true
-	if f.mode == "ok" {
+	if mode == "ok" {
 		f.pending = sha
 	}
 	f.mu.Unlock()
+	if f.onStage != nil {
+		f.onStage()
+	}
 	return false, nil
 }
 
@@ -98,7 +116,7 @@ func (f *fakeUpdater) exeSHA() string {
 		if f.polls > 2 && f.pending != "" {
 			f.sha, f.pending = f.pending, ""
 		}
-		if f.polls > 4 {
+		if f.polls > 4 && f.mode != "stuck" {
 			f.window = false
 		}
 	}
@@ -115,7 +133,13 @@ func hexSum(b []byte) string {
 // the test binary.
 func newExe(t *testing.T) (sha string) {
 	t.Helper()
-	b := bytes.Repeat([]byte("new rc.exe "), 400_000) // ~4.4 MB
+	return pushExe(t, "new rc.exe ")
+}
+
+// pushExe makes the CLI push a ~4.4 MB file of fill.
+func pushExe(t *testing.T, fill string) (sha string) {
+	t.Helper()
+	b := bytes.Repeat([]byte(fill), 4_400_000/len(fill))
 	p := filepath.Join(t.TempDir(), "rc.exe")
 	if err := os.WriteFile(p, b, 0o644); err != nil {
 		t.Fatal(err)
@@ -150,7 +174,7 @@ func TestCLI_UpdateAllReportsPerMachine(t *testing.T) {
 	want := map[string]string{
 		"alpha":   "alpha: updated",
 		"bravo":   "bravo: updated",
-		"charlie": "charlie: failed: did not come back with the new version (it rolls back automatically — check update.log on charlie)",
+		"charlie": "charlie: failed: the new version didn't come up; rolled back to the previous version (see update.log on charlie)",
 		"delta":   "delta: failed: ",
 		"echo":    "echo: up to date",
 	}
@@ -246,6 +270,27 @@ func TestCLI_UpdateOneMachine(t *testing.T) {
 		t.Errorf("again: exit %d %q", code, out)
 	}
 
+	// The helper never finishes within the wait.
+	f.setMode("stuck")
+	pushExe(t, "stuck build ")
+	out, _, code = alpha.RC("update", "bravo")
+	if code != cli.ExitPartial || strings.TrimSpace(out) != "bravo: failed: still updating after 0.5 s — check update.log on bravo" {
+		t.Errorf("stuck: exit %d %q", code, out)
+	}
+
+	// The machine goes away after accepting the upload and never answers.
+	f.setMode("vanish")
+	stopped := make(chan struct{})
+	f.onStage = func() {
+		go func() { time.Sleep(20 * time.Millisecond); bravo.Stop(); close(stopped) }()
+	}
+	pushExe(t, "vanishing build ")
+	out, _, code = alpha.RC("update", "bravo")
+	<-stopped
+	if code != cli.ExitPartial || !strings.Contains(out, "bravo: failed: did not come back with the new version (it rolls back automatically") {
+		t.Errorf("vanished: exit %d %q", code, out)
+	}
+
 	// The real updater refuses: a test node is not the installed service.
 	out, _, code = alpha.RC("update", "alpha")
 	if code != cli.ExitPartial || !strings.Contains(out, "alpha: failed: ") || !strings.Contains(out, "rc service install") {
@@ -261,13 +306,12 @@ func TestCLI_UpdateOneMachine(t *testing.T) {
 	}
 
 	// Unreachable: exit 3.
-	bravo.Stop()
 	out, _, code = alpha.RC("update", "bravo")
 	if code != cli.ExitUnreachable || !strings.Contains(out, "bravo: failed: ") {
 		t.Errorf("offline: exit %d %q", code, out)
 	}
-	if got := log.got(); len(got) != 1 {
-		t.Errorf("updates sent: %v, want just the first", got)
+	if got := log.got(); len(got) != 3 {
+		t.Errorf("updates sent: %v, want the first, stuck and vanishing ones", got)
 	}
 }
 
@@ -328,5 +372,33 @@ func TestServiceSwap_SwapsAndLogs(t *testing.T) {
 	logText = read(filepath.Join(node.Cfg.DataDir, "update.log"))
 	if !strings.Contains(logText, "FAILED") || !strings.Contains(logText, "rolled back; the previous version ("+oldSHA+") is running") {
 		t.Errorf("update.log:\n%s", logText)
+	}
+}
+
+// The helper failing before it reaches the swap (here: no service manager)
+// drops the staged exe, so the next update is not blocked for minutes.
+func TestServiceSwap_EarlyFailureDiscardsStaged(t *testing.T) {
+	node := testenv.StartNode(t, "rig")
+	t.Cleanup(cli.SetSwapTiming(0, 300*time.Millisecond))
+	t.Cleanup(cli.FakeServiceSystem(func(config.Config, io.Writer, io.Writer) (winsvc.Manager, winsvc.Env, error) {
+		return nil, nil, errors.New("no service manager")
+	}))
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "rc.exe"), []byte("old"), 0o644)
+	os.WriteFile(filepath.Join(dir, "rc.new.exe"), []byte("new"), 0o644)
+	var out, errb bytes.Buffer
+	code := cli.Execute([]string{"--pipe", node.Cfg.Pipe, "--data-dir", node.Cfg.DataDir,
+		"service", "swap", "--dir", dir, "--expect-version", "v9", "--expect-sha", hexSum([]byte("new"))}, &out, &errb)
+	if code == 0 {
+		t.Fatal("helper succeeded without a service manager")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rc.new.exe")); err == nil {
+		t.Error("rc.new.exe left behind")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "rc.exe")); string(b) != "old" {
+		t.Errorf("rc.exe = %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(node.Cfg.DataDir, "update.log")); !strings.Contains(string(b), "no service manager") {
+		t.Errorf("update.log:\n%s", b)
 	}
 }
