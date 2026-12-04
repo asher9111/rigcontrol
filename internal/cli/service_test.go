@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +90,11 @@ func TestServiceRun_UnderSCMLogsToFile(t *testing.T) {
 	cfg.Pipe = pipe
 	defer log.SetOutput(os.Stderr)
 
+	type spawnCall struct {
+		exe  string
+		args []string
+	}
+	spawns := make(chan spawnCall, 16)
 	var gotName string
 	defer cli.FakeSCM(func(name string, start func(context.Context) (func() error, error), onSession func(uint32, uint32)) error {
 		gotName = name
@@ -100,6 +107,26 @@ func TestServiceRun_UnderSCMLogsToFile(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		// The desktop helper is started for the console session with this
+		// process as its parent, and session events reach the supervisor
+		// without blocking the SCM.
+		select {
+		case c := <-spawns:
+			exe, _ := os.Executable()
+			if c.exe != exe || len(c.args) != 5 || c.args[0] != "agent" || c.args[1] != "--pipe" ||
+				!strings.HasPrefix(c.args[2], `\\.\pipe\rigcontrol-agent-`) || c.args[3] != "--parent" || c.args[4] != strconv.Itoa(os.Getpid()) {
+				t.Errorf("agent spawned as %q %q", c.exe, c.args)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("the desktop helper was not started")
+		}
+		sessionDone := make(chan struct{})
+		go func() { onSession(0x5 /* WTS_SESSION_LOGON */, 1); close(sessionDone) }()
+		select {
+		case <-sessionDone:
+		case <-time.After(time.Second):
+			t.Error("onSession blocked")
+		}
 		hc := localapi.Dial(cfg)
 		defer hc.CloseIdleConnections()
 		resp, err := hc.Get("http://local/local/self")
@@ -110,6 +137,10 @@ func TestServiceRun_UnderSCMLogsToFile(t *testing.T) {
 		}
 		cancel()
 		return stop()
+	})()
+	defer cli.FakeAgentSpawn(func(exe string, args []string) (int, uint32, error) {
+		spawns <- spawnCall{exe, args}
+		return 0, 0, errors.New("tests never spawn the desktop helper")
 	})()
 
 	var stdout, stderr bytes.Buffer

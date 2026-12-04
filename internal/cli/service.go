@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -23,18 +24,20 @@ import (
 // serviceName is the SCM name of the Windows service.
 const serviceName = "RigControl"
 
-// Seams for tests: nothing in tests talks to the SCM.
+// Seams for tests: nothing in tests talks to the SCM, spawns the desktop
+// helper, creates its SYSTEM-only pipe or touches the real desktop.
 var (
-	isService = winsvc.IsService
-	runSCM    = winsvc.Run
+	isService    = winsvc.IsService
+	runSCM       = winsvc.Run
+	spawnAgent   = session.SpawnAgent
+	listenAgent  = winsvc.ListenAgentPipe
+	agentDesktop = desktop.NewLocal
 )
 
-// serviceDesktop is the Desktop of service mode. A session-0 service cannot
-// see the user's screen, so the in-process backend must not be used; Task 9
-// replaces this with the session agent's client.
-var serviceDesktop = desktop.Unavailable
-
-func init() { Register(newServiceCmd) }
+func init() {
+	Register(newServiceCmd)
+	Register(newAgentCmd)
+}
 
 func newServiceCmd(opts *Options) *cobra.Command {
 	cmd := &cobra.Command{
@@ -64,6 +67,48 @@ func newServiceCmd(opts *Options) *cobra.Command {
 	run.Flags().BoolVar(&noFirewall, "no-firewall", false, "do not add Windows Firewall rules")
 	cmd.AddCommand(run)
 	return cmd
+}
+
+// newAgentCmd is the hidden desktop helper the service spawns into the
+// console session: `rc agent --pipe <name> --parent <pid>`.
+func newAgentCmd(_ *Options) *cobra.Command {
+	var pipe string
+	var parent int
+	cmd := &cobra.Command{
+		Use:    "agent",
+		Short:  "Desktop helper started by the RigControl service",
+		Hidden: true,
+		Args:   UsageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if pipe == "" {
+				return UsageError(errors.New("--pipe is required"))
+			}
+			return runAgent(cmd.Context(), pipe, parent)
+		},
+	}
+	// Shadows the global --pipe (the node's control pipe).
+	cmd.Flags().StringVar(&pipe, "pipe", "", "pipe to serve the desktop on (SYSTEM only)")
+	cmd.Flags().IntVar(&parent, "parent", 0, "exit when this process (the service) exits")
+	return cmd
+}
+
+// runAgent serves the console desktop on pipe until ctx is done, the parent
+// process exits, or no client has connected for 10 minutes.
+func runAgent(ctx context.Context, pipe string, parent int) error {
+	ln, err := listenAgent(pipe)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if parent > 0 {
+		go func() {
+			if winsvc.WaitProcess(ctx, parent) == nil {
+				cancel()
+			}
+		}()
+	}
+	return desktop.ServeAgent(ctx, ln, agentDesktop())
 }
 
 // loadConfig reads config.json from --data-dir (default: RC_DATA_DIR or the
@@ -116,19 +161,14 @@ func runService(ctx context.Context, cmd *cobra.Command, opts *Options, cfg conf
 }
 
 // serviceOptions is what service mode adds to service.Start: programs run as
-// the logged-in user, and the desktop is unavailable until the session agent
-// backs it.
-func serviceOptions() []service.Option {
+// the logged-in user, and the desktop is the session agent's (a session-0
+// service cannot see the user's screen itself).
+func serviceOptions(sup *winsvc.Supervisor) []service.Option {
 	return []service.Option{
 		service.WithLauncher(session.NewWTS()),
-		service.WithDesktop(serviceDesktop()),
+		service.WithDesktop(desktop.NewAgentClient(sup.Dial)),
 	}
 }
-
-// onSession receives the SCM's session change events (WTS_* event, session
-// id). It is a placeholder for Task 9, which starts and stops the session
-// agent from here.
-func onSession(event, sessionID uint32) {}
 
 // runAsService runs the node under the SCM. Stderr goes nowhere in service
 // mode, so everything is written to <DataDir>\service.log.
@@ -157,9 +197,18 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 	if err != nil {
 		return err
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	// The supervisor keeps `rc agent` running in the console session; the
+	// SCM's session events move it along.
+	sup := winsvc.NewSupervisor(spawnAgent, exe)
 	start := func(ctx context.Context) (func() error, error) {
-		svc, err := service.Start(ctx, cfg, serviceOptions()...)
+		sup.Start(ctx)
+		svc, err := service.Start(ctx, cfg, serviceOptions(sup)...)
 		if err != nil {
+			sup.Stop()
 			return nil, err
 		}
 		if withFirewall {
@@ -169,9 +218,10 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 			svc.Name(), svc.Trust().Fingerprint(), svc.Addr(), cfg.Pipe)
 		return func() error {
 			err := svc.Stop()
+			sup.Stop()
 			log.Printf("rc: node stopped")
 			return err
 		}, nil
 	}
-	return runSCM(serviceName, start, onSession)
+	return runSCM(serviceName, start, sup.OnSession)
 }
