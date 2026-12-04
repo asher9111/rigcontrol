@@ -29,7 +29,7 @@ type Monitor struct {
 
 // InputEvent is one synthetic input action.
 type InputEvent struct {
-	Kind   string `json:"kind"` // move|click|scroll|type|key
+	Kind   string `json:"kind"` // move|click|scroll|type|key|mousedown|mouseup|keydown|keyup
 	X      int    `json:"x"`
 	Y      int    `json:"y"`
 	Button string `json:"button,omitempty"` // left|right|middle
@@ -37,6 +37,10 @@ type InputEvent struct {
 	Delta  int    `json:"delta,omitempty"` // wheel notches, + = up
 	Text   string `json:"text,omitempty"`
 	Keys   string `json:"keys,omitempty"`
+	// Scan and Ext carry a hardware scan code for keydown/keyup; Ext marks an
+	// extended (E0-prefixed) key.
+	Scan uint16 `json:"scan,omitempty"`
+	Ext  bool   `json:"ext,omitempty"`
 }
 
 // Desktop is the interactive-desktop backend.
