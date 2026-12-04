@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -159,12 +160,7 @@ func Start(ctx context.Context, cfg config.Config) (svc *Service, err error) {
 	}
 	s.api = localapi.New(opts)
 
-	s.http = &http.Server{
-		Handler:           s.server.Mux,
-		TLSConfig:         peerapi.ServerTLSConfig(s.trust),
-		ReadHeaderTimeout: 30 * time.Second,
-		ErrorLog:          log.New(io.Discard, "", 0), // rejected handshakes are expected
-	}
+	s.http = newPeerHTTPServer(s.server.Mux, peerapi.ServerTLSConfig(s.trust))
 	guarded := netguard.WrapListener(peerLn, extra)
 	s.wg.Add(2)
 	go func() {
@@ -362,6 +358,20 @@ func (s *Service) query(ctx context.Context) []discovery.Found {
 		return nil
 	}
 	return found
+}
+
+// newPeerHTTPServer is the peer API's HTTP server. Idle connections and slow
+// request headers are reaped; there is deliberately no ReadTimeout or
+// WriteTimeout, which would cut off long transfers and follow streams (an
+// open HTTP/2 stream keeps its connection from being idle).
+func newPeerHTTPServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		ErrorLog:          log.New(io.Discard, "", 0), // rejected handshakes are expected
+	}
 }
 
 func parseCIDRs(cs []string) ([]*net.IPNet, error) {
