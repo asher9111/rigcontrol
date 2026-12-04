@@ -97,3 +97,51 @@ func TestFrames_RejectsTruncated(t *testing.T) {
 		t.Fatalf("expected unexpected-EOF error, got %v", err)
 	}
 }
+
+func rawMsg(typ byte, payload []byte) *bytes.Reader {
+	b := append([]byte{typ}, binary.BigEndian.AppendUint32(nil, uint32(len(payload)))...)
+	return bytes.NewReader(append(b, payload...))
+}
+
+func TestReader_RejectsMalformed(t *testing.T) {
+	tile := func(w, h uint16, format byte, l uint32, data int) []byte {
+		b := []byte{0, 0, 0, 0}
+		b = binary.BigEndian.AppendUint16(b, w)
+		b = binary.BigEndian.AppendUint16(b, h)
+		b = append(b, format)
+		b = binary.BigEndian.AppendUint32(b, l)
+		return append(b, make([]byte, data)...)
+	}
+	fhdr := func(n uint16) []byte { return append([]byte{0, 0, 0, 1}, byte(n>>8), byte(n)) }
+	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	cases := map[string]*bytes.Reader{
+		"count larger than data": rawMsg('F', cat(fhdr(2), tile(8, 8, 1, 1, 1))),
+		"trailing bytes":         rawMsg('F', cat(fhdr(1), tile(8, 8, 1, 1, 1), []byte{0})),
+		"overshooting length":    rawMsg('F', cat(fhdr(1), tile(8, 8, 1, 1<<31, 4))),
+		"huge length 0xffffffff": rawMsg('F', cat(fhdr(1), tile(8, 8, 1, 0xFFFFFFFF, 4))),
+		"zero width":             rawMsg('F', cat(fhdr(1), tile(0, 8, 1, 0, 0))),
+		"zero height":            rawMsg('F', cat(fhdr(1), tile(8, 0, 1, 0, 0))),
+		"bad format":             rawMsg('F', cat(fhdr(1), tile(8, 8, 3, 0, 0))),
+		"unknown type":           rawMsg('Z', nil),
+		"bad header json":        rawMsg('H', []byte("{nope")),
+		"zero size header":       rawMsg('H', []byte(`{"rect":{"x":0,"y":0,"w":0,"h":5},"monitor":0}`)),
+		"keepalive payload":      rawMsg('K', []byte{1}),
+		"header over 64KiB":      rawMsg('H', make([]byte, 64<<10+1)),
+		"error over 64KiB":       rawMsg('E', make([]byte, 64<<10+1)),
+		"short frame":            rawMsg('F', []byte{1, 2}),
+	}
+	for name, r := range cases {
+		if _, err := NewReader(r).Next(); err == nil || err == io.EOF {
+			t.Errorf("%s: expected error, got %v", name, err)
+		}
+	}
+}
+
+func TestReader_LargeDeclaredLengthShortData(t *testing.T) {
+	r := rawMsg('F', nil)
+	b := []byte{'F', 0x03, 0xFF, 0xFF, 0xFF, 1, 2, 3}
+	_ = r
+	if _, err := NewReader(bytes.NewReader(b)).Next(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("got %v", err)
+	}
+}

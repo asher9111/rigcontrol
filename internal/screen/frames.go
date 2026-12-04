@@ -28,6 +28,8 @@ const (
 // MaxPayload is the largest accepted message payload.
 const MaxPayload = 64 << 20
 
+const maxSmallPayload = 64 << 10
+
 // Tile is one encoded region, positioned relative to the monitor.
 type Tile struct {
 	X, Y, W, H int
@@ -73,6 +75,9 @@ func (h *Header) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return err
 	}
+	if j.Rect.W <= 0 || j.Rect.H <= 0 {
+		return errors.New("screen: header rect must have positive size")
+	}
 	h.Rect = image.Rect(j.Rect.X, j.Rect.Y, j.Rect.X+j.Rect.W, j.Rect.Y+j.Rect.H)
 	h.Monitor = j.Monitor
 	return nil
@@ -85,7 +90,8 @@ type ErrMsg struct {
 }
 
 // Writer writes stream messages, flushing after each one when the
-// underlying writer supports it.
+// underlying writer supports it. It is not safe for concurrent use: call it
+// from a single goroutine.
 type Writer struct {
 	w io.Writer
 }
@@ -181,14 +187,18 @@ func (r *Reader) Next() (Msg, error) {
 		return Msg{}, err
 	}
 	n := binary.BigEndian.Uint32(hdr[1:5])
-	if n > MaxPayload {
-		return Msg{}, fmt.Errorf("screen: payload of %d bytes exceeds limit", n)
+	limit := uint32(MaxPayload)
+	switch hdr[0] {
+	case TypeKeepalive:
+		limit = 0
+	case TypeHeader, TypeError:
+		limit = maxSmallPayload
 	}
-	p := make([]byte, n)
-	if _, err := io.ReadFull(r.r, p); err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
+	if n > limit {
+		return Msg{}, fmt.Errorf("screen: payload of %d bytes exceeds limit for message %q", n, hdr[0])
+	}
+	p, err := readN(r.r, n)
+	if err != nil {
 		return Msg{}, err
 	}
 	m := Msg{Type: hdr[0]}
@@ -218,6 +228,25 @@ func (r *Reader) Next() (Msg, error) {
 	return m, nil
 }
 
+// readN reads exactly n bytes, growing the buffer in bounded steps so a
+// bogus declared length cannot force a huge allocation before data arrives.
+func readN(r io.Reader, n uint32) ([]byte, error) {
+	const step = 1 << 20
+	p := make([]byte, 0, min(n, step))
+	for uint32(len(p)) < n {
+		chunk := min(n-uint32(len(p)), step)
+		old := len(p)
+		p = append(p, make([]byte, chunk)...)
+		if _, err := io.ReadFull(r, p[old:]); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
 func parseFrame(p []byte) (*Frame, error) {
 	if len(p) < 6 {
 		return nil, errors.New("screen: short frame")
@@ -236,12 +265,18 @@ func parseFrame(p []byte) (*Frame, error) {
 			H:      int(binary.BigEndian.Uint16(p[6:8])),
 			Format: p[8],
 		}
-		l := int(binary.BigEndian.Uint32(p[9:13]))
+		l := binary.BigEndian.Uint32(p[9:13])
 		p = p[13:]
-		if l > len(p) {
+		if t.W == 0 || t.H == 0 {
+			return nil, errors.New("screen: empty tile")
+		}
+		if t.Format != FormatJPEG && t.Format != FormatPNG {
+			return nil, fmt.Errorf("screen: unknown tile format %d", t.Format)
+		}
+		if uint64(l) > uint64(len(p)) {
 			return nil, errors.New("screen: truncated tile data")
 		}
-		t.Data = append([]byte(nil), p[:l]...)
+		t.Data = p[:l:l]
 		p = p[l:]
 		f.Tiles = append(f.Tiles, t)
 	}
