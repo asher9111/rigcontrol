@@ -2,11 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
+	"net/url"
 	"strings"
 	"testing"
 
 	"rigcontrol/internal/config"
+	"rigcontrol/internal/localapi"
 )
 
 func TestLoadConfig_AccessDeniedFallsBackToDefaults(t *testing.T) {
@@ -27,5 +30,18 @@ func TestLoadConfig_AccessDeniedFallsBackToDefaults(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "config_unreadable"); n != 1 {
 		t.Fatalf("warnings = %q", buf.String())
+	}
+}
+
+func TestMapErr_UntrustedPipe(t *testing.T) {
+	err := mapErr(&url.Error{Op: "Get", URL: "http://local/x", Err: localapi.ErrUntrustedServer}, "")
+	var ce *CodedError
+	if !errors.As(err, &ce) || ce.Code != ExitError {
+		t.Fatalf("err = %#v", err)
+	}
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.Code != "untrusted_pipe" ||
+		ae.Msg != "something else is using RigControl's pipe name — refusing to talk to it" {
+		t.Fatalf("api error = %#v", ae)
 	}
 }
