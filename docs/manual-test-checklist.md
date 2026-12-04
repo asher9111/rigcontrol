@@ -109,9 +109,10 @@ item when the expected result happens.
     read `type C:\ProgramData\RigControl\ca.key` and `identity.key`.
     Expect: access denied. `config.json` is readable.
 36. [ ] As that second non-admin account, `rc machines`. Expect: it FAILS (the
-    control pipe is limited to the installing account and Administrators). The
-    message wrongly says RigControl isn't running (known quirk). An admin
-    console still works.
+    control pipe is limited to the installing account and elevated
+    Administrators). The error code is `access_denied`, exit 1, with a message
+    that this Windows account isn't allowed to use RigControl on this PC. An
+    elevated admin console still works.
 37. [ ] `rc service uninstall` in an admin console, then `rc service status`.
     Expect: service, PATH entry and firewall rules gone; data folder kept;
     the message tells how to remove `C:\Program Files\RigControl`.

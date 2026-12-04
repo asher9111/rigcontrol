@@ -54,10 +54,17 @@ func StartNode(t *testing.T, name string, opts ...service.Option) *Node {
 	if err := cfg.Save(); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{Name: name, Cfg: cfg, t: t, opts: opts}
+	n := &Node{Name: name, Cfg: cfg, t: t, opts: withSafeDefaults(opts)}
 	n.Start()
 	t.Cleanup(n.Stop)
 	return n
+}
+
+// withSafeDefaults puts options first that keep a test node away from the real
+// machine: no power backend (the route answers 503) and no desktop (503).
+// Options the test passes come later and override them.
+func withSafeDefaults(opts []service.Option) []service.Option {
+	return append([]service.Option{service.WithPower(nil), service.WithDesktop(nil)}, opts...)
 }
 
 // Start (re)starts a stopped node with the same data dir and pipe. After the

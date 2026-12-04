@@ -103,6 +103,8 @@ type ExecRunner struct {
 	Launcher session.Launcher
 	// Machine is this node's name, used in the no-user-session message.
 	Machine string
+	// Logf receives diagnostics from user-session launches (nil: none).
+	Logf func(format string, args ...any)
 }
 
 func (r ExecRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (int, any, error) {
@@ -138,7 +140,7 @@ func (r ExecRunner) runAsUser(ctx context.Context, spec *jobs.ExecSpec, out *job
 		return execResult(ctx, spec.Timeout, -1, nil, true) // cancelled before starting
 	}
 	p, err := r.Launcher.StartUser(session.UserSpec{
-		Argv: spec.Argv, Cwd: spec.Cwd, Stdout: out.Stdout(), Stderr: out.Stderr(),
+		Argv: spec.Argv, Cwd: spec.Cwd, Stdout: out.Stdout(), Stderr: out.Stderr(), Logf: r.Logf,
 	})
 	if err != nil {
 		if errors.Is(err, session.ErrNoUserSession) {

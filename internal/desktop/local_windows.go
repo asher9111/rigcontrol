@@ -219,10 +219,13 @@ func capture(r Rect) (*image.RGBA, error) {
 	}
 	defer procDeleteObject.Call(bmp)
 	old, _, _ := procSelectObject.Call(mem, bmp)
-	defer procSelectObject.Call(mem, old)
-
-	if ok, _, e := procBitBlt.Call(mem, 0, 0, uintptr(r.W), uintptr(r.H), screen,
-		uintptr(int32(r.X)), uintptr(int32(r.Y)), srcCopy|captureBlt); ok == 0 {
+	// GetDIBits needs the bitmap out of any DC, so select the old one back
+	// right after the BitBlt (and on its failure path); the deferred
+	// DeleteObject/DeleteDC then free everything.
+	ok, _, e := procBitBlt.Call(mem, 0, 0, uintptr(r.W), uintptr(r.H), screen,
+		uintptr(int32(r.X)), uintptr(int32(r.Y)), srcCopy|captureBlt)
+	procSelectObject.Call(mem, old)
+	if ok == 0 {
 		return nil, fmt.Errorf("desktop: BitBlt: %w", e)
 	}
 	bi := bitmapInfoHeader{size: uint32(unsafe.Sizeof(bitmapInfoHeader{})),

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -221,6 +222,25 @@ func TestCLI_KillByName(t *testing.T) {
 	}
 }
 
+func TestCLI_KillByNameIsExact(t *testing.T) {
+	n, fs, _ := sysNode(t)
+	_, errOut, code := n.RC("kill", "rig", "--name", "note", "--yes")
+	if code != 1 || !strings.Contains(errOut, "no process named note") || len(fs.killedPIDs()) != 0 {
+		t.Fatalf("substring must not kill: %d %q %v", code, errOut, fs.killedPIDs())
+	}
+	for _, nm := range []string{"notepad", "Notepad.exe", "NOTEPAD.EXE"} {
+		fs.mu.Lock()
+		fs.killed = nil
+		fs.mu.Unlock()
+		if _, errOut, code := n.RC("kill", "rig", "--name", nm, "--yes"); code != 0 {
+			t.Fatalf("%s: %d %q", nm, code, errOut)
+		}
+		if got := fs.killedPIDs(); len(got) != 2 || got[0] != 10 || got[1] != 11 {
+			t.Errorf("%s killed %v", nm, got)
+		}
+	}
+}
+
 func TestCLI_ScreenshotWritesFile(t *testing.T) {
 	n, _, fd := sysNode(t)
 	dst := filepath.Join(t.TempDir(), "shot.png")
@@ -264,6 +284,17 @@ func TestCLI_ScreenshotDefaultName(t *testing.T) {
 	m, _ := filepath.Glob(filepath.Join(dir, "rig-????????-??????.png"))
 	if len(m) != 1 {
 		t.Errorf("files: %v", m)
+	}
+}
+
+func TestCLI_NoDesktopPassesPeerMessage(t *testing.T) {
+	n, _, fd := sysNode(t)
+	fd.mu.Lock()
+	fd.err = fmt.Errorf("the desktop helper isn't running yet: %w", desktop.ErrNoDesktop)
+	fd.mu.Unlock()
+	_, errOut, code := n.RC("click", "rig", "1", "2")
+	if code != 1 || !strings.Contains(errOut, "the desktop helper isn't running yet") || strings.Contains(errOut, "screen is locked") {
+		t.Errorf("click: %d %q", code, errOut)
 	}
 }
 

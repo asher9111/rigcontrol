@@ -37,6 +37,8 @@ type UserSpec struct {
 	Env  []string // extra entries; they override the user's environment
 	// Stdout and Stderr receive the output; nil discards it. Stdin is NUL.
 	Stdout, Stderr io.Writer
+	// Logf, when set, receives diagnostics such as the job-object fallback.
+	Logf func(format string, args ...any)
 }
 
 // UserProcess is a process started by StartUser.

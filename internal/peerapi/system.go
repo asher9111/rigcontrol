@@ -199,7 +199,7 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 	case "logoff":
 		has := s.HasUserSession
 		if has == nil {
-			has = func() bool { _, ok := session.ActiveSession(); return ok }
+			has = session.UserLoggedIn
 		}
 		if !has() {
 			WriteError(w, http.StatusConflict, CodeNoUserSession, session.ErrNoUserSession.Error())

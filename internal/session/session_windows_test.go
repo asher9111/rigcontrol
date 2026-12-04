@@ -5,6 +5,7 @@ package session
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -133,6 +134,27 @@ func TestUserToken_NoSession(t *testing.T) {
 		_, err := userToken()
 		if err == nil || errors.Is(err, ErrNoUserSession) || !errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
 			t.Fatalf("userToken err = %v, want wrapped ERROR_PRIVILEGE_NOT_HELD", err)
+		}
+	})
+}
+
+func TestUserLoggedIn(t *testing.T) {
+	t.Run("logon screen: console session but no token", func(t *testing.T) {
+		fakeWTS(t, true, 2, func(uint32) (windows.Token, error) { return 0, windows.ERROR_NO_TOKEN })
+		if UserLoggedIn() {
+			t.Fatal("no token means nobody is logged in")
+		}
+	})
+	t.Run("no console session", func(t *testing.T) {
+		fakeWTS(t, true, 0xFFFFFFFF, nil)
+		if UserLoggedIn() {
+			t.Fatal("no session means nobody is logged in")
+		}
+	})
+	t.Run("token present", func(t *testing.T) {
+		fakeWTS(t, true, 2, func(uint32) (windows.Token, error) { return 0, nil })
+		if !UserLoggedIn() {
+			t.Fatal("token means logged in")
 		}
 	})
 }
@@ -376,7 +398,13 @@ func TestStartUser_TreeKillFallback(t *testing.T) {
 	assignToJob = func(windows.Handle, windows.Handle) error { return windows.ERROR_ACCESS_DENIED }
 	t.Cleanup(func() { assignToJob = old })
 
-	p, _, _ := startCurrentUser(t, "cmd", "/c", "ping -n 30 127.0.0.1 >nul")
+	var logged []string
+	var out, errb syncBuffer
+	p := startSpec(t, UserSpec{Argv: []string{"cmd", "/c", "ping -n 30 127.0.0.1 >nul"}, Stdout: &out, Stderr: &errb,
+		Logf: func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }})
+	if len(logged) != 1 || !strings.Contains(logged[0], "exec as user: job object unavailable (cross-session), using process-tree kill") {
+		t.Fatalf("fallback not logged exactly once: %q", logged)
+	}
 	up := p.(*userProc)
 	if !up.treeKillFallback || up.job != 0 {
 		t.Fatalf("treeKillFallback = %v, job = %v; want fallback without a job", up.treeKillFallback, up.job)

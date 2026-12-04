@@ -111,10 +111,18 @@ func auditArgs(r *http.Request) map[string]any {
 // scrubInput replaces typed text by its length and drops any non-object body,
 // so what was typed never reaches the log (it may be a password).
 func scrubInput(args map[string]any) {
-	if t, ok := args["text"].(string); ok {
-		args["text_len"] = utf8.RuneCountInString(t)
+	// Go's JSON decoding matches keys case-insensitively ("Text" is text).
+	for k, v := range args {
+		if !strings.EqualFold(k, "text") {
+			continue
+		}
+		if t, ok := v.(string); ok {
+			if n := utf8.RuneCountInString(t); n > 0 || args["text_len"] == nil {
+				args["text_len"] = n
+			}
+		}
+		delete(args, k)
 	}
-	delete(args, "text")
 	if b, ok := args["body"].(string); !ok || !strings.HasPrefix(b, "[not captured") {
 		delete(args, "body")
 	}

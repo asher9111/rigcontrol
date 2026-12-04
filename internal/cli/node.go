@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -15,6 +16,8 @@ import (
 	"rigcontrol/internal/localapi"
 	"rigcontrol/internal/peerapi"
 )
+
+const accessDeniedMsg = "this Windows account isn't allowed to use RigControl on this PC — use the account that installed it or an elevated (admin) console"
 
 const nodeDownMsg = "RigControl isn't running on this PC — check `rc service status`; if it isn't installed, run `rc service install` in an admin console (or `rc service run` to try it without installing)"
 
@@ -130,6 +133,9 @@ func mapErr(err error, target string) error {
 	if !errors.As(err, &pe) {
 		var pd *pipeDialError
 		if errors.As(err, &pd) {
+			if errors.Is(err, os.ErrPermission) { // ERROR_ACCESS_DENIED on Windows
+				return fail(ExitError, "access_denied", accessDeniedMsg)
+			}
 			return fail(ExitError, "node_down", nodeDownMsg)
 		}
 		// The request reached the node (or was cut short): a deadline or

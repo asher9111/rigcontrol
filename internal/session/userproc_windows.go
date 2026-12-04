@@ -70,6 +70,9 @@ func (wts) StartUser(spec UserSpec) (UserProcess, error) {
 		}
 	}
 	p.treeKillFallback = p.job == 0
+	if p.treeKillFallback && spec.Logf != nil {
+		spec.Logf("rc: exec as user: job object unavailable (cross-session), using process-tree kill (pid %d)", p.pid)
+	}
 	_, err = windows.ResumeThread(pi.Thread)
 	windows.CloseHandle(pi.Thread)
 	if err != nil {

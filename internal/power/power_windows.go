@@ -73,7 +73,7 @@ func initiate(d time.Duration, reason string, reboot bool) error {
 
 func (realPower) Logoff() error {
 	id, ok := session.ActiveSession()
-	if !ok {
+	if !ok || !session.UserLoggedIn() {
 		return ErrNoUserSession
 	}
 	// WTS_CURRENT_SERVER_HANDLE is NULL.

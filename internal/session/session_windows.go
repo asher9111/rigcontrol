@@ -68,6 +68,24 @@ func userToken() (windows.Token, error) {
 	return tok, nil
 }
 
+// UserLoggedIn reports whether a user is actually logged in at the console.
+// A console session exists even at the logon screen, so this asks for the
+// session's user token (ERROR_NO_TOKEN means nobody). When the question can't
+// be answered (not running as SYSTEM), it falls back to "a console session
+// exists".
+func UserLoggedIn() bool {
+	tok, err := userToken()
+	switch {
+	case err == nil:
+		tok.Close()
+		return true
+	case errors.Is(err, ErrNoUserSession):
+		return false
+	}
+	_, ok := ActiveSession()
+	return ok
+}
+
 // userLaunch gets the user token and the user's environment (merged with
 // extra) and resolves argv[0] on the user's PATH. The caller closes tok.
 func userLaunch(argv []string, cwd string, extra []string) (tok windows.Token, app string, env []string, err error) {

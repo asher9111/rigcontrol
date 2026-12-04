@@ -99,7 +99,12 @@ func reorderNegatives(root *cobra.Command, args []string) []string {
 // desktopErr maps a desktop call error to a CLI error.
 func desktopErr(err error, machine string) error {
 	if errors.Is(err, desktop.ErrNoDesktop) {
-		return fail(ExitError, peerapi.CodeNoDesktop, machine+" has no interactive desktop (nobody is logged in, or the screen is locked)")
+		msg := machine + " has no interactive desktop"
+		var pe *peerapi.Error
+		if errors.As(err, &pe) && pe.Message != "" {
+			msg = machine + ": " + pe.Message
+		}
+		return fail(ExitError, peerapi.CodeNoDesktop, msg)
 	}
 	return mapErr(err, machine)
 }

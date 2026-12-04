@@ -129,7 +129,7 @@ func newDeps(options []Option) deps {
 func buildRunners(d deps, machine string, dial func(machine, fp string) (transfer.Source, func(), error)) map[string]jobs.Runner {
 	return map[string]jobs.Runner{
 		jobs.KindPull: &runners.PullRunner{Dial: dial},
-		jobs.KindExec: runners.ExecRunner{Launcher: d.launcher, Machine: machine},
+		jobs.KindExec: runners.ExecRunner{Launcher: d.launcher, Machine: machine, Logf: logf},
 	}
 }
 

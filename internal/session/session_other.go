@@ -15,3 +15,6 @@ func SpawnAgent(string, []string) (int, uint32, error) { return 0, 0, ErrUnsuppo
 
 // ActiveSession reports no session.
 func ActiveSession() (uint32, bool) { return 0, false }
+
+// UserLoggedIn reports nobody logged in.
+func UserLoggedIn() bool { return false }

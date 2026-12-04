@@ -60,8 +60,9 @@ local network and starts the Windows service. There are no manual steps.
        rc machines
 
 After install, the account that ran `rc service install` can use `rc` from a
-normal (non-admin) console, and so can Administrators. Other local accounts
-cannot. Only `rc service install` and `rc service uninstall` need an
+normal (non-admin) console, and so can elevated (administrator) consoles of
+other admin accounts; a non-elevated console of another admin account cannot.
+Other local accounts cannot either (`rc` answers `access_denied`). Only `rc service install` and `rc service uninstall` need an
 administrator console.
 
 If a PC does not show up (different subnet, or UDP blocked so automatic

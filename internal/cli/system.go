@@ -114,6 +114,19 @@ func newPsCmd(opts *Options) *cobra.Command {
 	return cmd
 }
 
+// exactImageMatches keeps the processes whose image name equals name,
+// case-insensitively, with ".exe" optional on either side.
+func exactImageMatches(ps []sysinfo.Process, name string) []sysinfo.Process {
+	want := strings.TrimSuffix(strings.ToLower(name), ".exe")
+	var out []sysinfo.Process
+	for _, p := range ps {
+		if strings.TrimSuffix(strings.ToLower(p.Name), ".exe") == want {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 type killed struct {
 	PID  int    `json:"pid"`
 	Name string `json:"name,omitempty"`
@@ -123,10 +136,12 @@ func newKillCmd(opts *Options) *cobra.Command {
 	var name string
 	var yes bool
 	cmd := &cobra.Command{
-		Use:   "kill <machine> <pid> --yes | kill <machine> --name <text> --yes",
+		Use:   "kill <machine> <pid> --yes | kill <machine> --name <image> --yes",
 		Short: "Terminate a process (or every process matching a name)",
 		Long: `Terminate a process on a machine. --yes is required: killing is not undoable.
-With --name, every process whose name contains the text is killed.
+With --name, every process whose image name equals the text is killed
+(case-insensitive, ".exe" optional: notepad, notepad.exe and NOTEPAD.EXE match
+the same processes). ps --name, by contrast, matches substrings.
 System-critical processes and the rc node itself are refused.`,
 		Example: "  rc kill rig 4321 --yes\n  rc kill rig --name notepad --yes",
 		Args:    UsageArgs(cobra.RangeArgs(1, 2)),
@@ -157,6 +172,7 @@ System-critical processes and the rc node itself are refused.`,
 				if err != nil {
 					return mapErr(err, machine)
 				}
+				ps = exactImageMatches(ps, name)
 				if len(ps) == 0 {
 					return fail(ExitError, "not_found", "no process named "+name)
 				}

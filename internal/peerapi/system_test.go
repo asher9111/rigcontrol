@@ -143,6 +143,39 @@ func TestInput_NoDesktop409(t *testing.T) {
 	}
 }
 
+func TestInput_CaseVariantTextNotInAudit(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	a, b := g[0], g[1]
+	path := filepath.Join(t.TempDir(), "audit.log")
+	l, err := audit.Open(path, 1<<20, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	b.Server.Audit = l
+	b.Server.Desktop = &fakeDesktop{}
+	body := map[string]any{"kind": "type", "Text": "secret"}
+	if err := a.Client(b).Do(context.Background(), http.MethodPost, "/v1/input", body, nil); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ := l.Read(time.Time{})
+	if len(evs) < 1 || evs[0].Args["text_len"] != float64(6) {
+		t.Fatalf("events: %+v", evs)
+	}
+	for k := range evs[0].Args {
+		if strings.EqualFold(k, "text") {
+			t.Errorf("text key %q present: %+v", k, evs[0].Args)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret") {
+		t.Errorf("typed text leaked into audit log: %s", raw)
+	}
+}
+
 func TestInput_TypedTextNotInAudit(t *testing.T) {
 	g := peertest.NewGroup(t, "a", "b")
 	a, b := g[0], g[1]
