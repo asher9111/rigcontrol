@@ -23,6 +23,7 @@ type Config struct {
 	DataDir       string         `json:"data_dir"`
 	Pipe          string         `json:"pipe"`
 	Port          int            `json:"port"`
+	ListenHost    string         `json:"listen_host,omitempty"` // peer API bind address; "" = every interface
 	DiscoveryPort int            `json:"discovery_port"`
 	AllowCIDRs    []string       `json:"allow_cidrs"`
 	Transfer      TransferConfig `json:"transfer"`

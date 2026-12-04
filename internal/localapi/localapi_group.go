@@ -1,0 +1,218 @@
+package localapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"rigcontrol/internal/peerapi"
+	"rigcontrol/internal/peers"
+	"rigcontrol/internal/trust"
+)
+
+// Pairing window limits (global constraints).
+const (
+	pairTTL      = 10 * time.Minute
+	pairAttempts = 3
+	defaultGroup = "household"
+)
+
+func (a *API) registerGroup() {
+	a.mux.Handle("POST /local/group/create", a.audited(a.handleGroupCreate))
+	a.mux.Handle("POST /local/group/pair-code", a.audited(a.handlePairCode))
+	a.mux.Handle("POST /local/group/join", a.audited(a.handleJoin))
+	a.mux.Handle("POST /local/group/promote", a.audited(a.handlePromote))
+	a.mux.Handle("POST /local/group/revoke", a.audited(a.handleRevoke))
+	a.mux.Handle("POST /local/group/rekey", a.audited(a.handleRekey))
+}
+
+// trustChanged runs after the group CA changed: connections made under the
+// old group are dropped and the node is told (e.g. to restart discovery).
+func (a *API) trustChanged() {
+	a.o.Pool.Reset()
+	if a.o.OnTrustChange != nil {
+		a.o.OnTrustChange()
+	}
+}
+
+func notHolder(w http.ResponseWriter) {
+	peerapi.WriteError(w, http.StatusForbidden, peerapi.CodeForbidden,
+		"this machine does not hold the group CA key (run this on the machine that created the group, or promote one)")
+}
+
+func (a *API) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name  string `json:"name"`
+		Force bool   `json:"force"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = defaultGroup
+	}
+	if len(name) > 64 {
+		peerapi.WriteError(w, http.StatusBadRequest, peerapi.CodeBadRequest, "group name is longer than 64 characters")
+		return
+	}
+	if err := a.o.Trust.CreateGroup(name, req.Force); err != nil {
+		if errors.Is(err, trust.ErrAlreadyInGroup) {
+			peerapi.WriteError(w, http.StatusConflict, peerapi.CodeExists, "this machine is already in a group (force replaces it; every other member must re-join)")
+			return
+		}
+		peerapi.WriteError(w, http.StatusInternalServerError, peerapi.CodeInternal, err.Error())
+		return
+	}
+	a.trustChanged()
+	peerapi.WriteJSON(w, http.StatusOK, a.self())
+}
+
+func (a *API) handlePairCode(w http.ResponseWriter, r *http.Request) {
+	if !a.o.Trust.IsCAHolder() {
+		notHolder(w)
+		return
+	}
+	win := a.o.Server.Pairing
+	if win == nil {
+		peerapi.WriteError(w, http.StatusServiceUnavailable, peerapi.CodeUnavailable, "pairing is not available on this node")
+		return
+	}
+	expires := time.Now().Add(pairTTL).UTC()
+	code := win.Open(pairTTL, pairAttempts)
+	peerapi.WriteJSON(w, http.StatusOK, map[string]any{"code": code, "expires": expires})
+}
+
+func (a *API) handleJoin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Addr  string `json:"addr"`
+		Code  string `json:"code"`
+		Force bool   `json:"force"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Addr) == "" || strings.TrimSpace(req.Code) == "" {
+		peerapi.WriteError(w, http.StatusBadRequest, peerapi.CodeBadRequest, "addr and code are required")
+		return
+	}
+	if a.o.Trust.IsCAHolder() && !req.Force {
+		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeExists,
+			"this machine holds the CA key of its own group; joining another group discards it (force to proceed)")
+		return
+	}
+	addr := a.withPort(req.Addr)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	host, err := peerapi.Join(ctx, a.o.Trust, addr, a.o.Name, req.Code)
+	if err != nil {
+		var pe *peerapi.Error
+		switch {
+		case errors.As(err, &pe):
+			peerapi.WriteError(w, pe.Status, pe.Code, pe.Message)
+		case peerapi.IsUnreachable(err):
+			peerapi.WriteError(w, http.StatusBadGateway, CodeUnreachable, err.Error())
+		default:
+			peerapi.WriteError(w, http.StatusForbidden, peerapi.CodeForbidden, err.Error())
+		}
+		return
+	}
+	a.trustChanged()
+	// The host is reachable at the address we joined through.
+	host.Addr, host.LastSeen = addr, time.Now().UTC()
+	resp := map[string]any{"group": a.self().Group}
+	if err := a.o.Peers.Upsert(host); err != nil {
+		resp["warning"] = "joined, but the host could not be registered: " + err.Error()
+	}
+	if p, ok := a.registered(host.Fingerprint); ok {
+		resp["host"] = Machine{Name: p.Name, Alias: p.Alias, Fingerprint: p.Fingerprint, Addr: p.Addr, Online: true, Member: true, LastSeen: &host.LastSeen}
+	}
+	peerapi.WriteJSON(w, http.StatusOK, resp)
+}
+
+// resolvePeer finds a registered machine for a group route, answering 404
+// when it is unknown.
+func (a *API) resolvePeer(w http.ResponseWriter, machine string) (peers.Peer, bool) {
+	p, err := a.o.Peers.Resolve(machine)
+	if err != nil {
+		peerapi.WriteError(w, http.StatusNotFound, CodeUnknownMachine, "unknown machine: "+machine)
+		return peers.Peer{}, false
+	}
+	return p, true
+}
+
+func (a *API) handlePromote(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Machine string `json:"machine"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !a.o.Trust.IsCAHolder() {
+		notHolder(w)
+		return
+	}
+	p, ok := a.resolvePeer(w, req.Machine)
+	if !ok {
+		return
+	}
+	if p.Addr == "" || p.Fingerprint == "" {
+		peerapi.WriteError(w, http.StatusBadGateway, CodeUnreachable, "no known address for "+p.Name)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := peerapi.Promote(ctx, a.o.Trust, p); err != nil {
+		writePeerError(w, p.Name, err)
+		return
+	}
+	peerapi.WriteJSON(w, http.StatusOK, map[string]any{"machine": p.Name, "ca_holder": true})
+}
+
+func (a *API) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Machine string `json:"machine"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !a.o.Trust.IsCAHolder() {
+		notHolder(w)
+		return
+	}
+	p, ok := a.resolvePeer(w, req.Machine)
+	if !ok {
+		return
+	}
+	if p.Fingerprint == "" {
+		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeBadRequest, "no fingerprint is known for "+p.Name)
+		return
+	}
+	rl, err := a.o.Trust.Revoke(p.Fingerprint)
+	if err != nil {
+		peerapi.WriteError(w, http.StatusBadRequest, peerapi.CodeBadRequest, err.Error())
+		return
+	}
+	// Spread it now; machines that are offline pick it up on next contact.
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	peerapi.Gossip(ctx, a.o.Trust, a.o.Peers.All())
+	peerapi.WriteJSON(w, http.StatusOK, map[string]any{
+		"machine": p.Name, "fingerprint": p.Fingerprint, "revocation_version": rl.Version,
+	})
+}
+
+func (a *API) handleRekey(w http.ResponseWriter, r *http.Request) {
+	if !a.o.Trust.IsCAHolder() {
+		notHolder(w)
+		return
+	}
+	if err := a.o.Trust.Rekey(); err != nil {
+		peerapi.WriteError(w, http.StatusInternalServerError, peerapi.CodeInternal, err.Error())
+		return
+	}
+	a.trustChanged()
+	peerapi.WriteJSON(w, http.StatusOK, a.self())
+}

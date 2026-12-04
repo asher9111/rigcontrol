@@ -89,9 +89,14 @@ func NewServer(st *trust.State, self Info) *Server {
 }
 
 // Member wraps h so only current group members (valid, unrevoked certificate)
-// reach it; the caller is available through PeerFrom.
+// reach it, plus local callers served through ServeLocal; the caller is
+// available through PeerFrom.
 func (s *Server) Member(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := localPeer(r); ok {
+			s.audited(p, h, w, r.WithContext(context.WithValue(r.Context(), peerKey{}, p)))
+			return
+		}
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 			s.auditReject(r, nil, CodeNotMember)
 			WriteError(w, http.StatusForbidden, CodeNotMember, "client certificate required")

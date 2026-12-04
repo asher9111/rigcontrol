@@ -45,3 +45,30 @@ func Parse(arg string) (machine, path string, err error) {
 	}
 	return name, rest, nil
 }
+
+// Sanitize turns s (e.g. a Windows computer name, which may contain '_')
+// into a valid machine name: lower-cased, every character other than a-z,
+// 0-9 and '-' replaced by '-', surrounding '-' trimmed and cut to 63
+// characters. A one-character result gets an "rc-" prefix; an empty one
+// becomes "rigcontrol".
+func Sanitize(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > 63 {
+		out = strings.TrimRight(out[:63], "-")
+	}
+	switch len(out) {
+	case 0:
+		return "rigcontrol"
+	case 1:
+		return "rc-" + out
+	}
+	return out
+}

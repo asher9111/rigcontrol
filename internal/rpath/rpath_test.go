@@ -41,3 +41,28 @@ func TestValidName(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitize(t *testing.T) {
+	cases := map[string]string{
+		"ASTRO_RIG":  "astro-rig",
+		"Work PC":    "work-pc",
+		"nas-1":      "nas-1",
+		"-lead":      "lead",
+		"x":          "rc-x",
+		"":           "rigcontrol",
+		"___":        "rigcontrol",
+		"Ünïcode-PC": "n-code-pc",
+		"a.b.local":  "a-b-local",
+		"trailing-_": "trailing",
+		"0123456789012345678901234567890123456789012345678901234567890123456789": "012345678901234567890123456789012345678901234567890123456789012",
+	}
+	for in, want := range cases {
+		got := Sanitize(in)
+		if got != want {
+			t.Errorf("Sanitize(%q) = %q, want %q", in, got, want)
+		}
+		if !ValidName(got) {
+			t.Errorf("Sanitize(%q) = %q is not a valid name", in, got)
+		}
+	}
+}

@@ -434,9 +434,14 @@ func Gossip(ctx context.Context, st *trust.State, ps []peers.Peer) {
 	wg.Wait()
 }
 
-// newPinnedClient is NewClient that additionally insists the server is the
-// machine with fingerprint fp.
-func newPinnedClient(st *trust.State, addr, fp string) *Client {
+// ErrWrongMachine means the server reached at a peer's address is a different
+// machine (another key) than the one expected there.
+var ErrWrongMachine = errors.New("peerapi: wrong machine at address")
+
+// NewPinnedClient is NewClient that additionally insists the server is the
+// machine with fingerprint fp; a different server fails the TLS handshake
+// with an error wrapping ErrWrongMachine before any request is sent.
+func NewPinnedClient(st *trust.State, addr, fp string) *Client {
 	c := NewClient(st, addr)
 	cfg := c.HTTP.Transport.(*http.Transport).TLSClientConfig
 	member := cfg.VerifyConnection
@@ -445,7 +450,7 @@ func newPinnedClient(st *trust.State, addr, fp string) *Client {
 			return err
 		}
 		if got, err := leafFingerprint(cs); err != nil || got != fp {
-			return fmt.Errorf("peerapi: machine at %s is not the expected one (fingerprint %s, want %s)", addr, got, fp)
+			return fmt.Errorf("%w: machine at %s has fingerprint %s, want %s", ErrWrongMachine, addr, got, fp)
 		}
 		return nil
 	}
@@ -463,7 +468,7 @@ func Promote(ctx context.Context, st *trust.State, to peers.Peer) error {
 	if to.Addr == "" || to.Fingerprint == "" {
 		return errors.New("peerapi: promote needs the machine's address and fingerprint")
 	}
-	c := newPinnedClient(st, to.Addr, to.Fingerprint)
+	c := NewPinnedClient(st, to.Addr, to.Fingerprint)
 	defer c.Close()
 	return c.Do(ctx, http.MethodPost, "/v1/trust/promote", map[string][]byte{"ca_key": key}, nil)
 }
