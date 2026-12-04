@@ -28,6 +28,8 @@ type Info struct {
 	Version           string `json:"version"`
 	OS                string `json:"os"`
 	RevocationVersion int    `json:"revocationVersion"`
+	// RevocationDigest is trust.RevocationList.Digest of the live list.
+	RevocationDigest string `json:"revocation_digest"`
 }
 
 // Peer identifies the authenticated caller of a member route.
@@ -113,6 +115,7 @@ func (s *Server) Member(h http.HandlerFunc) http.Handler {
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	info := s.Self
-	info.RevocationVersion = s.Trust.Revocations().Version
+	rl := s.Trust.Revocations()
+	info.RevocationVersion, info.RevocationDigest = rl.Version, rl.Digest()
 	WriteJSON(w, http.StatusOK, info)
 }

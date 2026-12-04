@@ -344,33 +344,66 @@ func (c *Client) PushRevocations(ctx context.Context, rl trust.RevocationList) (
 	return out.Applied, err
 }
 
-// SyncRevocations runs on contact with a peer: when its revocation version
-// differs from ours (higher or lower — two CA holders can diverge), it pulls
-// the peer's list and folds it in with ApplyRevocations, then pushes our list
-// back if the peer is now behind. It returns what happened locally; on
-// trust.RevocationsMerged the caller should Gossip the new list to all peers.
+// SyncRevocations runs on contact with a peer. When the peer's revocation
+// version or digest differs from ours (two CA holders can diverge, even at the
+// same version), it pulls the peer's list and folds it in with
+// ApplyRevocations. If our list then holds fingerprints the peer's lacks, or
+// is newer, it pushes ours back so a holder can merge; when the peer reports
+// that its list changed, it pulls once more so both converge in one call.
+// It returns the last local outcome; on trust.RevocationsMerged the caller
+// should Gossip the new list to all peers.
 func SyncRevocations(ctx context.Context, st *trust.State, c *Client) (trust.RevocationUpdate, error) {
 	info, err := c.Info(ctx)
 	if err != nil {
 		return trust.RevocationsUnchanged, err
 	}
-	if info.RevocationVersion == st.Revocations().Version {
+	mine := st.Revocations()
+	if info.RevocationVersion == mine.Version && info.RevocationDigest == mine.Digest() {
 		return trust.RevocationsUnchanged, nil
 	}
-	rl, err := c.Revocations(ctx)
+	theirs, err := c.Revocations(ctx)
 	if err != nil {
 		return trust.RevocationsUnchanged, err
 	}
-	res, err := st.ApplyRevocations(rl)
+	res, err := st.ApplyRevocations(theirs)
 	if err != nil {
 		return res, err
 	}
-	if mine := st.Revocations(); mine.Version > rl.Version {
-		if _, err := c.PushRevocations(ctx, mine); err != nil {
-			return res, err
-		}
+	mine = st.Revocations()
+	if !lacksAny(theirs, mine) && mine.Version <= theirs.Version {
+		return res, nil
+	}
+	changed, err := c.PushRevocations(ctx, mine)
+	if err != nil || !changed {
+		return res, err
+	}
+	// The peer adopted or merged our list; take its result back (a non-holder
+	// adopts the holder's merge here instead of on the next contact).
+	if theirs, err = c.Revocations(ctx); err != nil {
+		return res, err
+	}
+	again, err := st.ApplyRevocations(theirs)
+	if err != nil {
+		return res, err
+	}
+	if again != trust.RevocationsUnchanged {
+		res = again
 	}
 	return res, nil
+}
+
+// lacksAny reports whether a lacks a fingerprint that b has.
+func lacksAny(a, b trust.RevocationList) bool {
+	have := make(map[string]bool, len(a.Fingerprints))
+	for _, f := range a.Fingerprints {
+		have[f] = true
+	}
+	for _, f := range b.Fingerprints {
+		if !have[f] {
+			return true
+		}
+	}
+	return false
 }
 
 // Gossip pushes this machine's revocation list to every peer with a known

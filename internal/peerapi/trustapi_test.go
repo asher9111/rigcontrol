@@ -554,31 +554,107 @@ func TestSyncRevocations_HolderDetectsDivergence(t *testing.T) {
 	}
 }
 
-// A non-holder never adopts a newer list that drops one of its revocations.
-func TestSyncRevocations_NonHolderIgnoresNonSuperset(t *testing.T) {
-	g := peertest.NewGroup(t, "alpha", "beta", "gamma")
-	a, b, c := g[0], g[1], g[2]
+// Two holders that each revoked a machine while apart sit at the same version
+// with different contents; the digest in Info exposes it and one sync leaves
+// both on the union at max+1.
+func TestSyncRevocations_SameVersionDivergence(t *testing.T) {
+	g := peertest.NewGroup(t, "alpha", "beta")
+	a, b := g[0], g[1]
 	promoteTo(t, a, b)
-	v2, err := a.Trust.Revoke("aaaa")
+	if _, err := a.Trust.Revoke("aaaa"); err != nil { // alpha v2 {aaaa}
+		t.Fatal(err)
+	}
+	if _, err := b.Trust.Revoke("bbbb"); err != nil { // beta v2 {bbbb}
+		t.Fatal(err)
+	}
+	info, err := a.Client(b).Info(ctx(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Trust.ApplyRevocations(v2); err != nil {
+	if info.RevocationDigest != b.Trust.Revocations().Digest() || info.RevocationDigest == a.Trust.Revocations().Digest() {
+		t.Fatalf("digest %q", info.RevocationDigest)
+	}
+
+	res, err := peerapi.SyncRevocations(ctx(t), a.Trust, a.Client(b))
+	if err != nil || res != trust.RevocationsMerged {
+		t.Fatalf("sync: %v %v", res, err)
+	}
+	for _, n := range []*peertest.Node{a, b} {
+		if r := n.Trust.Revocations(); r.Version != 3 || fps(r) != "aaaa,bbbb" {
+			t.Fatalf("%s list %+v", n.Name, r)
+		}
+	}
+	if res, err := peerapi.SyncRevocations(ctx(t), a.Trust, a.Client(b)); err != nil || res != trust.RevocationsUnchanged {
+		t.Fatalf("converged sync: %v %v", res, err)
+	}
+}
+
+// A non-holder holding a revocation its holder lacks passes it on during
+// sync; the holder merges, and the same SyncRevocations call adopts the merge.
+func TestSyncRevocations_NonHolderPassesOnMissingFingerprint(t *testing.T) {
+	g := peertest.NewGroup(t, "alpha", "beta", "gamma")
+	a, b, c := g[0], g[1], g[2]
+	promoteTo(t, a, b)
+	bv2, err := b.Trust.Revoke("bbbb") // beta's fork reaches gamma only
+	if err != nil {
 		t.Fatal(err)
 	}
-	// beta never saw alpha's v2 and moves ahead on its own fork.
+	if _, err := c.Trust.ApplyRevocations(bv2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Trust.Revoke("aaaa"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Trust.Revoke("cccc"); err != nil { // alpha v3 {aaaa,cccc}
+		t.Fatal(err)
+	}
+
+	res, err := peerapi.SyncRevocations(ctx(t), c.Trust, c.Client(a))
+	if err != nil || res != trust.RevocationsAdopted {
+		t.Fatalf("sync: %v %v", res, err)
+	}
+	for _, n := range []*peertest.Node{a, c} {
+		if r := n.Trust.Revocations(); r.Version != 4 || fps(r) != "aaaa,bbbb,cccc" {
+			t.Fatalf("%s list %+v", n.Name, r)
+		}
+	}
+}
+
+// A non-holder never adopts a newer list that drops one of its revocations.
+// Syncing with another non-holder (nobody can merge) leaves both lists as
+// they were and reports the divergence.
+func TestSyncRevocations_NonHolderIgnoresNonSuperset(t *testing.T) {
+	g := peertest.NewGroup(t, "alpha", "beta", "gamma", "delta")
+	a, b, c, d := g[0], g[1], g[2], g[3]
+	promoteTo(t, a, b)
+	av2, err := a.Trust.Revoke("aaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Trust.ApplyRevocations(av2); err != nil { // gamma v2 {aaaa}
+		t.Fatal(err)
+	}
+	// beta never saw alpha's v2 and moves ahead on its own fork; delta follows it.
 	if _, err := b.Trust.Revoke("bbbb"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Trust.Revoke("dddd"); err != nil { // beta v3 {bbbb,dddd}
+	bv3, err := b.Trust.Revoke("dddd") // beta v3 {bbbb,dddd}
+	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := peerapi.SyncRevocations(ctx(t), c.Trust, c.Client(b))
+	if _, err := d.Trust.ApplyRevocations(bv3); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := peerapi.SyncRevocations(ctx(t), c.Trust, c.Client(d))
 	if err != nil || res != trust.RevocationsDiverged {
 		t.Fatalf("sync: %v %v", res, err)
 	}
 	if r := c.Trust.Revocations(); r.Version != 2 || fps(r) != "aaaa" {
 		t.Fatalf("gamma list %+v", r)
+	}
+	if r := d.Trust.Revocations(); r.Version != 3 || fps(r) != "bbbb,dddd" {
+		t.Fatalf("delta list %+v", r)
 	}
 }
 

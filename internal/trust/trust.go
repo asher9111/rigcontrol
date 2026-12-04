@@ -5,7 +5,9 @@ package trust
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -43,6 +45,20 @@ func (rl RevocationList) canonical() []byte {
 		Fingerprints []string `json:"fingerprints"`
 	}{rl.Version, fps})
 	return b
+}
+
+// Digest is the hex SHA-256 of the sorted fingerprints (each followed by a
+// newline), independent of order and version. Peers compare it with the
+// version to notice lists that diverged at the same version.
+func (rl RevocationList) Digest() string {
+	fps := append([]string{}, rl.Fingerprints...)
+	sort.Strings(fps)
+	h := sha256.New()
+	for _, f := range fps {
+		h.Write([]byte(f))
+		h.Write([]byte("\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Sign sorts the fingerprints and signs the list with the CA key.

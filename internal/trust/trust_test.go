@@ -342,6 +342,26 @@ func TestApplyRevocations_NonHolderRefusesNewerNonSuperset(t *testing.T) {
 	}
 }
 
+func TestRevocationList_Digest(t *testing.T) {
+	a := RevocationList{Version: 2, Fingerprints: []string{"bbbb", "aaaa"}}
+	b := RevocationList{Version: 5, Fingerprints: []string{"aaaa", "bbbb"}}
+	c := RevocationList{Version: 2, Fingerprints: []string{"aaaa"}}
+	if a.Digest() != b.Digest() {
+		t.Fatal("digest depends on order or version")
+	}
+	if a.Digest() == c.Digest() || len(a.Digest()) != 64 {
+		t.Fatalf("digest %q vs %q", a.Digest(), c.Digest())
+	}
+	// Two fingerprints must not hash like their concatenation.
+	d := RevocationList{Fingerprints: []string{"aaaabbbb"}}
+	if d.Digest() == a.Digest() {
+		t.Fatal("concatenation collision")
+	}
+	if a.Fingerprints[0] != "bbbb" {
+		t.Fatal("Digest mutated the list")
+	}
+}
+
 func TestCAKey_OnlyOnHolder(t *testing.T) {
 	holder, joiner := load(t, "h"), load(t, "j")
 	if _, err := holder.CAKey(); !errors.Is(err, ErrNotCAHolder) {
