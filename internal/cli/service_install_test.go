@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -61,6 +62,9 @@ type fakeSystem struct {
 	elevated, pipeInUse, firewallOK, pathOK bool
 	version                                 string
 	calls                                   []string
+	waitErr                                 error
+	firewallMsg                             string    // what EnsureFirewall reports on errw
+	errw                                    io.Writer // as given to the system
 }
 
 func (e *fakeSystem) IsElevated() bool              { return e.elevated }
@@ -76,13 +80,19 @@ func (e *fakeSystem) RemoveFromSystemPath(string) error {
 	e.pathOK = false
 	return nil
 }
-func (e *fakeSystem) PathHas(string) bool          { return e.pathOK }
-func (e *fakeSystem) SecureDataDir(string) error   { e.calls = append(e.calls, "acl"); return nil }
-func (e *fakeSystem) EnsureFirewall(int, int)      { e.firewallOK = true }
+func (e *fakeSystem) PathHas(string) bool        { return e.pathOK }
+func (e *fakeSystem) SecureDataDir(string) error { e.calls = append(e.calls, "acl"); return nil }
+func (e *fakeSystem) EnsureFirewall(int, int) {
+	if e.firewallMsg != "" {
+		io.WriteString(e.errw, e.firewallMsg+"\n")
+		return
+	}
+	e.firewallOK = true
+}
 func (e *fakeSystem) RemoveFirewall() error        { e.calls = append(e.calls, "firewall remove"); return nil }
 func (e *fakeSystem) FirewallOK() bool             { return e.firewallOK }
 func (e *fakeSystem) PipeInUse() bool              { return e.pipeInUse }
-func (e *fakeSystem) WaitPipe(time.Duration) error { return nil }
+func (e *fakeSystem) WaitPipe(time.Duration) error { return e.waitErr }
 func (e *fakeSystem) NodeVersion() (string, error) {
 	if e.version == "" {
 		return "", errors.New("no answer")
@@ -92,7 +102,8 @@ func (e *fakeSystem) NodeVersion() (string, error) {
 func (e *fakeSystem) RemoveAll(string) error { e.calls = append(e.calls, "remove all"); return nil }
 
 func fakeServiceSystem(t *testing.T, m *fakeSCM, e *fakeSystem) {
-	t.Cleanup(cli.FakeServiceSystem(func(config.Config, io.Writer, io.Writer) (winsvc.Manager, winsvc.Env, error) {
+	t.Cleanup(cli.FakeServiceSystem(func(_ config.Config, _, errw io.Writer) (winsvc.Manager, winsvc.Env, error) {
+		e.errw = errw
 		return m, e, nil
 	}))
 }
@@ -208,7 +219,14 @@ func TestServiceUninstall_KeepsDataFolder(t *testing.T) {
 		t.Fatalf("out %q", out.String())
 	}
 
-	// --purge --yes deletes it.
+	if !strings.Contains(out.String(), `rmdir /s /q "C:\Program Files\RigControl"`) {
+		t.Fatalf("no note about the program folder: %q", out.String())
+	}
+
+	// --purge --yes deletes it (it is a RigControl data folder).
+	if err := (config.Config{DataDir: dir}).Save(); err != nil {
+		t.Fatal(err)
+	}
 	m.exists, e.calls = true, nil
 	out.Reset()
 	if code := cli.Execute([]string{"--data-dir", dir, "service", "uninstall", "--purge", "--yes"}, &out, &errb); code != 0 {
@@ -258,5 +276,67 @@ func TestServiceStatus(t *testing.T) {
 		if !strings.Contains(out.String(), s) {
 			t.Fatalf("output lacks %q:\n%s", s, out.String())
 		}
+	}
+}
+
+func TestServiceInstall_JSONFailureListsStepsDone(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true, waitErr: errors.New("no answer")}
+	fakeServiceSystem(t, m, e)
+	var out, errb bytes.Buffer
+	code := cli.Execute([]string{"--json", "--data-dir", t.TempDir(), "service", "install"}, &out, &errb)
+	if code != cli.ExitError || out.Len() != 0 {
+		t.Fatalf("exit %d, stdout %q", code, out.String())
+	}
+	var doc struct {
+		Error struct{ Code, Message string }
+		Steps []string
+	}
+	if err := json.Unmarshal(errb.Bytes(), &doc); err != nil {
+		t.Fatalf("stderr %q: %v", errb.String(), err)
+	}
+	if doc.Error.Code != "error" || !strings.Contains(doc.Error.Message, "did not answer") || len(doc.Steps) < 4 {
+		t.Fatalf("doc %+v", doc)
+	}
+}
+
+// Under --json, the firewall's own messages become warnings, not plain text.
+func TestServiceInstall_JSONFirewallMessagesAreWarnings(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true, firewallMsg: "firewall: cannot add rule RigControl TCP 47800: netsh exited 1: boom"}
+	fakeServiceSystem(t, m, e)
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--json", "--data-dir", t.TempDir(), "service", "install"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	for _, line := range strings.Split(strings.TrimSpace(errb.String()), "\n") {
+		if !json.Valid([]byte(line)) {
+			t.Fatalf("stderr line is not JSON: %q", line)
+		}
+	}
+	var doc struct{ Warnings []string }
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(doc.Warnings, "|"), "boom") {
+		t.Fatalf("warnings %q", doc.Warnings)
+	}
+}
+
+func TestServiceInstall_RelativeDataDir(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true}
+	fakeServiceSystem(t, m, e)
+	t.Chdir(t.TempDir())
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--json", "--data-dir", "rcdata", "service", "install"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	var doc struct {
+		DataDir string `json:"data_dir"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.DataDir != filepath.Join(wd, "rcdata") {
+		t.Fatalf("data_dir %q, %v", doc.DataDir, err)
 	}
 }

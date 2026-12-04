@@ -75,7 +75,7 @@ func adminInstallTest(t *testing.T) {
 	// or collides with a real RigControl node.
 	cfg := config.Default()
 	cfg.DataDir = filepath.Join(tmp, "data")
-	cfg.Pipe = fmt.Sprintf(`\.\pipe\rigcontrol-admintest-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	cfg.Pipe = fmt.Sprintf(`\\.\pipe\rigcontrol-admintest-%d-%d`, os.Getpid(), time.Now().UnixNano())
 	cfg.Port, cfg.ListenHost, cfg.DiscoveryPort = 0, "127.0.0.1", 0
 
 	_, real, err := System(cfg, io.Discard, io.Discard)

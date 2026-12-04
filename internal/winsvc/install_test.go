@@ -19,10 +19,11 @@ type calls []string
 func (c *calls) add(s string) { *c = append(*c, s) }
 
 type fakeManager struct {
-	log     *calls
-	exists  bool
-	state   string
-	created struct {
+	log      *calls
+	exists   bool
+	state    string
+	startErr error
+	created  struct {
 		exe  string
 		args []string
 	}
@@ -47,6 +48,9 @@ func (m *fakeManager) UpdateBinary(name, exe string, args []string) error {
 }
 func (m *fakeManager) Start(name string) error {
 	m.log.add("start " + name)
+	if m.startErr != nil {
+		return m.startErr
+	}
 	m.state = "running"
 	return nil
 }
@@ -70,6 +74,7 @@ type fakeEnv struct {
 	pipeInUse  bool
 	pipeErr    error // WaitPipe's result
 	aclErr     error
+	copyErr    error
 	firewallOK bool
 	version    string
 	// configAtACL is config.json as SecureDataDir found it.
@@ -80,7 +85,7 @@ func (e *fakeEnv) IsElevated() bool       { return e.elevated }
 func (e *fakeEnv) CurrentUserSID() string { return e.sid }
 func (e *fakeEnv) CopyFile(src, dst string) error {
 	e.log.add("copy " + src + " -> " + dst)
-	return nil
+	return e.copyErr
 }
 func (e *fakeEnv) AddToSystemPath(dir string) error {
 	e.log.add("path add " + dir)
@@ -495,4 +500,113 @@ func TestAdmin_InstallUninstallTestService(t *testing.T) {
 		t.Skip("set RC_ADMIN_TESTS=1 (elevated) to install a real test service")
 	}
 	adminInstallTest(t)
+}
+
+// A failed upgrade must not leave the PC without a running RigControl.
+func TestInstall_FailedUpgradeRestartsOldService(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	m.exists, m.state = true, "running"
+	e.copyErr = errors.New("Access is denied")
+	_, err := Install(m, e, cfg, `C:\x\rc.exe`)
+	if err == nil || !strings.Contains(err.Error(), "Access is denied") || !strings.Contains(err.Error(), "the previous service was restarted") {
+		t.Fatalf("err = %v", err)
+	}
+	if l := *log; l[len(l)-1] != "start RigControl" || m.state != "running" {
+		t.Fatalf("calls %q, state %q", l, m.state)
+	}
+
+	// The restart can fail too: both are reported.
+	_, m, e, cfg = setup(t)
+	m.exists, m.state = true, "running"
+	e.copyErr = errors.New("Access is denied")
+	m.startErr = errors.New("error 1053")
+	_, err = Install(m, e, cfg, `C:\x\rc.exe`)
+	if err == nil || !strings.Contains(err.Error(), "could not be restarted: error 1053") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestInstall_FailedUpgradeOfStoppedServiceStaysStopped(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	m.exists, m.state = true, "stopped"
+	e.aclErr = errors.New("refusing a link")
+	if _, err := Install(m, e, cfg, `C:\x\rc.exe`); err == nil || strings.Contains(err.Error(), "restarted") {
+		t.Fatalf("err = %v", err)
+	}
+	for _, c := range *log {
+		if strings.HasPrefix(c, "start") {
+			t.Fatalf("calls %q", *log)
+		}
+	}
+}
+
+// LocalSystem starts in System32: a relative data folder would be another
+// folder for the service.
+func TestInstall_RelativeDataDirMadeAbsolute(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	t.Chdir(t.TempDir())
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = "rcdata"
+	res, err := Install(m, e, cfg, `C:\x\rc.exe`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.Join(wd, "rcdata")
+	if want := []string{"service", "run", "--data-dir", abs}; !slices.Equal(m.created.args, want) {
+		t.Fatalf("args %q, want %q", m.created.args, want)
+	}
+	if res.DataDir != abs || !slices.Contains(*log, "acl "+abs) {
+		t.Fatalf("result %+v calls %q", res, *log)
+	}
+	if got := readConfig(t, abs).DataDir; got != abs {
+		t.Fatalf("saved data_dir %q", got)
+	}
+}
+
+// The elevated config.json write must not go through a junction or symlink.
+func TestInstall_RefusesLinkedDataDir(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	m.exists, m.state = true, "running"
+	target := t.TempDir()
+	dirLink(t, target, cfg.DataDir)
+	_, err := Install(m, e, cfg, `C:\x\rc.exe`)
+	if err == nil || !strings.Contains(err.Error(), "link") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(*log) != 0 {
+		t.Fatalf("calls %q", *log)
+	}
+	if _, err := os.Stat(filepath.Join(target, "config.json")); !os.IsNotExist(err) {
+		t.Fatalf("config.json written through the link: %v", err)
+	}
+}
+
+func TestUninstall_PurgeRefusesForeignFolder(t *testing.T) {
+	log, m, e, _ := setup(t)
+	m.exists = true
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "thesis.docx")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := Uninstall(m, e, dir, true)
+	if err == nil || !strings.Contains(err.Error(), "does not look like a RigControl data folder") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(*log) != 0 {
+		t.Fatalf("calls %q", *log)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal(err)
+	}
+	// A folder with only the identity key is ours.
+	if err := os.WriteFile(filepath.Join(dir, "identity.key"), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Uninstall(m, e, dir, true); err != nil {
+		t.Fatal(err)
+	}
 }

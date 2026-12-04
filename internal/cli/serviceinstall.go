@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -27,6 +30,11 @@ func adminConfig(opts *Options) (config.Config, error) {
 	dir := opts.DataDir
 	if dir == "" {
 		dir = config.Default().DataDir
+	}
+	// The service (started in System32) needs an absolute folder.
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return config.Config{}, fmt.Errorf("data folder: %w", err)
 	}
 	cfg, err := readConfig(dir)
 	if errors.Is(err, fs.ErrPermission) {
@@ -65,8 +73,14 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// Install reports the firewall rules itself; only problems are shown.
-			m, e, err := serviceSystem(cfg, io.Discard, cmd.ErrOrStderr())
+			// Install reports the firewall rules itself; only problems are
+			// shown, and under --json they become warnings.
+			var fwProblems bytes.Buffer
+			fwErr := cmd.ErrOrStderr()
+			if opts.JSON {
+				fwErr = &fwProblems
+			}
+			m, e, err := serviceSystem(cfg, io.Discard, fwErr)
 			if err != nil {
 				return err
 			}
@@ -75,6 +89,11 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 				return err
 			}
 			res, err := winsvc.Install(m, e, cfg, self)
+			for _, l := range strings.Split(fwProblems.String(), "\n") {
+				if l = strings.TrimSpace(l); l != "" {
+					res.Warnings = append(res.Warnings, l)
+				}
+			}
 			out := cmd.OutOrStdout()
 			if !opts.JSON {
 				for _, s := range res.Steps {
@@ -82,7 +101,16 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 				}
 			}
 			if err != nil {
-				return serviceErr("install", err)
+				err = serviceErr("install", err)
+				if !opts.JSON {
+					return err
+				}
+				// The JSON error also says how far install got.
+				code := exitCodeFor(err)
+				_ = json.NewEncoder(cmd.ErrOrStderr()).Encode(map[string]any{
+					"error": errorDoc(err, code)["error"], "steps": res.Steps, "warnings": res.Warnings,
+				})
+				return ExitWith(code)
 			}
 			for _, w := range res.Warnings {
 				warn(cmd, opts, "install_warning", w)
@@ -128,6 +156,7 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 			if opts.JSON {
 				return json.NewEncoder(out).Encode(map[string]any{
 					"uninstalled": true, "service_removed": existed, "data_dir": cfg.DataDir, "purged": purge,
+					"program_folder_kept": winsvc.InstallDir,
 				})
 			}
 			if existed {
@@ -142,6 +171,10 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 			} else {
 				fmt.Fprintf(out, "  kept the data folder %s (this PC's keys and group membership); --purge --yes deletes it\n", cfg.DataDir)
 			}
+			// rc.exe may be the very program running this command, which
+			// Windows cannot delete.
+			fmt.Fprintf(out, "  left the program folder %s; to remove it, close this console and in a new admin console run:\n"+
+				"    rmdir /s /q \"%s\"\n", winsvc.InstallDir, winsvc.InstallDir)
 			return nil
 		},
 	}

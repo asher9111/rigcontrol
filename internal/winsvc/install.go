@@ -3,6 +3,7 @@ package winsvc
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -96,6 +97,18 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 	if !e.IsElevated() {
 		return res, ErrNeedAdmin
 	}
+	// LocalSystem starts in System32: the service needs an absolute folder.
+	dir, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return res, fmt.Errorf("data folder %s: %w", cfg.DataDir, err)
+	}
+	cfg.DataDir, res.DataDir = dir, dir
+	// The elevated config.json write must not go through a link.
+	for _, p := range []string{dir, filepath.Join(dir, "config.json")} {
+		if err := refuseLink(p); err != nil {
+			return res, err
+		}
+	}
 	name := serviceName
 	exists := m.Exists(name)
 	running := false
@@ -107,9 +120,22 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 		return res, ErrConsoleNodeRunning
 	}
 
+	// fail puts a service that was running back up when the upgrade fails
+	// after stopping it, so the PC stays reachable. (The service locks the
+	// data folder down itself on every start.)
+	fail := func(err error) (Result, error) {
+		if !running {
+			return res, err
+		}
+		if serr := m.Start(name); serr != nil {
+			return res, fmt.Errorf("%w; the previous service could not be restarted: %v", err, serr)
+		}
+		return res, fmt.Errorf("%w; the previous service was restarted", err)
+	}
+
 	if exists {
 		if err := m.Stop(name, stopTimeout); err != nil {
-			return res, fmt.Errorf("stop the %s service: %w", name, err)
+			return fail(fmt.Errorf("stop the %s service: %w", name, err))
 		}
 		res.step("stopped the %s service", name)
 	}
@@ -117,7 +143,7 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 		res.step("%s is already in place", res.Exe)
 	} else {
 		if err := e.CopyFile(self, res.Exe); err != nil {
-			return res, fmt.Errorf("copy %s to %s: %w", self, res.Exe, err)
+			return fail(fmt.Errorf("copy %s to %s: %w", self, res.Exe, err))
 		}
 		res.step("copied rc.exe to %s", res.Exe)
 	}
@@ -130,13 +156,13 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 		cfg.AllowedSIDs = append(slices.Clone(cfg.AllowedSIDs), sid)
 	}
 	if err := cfg.Save(); err != nil {
-		return res, fmt.Errorf("save the configuration: %w", err)
+		return fail(fmt.Errorf("save the configuration: %w", err))
 	}
-	res.step("saved %s (your account may use rc from a normal console)", filepath.Join(cfg.DataDir, "config.json"))
-	if err := e.SecureDataDir(cfg.DataDir); err != nil {
-		return res, fmt.Errorf("could not lock down the data folder, so the service was not started: %w", err)
+	res.step("saved %s (your account may use rc from a normal console)", filepath.Join(dir, "config.json"))
+	if err := e.SecureDataDir(dir); err != nil {
+		return fail(fmt.Errorf("could not lock down the data folder: %w", err))
 	}
-	res.step("locked the data folder %s to SYSTEM and Administrators", cfg.DataDir)
+	res.step("locked the data folder %s to SYSTEM and Administrators", dir)
 
 	if cfg.Port != 0 {
 		e.EnsureFirewall(cfg.Port, cfg.DiscoveryPort)
@@ -151,17 +177,17 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 		}
 	}
 	if err := e.AddToSystemPath(installDir); err != nil {
-		return res, fmt.Errorf("add %s to the system PATH: %w", installDir, err)
+		return fail(fmt.Errorf("add %s to the system PATH: %w", installDir, err))
 	}
 	res.step("%s is on the system PATH", installDir)
 
 	args := []string{"service", "run"}
-	if !samePathEntry(filepath.Clean(cfg.DataDir), filepath.Clean(builtinDataDir())) {
-		args = append(args, "--data-dir", cfg.DataDir)
+	if !samePathEntry(dir, filepath.Clean(builtinDataDir())) {
+		args = append(args, "--data-dir", dir)
 	}
 	if exists {
 		if err := m.UpdateBinary(name, res.Exe, args); err != nil {
-			return res, fmt.Errorf("update the %s service: %w", name, err)
+			return fail(fmt.Errorf("update the %s service: %w", name, err))
 		}
 		res.step("updated the %s service", name)
 	} else {
@@ -170,15 +196,42 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 		}
 		res.step("created the %s service (starts with Windows, restarts on failure)", name)
 	}
+	logPath := filepath.Join(dir, "service.log")
 	if err := m.Start(name); err != nil {
-		return res, fmt.Errorf("start the %s service: %w (see %s)", name, err, filepath.Join(cfg.DataDir, "service.log"))
+		return res, fmt.Errorf("start the %s service: %w (see %s)", name, err, logPath)
 	}
 	if err := e.WaitPipe(pipeTimeout); err != nil {
-		return res, fmt.Errorf("the %s service started but did not answer within %s (see %s): %w",
-			name, pipeTimeout, filepath.Join(cfg.DataDir, "service.log"), err)
+		return res, fmt.Errorf("the %s service started but did not answer within %s (see %s): %w", name, pipeTimeout, logPath, err)
 	}
 	res.step("started the %s service", name)
 	return res, nil
+}
+
+// refuseLink fails if path is a symlink, a junction or another reparse
+// point. A missing path is fine.
+func refuseLink(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		return fmt.Errorf("%s is a link (junction or symlink); RigControl only uses a real folder for its data", path)
+	}
+	return nil
+}
+
+// looksLikeDataDir reports whether dir holds RigControl's config.json or
+// identity key, so --purge never deletes some other folder.
+func looksLikeDataDir(dir string) bool {
+	for _, f := range []string{"config.json", "identity.key"} {
+		if fi, err := os.Lstat(filepath.Join(dir, f)); err == nil && fi.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
 }
 
 // sameFile reports whether a and b are the same existing file.
@@ -198,6 +251,18 @@ func Uninstall(m Manager, e Env, dataDir string, purge bool) error {
 	if !e.IsElevated() {
 		return ErrNeedAdmin
 	}
+	if purge {
+		// Checked before anything changes.
+		if dataDir == "" {
+			return errors.New("no data folder to delete")
+		}
+		if err := refuseLink(dataDir); err != nil {
+			return err
+		}
+		if !looksLikeDataDir(dataDir) {
+			return fmt.Errorf("%s does not look like a RigControl data folder (no config.json or identity.key); not deleting it", dataDir)
+		}
+	}
 	name := serviceName
 	if m.Exists(name) {
 		if err := m.Stop(name, stopTimeout); err != nil {
@@ -214,9 +279,6 @@ func Uninstall(m Manager, e Env, dataDir string, purge bool) error {
 		return err
 	}
 	if purge {
-		if dataDir == "" {
-			return errors.New("no data folder to delete")
-		}
 		if err := e.RemoveAll(dataDir); err != nil {
 			return fmt.Errorf("delete the data folder %s: %w", dataDir, err)
 		}
