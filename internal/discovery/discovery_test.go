@@ -136,7 +136,7 @@ func TestRun_LoopbackQueryAnswered(t *testing.T) {
 	var got []string
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Options{
+		done <- Run(ctx, Options{ListenAddr: "127.0.0.1",
 			Port: pb, Interval: time.Hour, Targets: []string{"127.0.0.1:" + strconv.Itoa(pa)},
 			Self: b.self, Key: b.id.Key, CACert: ca.Cert,
 			OnBeacon: func(bc Beacon, _ net.IP, m bool) { mu.Lock(); got = append(got, bc.Kind+":"+bc.Name); mu.Unlock() },
@@ -144,7 +144,7 @@ func TestRun_LoopbackQueryAnswered(t *testing.T) {
 	}()
 	time.Sleep(200 * time.Millisecond)
 
-	found, err := Query(ctx, Options{
+	found, err := Query(ctx, Options{ListenAddr: "127.0.0.1",
 		Port: pa, Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
 		Self: a.self, Key: a.id.Key, CACert: ca.Cert,
 	}, 700*time.Millisecond)
@@ -184,7 +184,7 @@ func TestRun_SurvivesOversizedAndGarbage(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Options{Port: pb, Interval: time.Hour, Targets: []string{sink.LocalAddr().String()}, Self: b.self, Key: b.id.Key, CACert: ca.Cert})
+		done <- Run(ctx, Options{ListenAddr: "127.0.0.1", Port: pb, Interval: time.Hour, Targets: []string{sink.LocalAddr().String()}, Self: b.self, Key: b.id.Key, CACert: ca.Cert})
 	}()
 
 	buf := make([]byte, 2048)
@@ -203,7 +203,7 @@ func TestRun_SurvivesOversizedAndGarbage(t *testing.T) {
 	c.Close()
 	time.Sleep(100 * time.Millisecond)
 
-	found, err := Query(ctx, Options{Port: pa, Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
+	found, err := Query(ctx, Options{ListenAddr: "127.0.0.1", Port: pa, Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
 		Self: a.self, Key: a.id.Key, CACert: ca.Cert}, 500*time.Millisecond)
 	if err != nil || len(found) != 1 {
 		t.Fatalf("Run died after garbage: %v %v", found, err)
@@ -232,11 +232,11 @@ func TestRun_NoReplyToNonMemberOrDisallowedSource(t *testing.T) {
 	pb := freePort(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go Run(ctx, Options{Port: pb, Interval: time.Hour, Targets: []string{"127.0.0.1:1"}, Self: b.self, Key: b.id.Key, CACert: ca.Cert})
+	go Run(ctx, Options{ListenAddr: "127.0.0.1", Port: pb, Interval: time.Hour, Targets: []string{"127.0.0.1:1"}, Self: b.self, Key: b.id.Key, CACert: ca.Cert})
 	time.Sleep(200 * time.Millisecond)
 
 	ask := func(n node, allow func(net.IP) bool) int {
-		f, _ := Query(ctx, Options{Port: 0, Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
+		f, _ := Query(ctx, Options{ListenAddr: "127.0.0.1", Port: 0, Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
 			Self: n.self, Key: n.id.Key, CACert: ca.Cert, Allow: allow}, 400*time.Millisecond)
 		return len(f)
 	}

@@ -105,9 +105,12 @@ func Verify(p Packet, caCert *x509.Certificate, revoked map[string]bool, now tim
 
 // Options configures Run and Query.
 type Options struct {
-	Port     int
-	Interval time.Duration // default 30s
-	Targets  []string      // host:port; default broadcast addresses
+	Port int
+	// ListenAddr is the host the UDP socket binds to; "" listens on all
+	// interfaces (needed to hear LAN broadcasts). Tests use 127.0.0.1.
+	ListenAddr string
+	Interval   time.Duration // default 30s
+	Targets    []string      // host:port; default broadcast addresses
 	// Self returns this node's signed announce packet (fresh Time).
 	Self func() Packet
 	// Key signs query packets (Self().Beacon with Kind "query").
@@ -266,7 +269,7 @@ func Run(ctx context.Context, o Options) error {
 	if o.Interval <= 0 {
 		o.Interval = defaultIntv
 	}
-	conn, err := listenBroadcast(":" + strconv.Itoa(o.Port))
+	conn, err := listenBroadcast(net.JoinHostPort(o.ListenAddr, strconv.Itoa(o.Port)))
 	if err != nil {
 		return err
 	}
@@ -327,7 +330,7 @@ func Run(ctx context.Context, o Options) error {
 // Query sends one query and collects unicast replies for wait, deduplicated
 // by fingerprint. It uses its own ephemeral socket.
 func Query(ctx context.Context, o Options, wait time.Duration) ([]Found, error) {
-	conn, err := listenBroadcast(":0")
+	conn, err := listenBroadcast(net.JoinHostPort(o.ListenAddr, "0"))
 	if err != nil {
 		return nil, err
 	}
