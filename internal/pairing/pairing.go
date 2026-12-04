@@ -31,6 +31,8 @@ var (
 	ErrTooManyAttempts = errors.New("pairing: too many attempts")
 	ErrBadConfirm      = errors.New("pairing: bad confirmation")
 	ErrUnknownSession  = errors.New("pairing: unknown or expired session")
+
+	ErrFingerprintMismatch = errors.New("pairing: fingerprint differs from the one the session was started with")
 )
 
 // NewCode returns a random 8-character code drawn uniformly from Alphabet.
@@ -105,7 +107,15 @@ func StartJoin(code, joinerFP, hostFP string) ([]byte, *JoinSession, error) {
 	return msgA, &JoinSession{state: st, joinerFP: joinerFP, hostFP: hostFP}, nil
 }
 
+// HostFP returns the host fingerprint this session was started with. The
+// caller must check that the /finish connection shows the same host
+// fingerprint (and use the same one for Finish and VerifyHost).
+func (js *JoinSession) HostFP() string { return js.hostFP }
+
 // Finish consumes the host's msgB and returns the joiner's confirmation tag.
+// The host fingerprint seen on the connection that carried msgB must equal
+// the one passed to StartJoin, and the same one must be used for the request
+// that delivers the tag.
 func (js *JoinSession) Finish(msgB []byte) ([]byte, error) {
 	key, err := js.state.Finish(msgB)
 	if err != nil {
@@ -115,7 +125,8 @@ func (js *JoinSession) Finish(msgB []byte) ([]byte, error) {
 	return joinerTag(key, js.joinerFP, js.hostFP), nil
 }
 
-// VerifyHost checks the host's confirmation tag.
+// VerifyHost checks the host's confirmation tag. The caller must have
+// confirmed that the connection delivering hostConfirm shows HostFP().
 func (js *JoinSession) VerifyHost(hostConfirm []byte) error {
 	if js.key == nil {
 		return errors.New("pairing: Finish not called")
@@ -201,9 +212,12 @@ func (w *Window) Respond(msgA []byte, joinerFP, hostFP string) (string, []byte, 
 	return sid, msgB, nil
 }
 
-// Confirm verifies the joiner's tag for a session. On success it closes the
-// window and returns the host's tag. A wrong tag discards the session.
-func (w *Window) Confirm(sessionID string, joinerConfirm []byte) ([]byte, error) {
+// Confirm verifies the joiner's tag for a session. joinerFP and hostFP are
+// the fingerprints seen on the connection carrying this request; they must
+// equal those seen by Respond, otherwise ErrFingerprintMismatch is returned.
+// On success it closes the window and returns the host's tag. Any failure
+// discards the session.
+func (w *Window) Confirm(sessionID string, joinerConfirm []byte, joinerFP, hostFP string) ([]byte, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.live(); err != nil {
@@ -217,6 +231,9 @@ func (w *Window) Confirm(sessionID string, joinerConfirm []byte) ([]byte, error)
 		return nil, ErrUnknownSession
 	}
 	delete(w.sessions, sessionID) // a session gets exactly one confirmation try
+	if s.joinerFP != joinerFP || s.hostFP != hostFP {
+		return nil, ErrFingerprintMismatch
+	}
 	if !hmac.Equal(joinerConfirm, joinerTag(s.key, s.joinerFP, s.hostFP)) {
 		return nil, ErrBadConfirm
 	}

@@ -32,7 +32,7 @@ func attempt(w *Window, code, jJ, jH, hJ, hH string) (hostTag []byte, js *JoinSe
 	if err != nil {
 		return nil, js, err
 	}
-	hostTag, err = w.Confirm(sid, jc)
+	hostTag, err = w.Confirm(sid, jc, hJ, hH)
 	return hostTag, js, err
 }
 
@@ -79,7 +79,7 @@ func TestRoundTrip_Success_ClosesWindow(t *testing.T) {
 	if _, _, err := attempt(w, code, "J", "H", "J", "H"); !errors.Is(err, ErrNoCode) {
 		t.Fatalf("after success err = %v", err)
 	}
-	if _, err := w.Confirm("x", nil); !errors.Is(err, ErrNoCode) {
+	if _, err := w.Confirm("x", nil, "J", "H"); !errors.Is(err, ErrNoCode) {
 		t.Fatalf("Confirm after success err = %v", err)
 	}
 }
@@ -161,7 +161,7 @@ func TestExpired(t *testing.T) {
 	}
 	jc, _ := js.Finish(msgB)
 	c.t = c.t.Add(10*time.Minute + time.Second)
-	if _, err := w.Confirm(sid, jc); !errors.Is(err, ErrUnknownSession) {
+	if _, err := w.Confirm(sid, jc, "J", "H"); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("Confirm after expiry err = %v", err)
 	}
 	w2, c2 := newTestWindow()
@@ -178,7 +178,7 @@ func TestExpired(t *testing.T) {
 func TestConfirm_UnknownSession(t *testing.T) {
 	w, _ := newTestWindow()
 	w.Open(10*time.Minute, 3)
-	if _, err := w.Confirm("nope", []byte("x")); !errors.Is(err, ErrUnknownSession) {
+	if _, err := w.Confirm("nope", []byte("x"), "J", "H"); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -219,5 +219,33 @@ func TestConcurrentRespond_AtMostMaxSessions(t *testing.T) {
 	wg.Wait()
 	if ok != 3 {
 		t.Fatalf("sessions = %d, want 3", ok)
+	}
+}
+
+func TestConfirm_FingerprintMismatch(t *testing.T) {
+	for _, tc := range []struct{ name, jFP, hFP string }{
+		{"joinerFP", "RELAY", "H"},
+		{"hostFP", "J", "RELAY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := newTestWindow()
+			code := w.Open(10*time.Minute, 3)
+			msgA, js, _ := StartJoin(code, "J", "H")
+			sid, msgB, err := w.Respond(msgA, "J", "H")
+			if err != nil {
+				t.Fatal(err)
+			}
+			jc, _ := js.Finish(msgB)
+			if js.HostFP() != "H" {
+				t.Fatalf("HostFP = %q", js.HostFP())
+			}
+			if _, err := w.Confirm(sid, jc, tc.jFP, tc.hFP); !errors.Is(err, ErrFingerprintMismatch) {
+				t.Fatalf("err = %v", err)
+			}
+			// Session is consumed: the genuine joiner cannot reuse it either.
+			if _, err := w.Confirm(sid, jc, "J", "H"); !errors.Is(err, ErrUnknownSession) {
+				t.Fatalf("retry err = %v", err)
+			}
+		})
 	}
 }
