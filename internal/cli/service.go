@@ -8,9 +8,12 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -18,8 +21,10 @@ import (
 	"rigcontrol/internal/config"
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/firewall"
+	"rigcontrol/internal/localapi"
 	"rigcontrol/internal/service"
 	"rigcontrol/internal/session"
+	"rigcontrol/internal/update"
 	"rigcontrol/internal/winsvc"
 )
 
@@ -70,8 +75,117 @@ func newServiceCmd(opts *Options) *cobra.Command {
 		},
 	}
 	run.Flags().BoolVar(&noFirewall, "no-firewall", false, "do not add Windows Firewall rules")
-	cmd.AddCommand(run, newServiceInstallCmd(opts), newServiceUninstallCmd(opts), newServiceStatusCmd(opts))
+	cmd.AddCommand(run, newServiceInstallCmd(opts), newServiceUninstallCmd(opts), newServiceStatusCmd(opts), newServiceSwapCmd(opts))
 	return cmd
+}
+
+// Seams for tests of the swap helper.
+var (
+	swapDelay = time.Second       // lets the node send its 202 before it is stopped
+	swapWait  = update.HealthWait // for the new version to answer
+)
+
+// newServiceSwapCmd is the hidden update helper the service starts from a
+// staged rc.new.exe (POST /v1/update): `rc service swap --service <name>
+// --dir <install dir> --expect-version <v> --expect-sha <hex>`. It runs as
+// SYSTEM, detached from the service it restarts, and logs to update.log in
+// the data folder (never service.log, which the service holds).
+func newServiceSwapCmd(opts *Options) *cobra.Command {
+	var name, dir, version, sha string
+	cmd := &cobra.Command{
+		Use:    "swap",
+		Short:  "Swap in a pushed rc.exe and restart the service (started by the service)",
+		Hidden: true,
+		Args:   UsageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if name == "" || dir == "" || sha == "" {
+				return usageFail("--service, --dir and --expect-sha are required")
+			}
+			return runSwap(opts, name, dir, version, sha)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&name, "service", serviceName, "service to restart")
+	f.StringVar(&dir, "dir", "", "install folder holding rc.exe and the staged rc.new.exe")
+	f.StringVar(&version, "expect-version", "", "version of the staged exe (for the log)")
+	f.StringVar(&sha, "expect-sha", "", "SHA-256 the node must report once it runs the staged exe")
+	return cmd
+}
+
+// runSwap swaps the staged exe in (update.Swap), appending its progress and
+// result to update.log in the data folder.
+func runSwap(opts *Options, name, dir, version, sha string) error {
+	dataDir := opts.DataDir
+	if dataDir == "" {
+		dataDir = config.Default().DataDir
+	}
+	f, err := os.OpenFile(filepath.Join(dataDir, "update.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(f)
+	log.SetFlags(log.LstdFlags)
+	defer func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) }()
+
+	if err := swap(opts, name, dir, version, sha); err != nil {
+		log.Printf("update: version %s FAILED: %v", version, err)
+		return err
+	}
+	log.Printf("update: version %s (sha256 %s) is running", version, sha)
+	return nil
+}
+
+func swap(opts *Options, name, dir, version, sha string) error {
+	log.Printf("update: swapping in version %s (sha256 %s) in %s, service %s", version, sha, dir, name)
+	release, err := update.HoldLock(dir)
+	if err != nil {
+		return fmt.Errorf("mark the update as in progress: %w", err)
+	}
+	defer release()
+	cfg, err := loadConfig(opts)
+	if err != nil {
+		return err
+	}
+	m, _, err := serviceSystem(cfg, io.Discard, io.Discard)
+	if err != nil {
+		return err
+	}
+	time.Sleep(swapDelay)
+	return update.Swap(&swapController{m: m, name: name, cfg: cfg}, update.OSFS{}, dir, sha, swapWait)
+}
+
+// swapController is the service the swap helper restarts; its health is the
+// running exe's SHA-256 from /local/self on the control pipe.
+type swapController struct {
+	m    winsvc.Manager
+	name string
+	cfg  config.Config
+}
+
+func (c *swapController) Stop(timeout time.Duration) error { return c.m.Stop(c.name, timeout) }
+func (c *swapController) Start() error                     { return c.m.Start(c.name) }
+
+func (c *swapController) Healthy(ctx context.Context) (string, bool) {
+	hc := localapi.Dial(c.cfg)
+	defer hc.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local/local/self", nil)
+	if err != nil {
+		return "", false
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	var self struct {
+		ExeSHA256 string `json:"exe_sha256"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&self) != nil {
+		return "", false
+	}
+	return self.ExeSHA256, true
 }
 
 // newAgentCmd is the hidden desktop helper the service spawns into the
@@ -244,6 +358,8 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 	}
 	// The supervisor keeps `rc agent` running in the console session; the
 	// SCM's session events move it along.
+	// Hash this exe now rather than on the first update or health check.
+	go update.OwnSHA()
 	sup := winsvc.NewSupervisor(spawnAgent, exe)
 	sup.ActiveSession = agentSession
 	start := func(ctx context.Context) (func() error, error) {

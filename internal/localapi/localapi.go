@@ -198,9 +198,10 @@ type groupStatus struct {
 
 type selfResp struct {
 	peerapi.Info
-	Addr  string      `json:"addr"`  // the first of Addrs, else the listen address
-	Addrs []string    `json:"addrs"` // where other PCs can reach this node
-	Group groupStatus `json:"group"`
+	ExeSHA256 string      `json:"exe_sha256"` // hex SHA-256 of the running exe
+	Addr      string      `json:"addr"`       // the first of Addrs, else the listen address
+	Addrs     []string    `json:"addrs"`      // where other PCs can reach this node
+	Group     groupStatus `json:"group"`
 }
 
 // selfAddrs returns where other PCs can reach this node, best first, and the
@@ -227,7 +228,7 @@ func (a *API) self() selfResp {
 		g.Name = ca.Subject.CommonName
 	}
 	addr, addrs := a.selfAddrs()
-	return selfResp{Info: a.selfInfo(), Addr: addr, Addrs: addrs, Group: g}
+	return selfResp{Info: a.selfInfo(), ExeSHA256: a.o.Server.ExeSHA256(), Addr: addr, Addrs: addrs, Group: g}
 }
 
 func (a *API) handleSelf(w http.ResponseWriter, r *http.Request) {

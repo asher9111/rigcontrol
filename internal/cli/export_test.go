@@ -76,3 +76,27 @@ func FakeAgent(listen func(pipe string) (net.Listener, error), d desktop.Desktop
 	agentDesktop = func() desktop.Desktop { return d }
 	return func() { listenAgent, agentDesktop = ol, od }
 }
+
+// FakeSelfExe makes the CLI treat path as its own rc.exe (what `rc update`
+// pushes). It returns a restore func.
+func FakeSelfExe(path string) func() {
+	old := selfExe
+	selfExe = func() (string, error) { return path, nil }
+	return func() { selfExe = old }
+}
+
+// SetUpdateTiming overrides how often and how long `rc update` polls a
+// machine for its new version. It returns a restore func.
+func SetUpdateTiming(poll, wait time.Duration) func() {
+	op, ow := updatePoll, updateWait
+	updatePoll, updateWait = poll, wait
+	return func() { updatePoll, updateWait = op, ow }
+}
+
+// SetSwapTiming overrides the swap helper's initial delay and how long it
+// waits for the new version. It returns a restore func.
+func SetSwapTiming(delay, wait time.Duration) func() {
+	od, ow := swapDelay, swapWait
+	swapDelay, swapWait = delay, wait
+	return func() { swapDelay, swapWait = od, ow }
+}

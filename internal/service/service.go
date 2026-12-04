@@ -36,6 +36,8 @@ import (
 	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/transfer"
 	"rigcontrol/internal/trust"
+	"rigcontrol/internal/update"
+	"rigcontrol/internal/winsvc"
 )
 
 const (
@@ -83,6 +85,8 @@ type deps struct {
 	desktop  desktop.Desktop
 	launcher session.Launcher
 	power    power.Power
+	updater  peerapi.Updater // nil: the real one, built in Start
+	exeSHA   func() string   // nil: update.OwnSHA
 }
 
 // Option customises Start.
@@ -101,6 +105,15 @@ func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher
 // WithPower replaces the reboot/shutdown/logoff backend (default power.New()).
 // Tests must always inject a fake.
 func WithPower(p power.Power) Option { return func(d *deps) { d.power = p } }
+
+// WithUpdater replaces what stages pushed updates (default: an
+// update.Stager on this exe's folder, which refuses unless the node runs as
+// the installed service). Tests inject a fake.
+func WithUpdater(u peerapi.Updater) Option { return func(d *deps) { d.updater = u } }
+
+// WithExeSHA replaces the running exe's SHA-256 that the node reports
+// (GET /v1/version, /local/self). Tests use it to fake an update's outcome.
+func WithExeSHA(f func() string) Option { return func(d *deps) { d.exeSHA = f } }
 
 // newDeps applies options over the foreground defaults: sysinfo.New(),
 // desktop.NewLocal() and no Launcher.
@@ -186,6 +199,11 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.server.Desktop = d.desktop
 	s.server.Launcher = d.launcher
 	s.server.Power = d.power
+	s.server.Update = d.updater
+	if s.server.Update == nil {
+		s.server.Update = update.New(update.Options{DataDir: cfg.DataDir, Service: winsvc.ServiceName, IsService: winsvc.IsService})
+	}
+	s.server.ExeSHA = d.exeSHA
 	s.server.Logf = logf
 	s.pool = localapi.NewPool(s.trust)
 	undo = append(undo, s.pool.Close)

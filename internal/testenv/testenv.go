@@ -128,9 +128,20 @@ func (n *Node) RC(args ...string) (stdout, stderr string, code int) {
 // is off in tests).
 func Group(t *testing.T, names ...string) []*Node {
 	t.Helper()
+	return GroupWith(t, nil, names...)
+}
+
+// GroupWith is Group with each node started with opts(name) (when opts is
+// non-nil), e.g. to give each node its own fakes.
+func GroupWith(t *testing.T, opts func(name string) []service.Option, names ...string) []*Node {
+	t.Helper()
 	nodes := make([]*Node, len(names))
 	for i, name := range names {
-		nodes[i] = StartNode(t, name)
+		var o []service.Option
+		if opts != nil {
+			o = opts(name)
+		}
+		nodes[i] = StartNode(t, name, o...)
 	}
 	if len(nodes) == 0 {
 		return nodes

@@ -27,7 +27,7 @@ var secretKeys = map[string]bool{
 }
 
 // noBodyRoutes never have their request body logged.
-var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true}
+var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true, "POST /v1/update": true}
 
 // statusWriter records the status and byte count. It delegates Header (so
 // trailers work) and exposes Unwrap for http.ResponseController.

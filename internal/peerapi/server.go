@@ -79,6 +79,12 @@ type Server struct {
 	// LogoffDelay is the wait before a requested log off runs; 0 means
 	// power.Delay. Reboot and shutdown pass power.Delay to the OS instead.
 	LogoffDelay time.Duration
+	// Update stages a pushed rc.exe (POST /v1/update); nil makes the route
+	// answer 503. Tests inject a fake or a Stager that never launches.
+	Update Updater
+	// ExeSHA, when non-nil, replaces update.OwnSHA as the hex SHA-256 of the
+	// running exe reported by GET /v1/version (tests).
+	ExeSHA func() string
 	// Logf receives background failures that no client can see; nil uses
 	// the standard logger.
 	Logf func(format string, args ...any)
@@ -115,6 +121,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.registerJobs()
 	s.registerSystem()
 	s.registerPower()
+	s.registerUpdate()
 	s.registerDesktop()
 	s.registerStart()
 	s.registerTrust()
