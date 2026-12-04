@@ -17,7 +17,10 @@ func (r *recDesktop) Monitors(context.Context) ([]Monitor, error) { return nil, 
 func (r *recDesktop) Screenshot(context.Context, int) ([]byte, Rect, error) {
 	return nil, Rect{}, nil
 }
-func (r *recDesktop) Input(_ context.Context, ev InputEvent) error {
+func (r *recDesktop) Input(ctx context.Context, ev InputEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.got = append(r.got, ev)
 	if r.failOn != "" && ev.Kind == r.failOn {
 		return r.failErr
@@ -104,5 +107,21 @@ func TestInputSession_FailedApplyNotTracked(t *testing.T) {
 	s.ReleaseAll(context.Background())
 	if len(d.got) != 0 {
 		t.Fatalf("untracked key released: %+v", d.got)
+	}
+}
+
+func TestInputSession_ReleaseAllWithCancelledContext(t *testing.T) {
+	d := &recDesktop{}
+	s := NewInputSession(d)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Apply(ctx, InputEvent{Kind: "keydown", Scan: 0x2A})
+	s.Apply(ctx, InputEvent{Kind: "mousedown", Button: "left", X: 1, Y: 2})
+	cancel()
+	d.got = nil
+	if err := s.ReleaseAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.got) != 2 {
+		t.Fatalf("got %+v, want keyup and mouseup", d.got)
 	}
 }

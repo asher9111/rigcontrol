@@ -1,6 +1,9 @@
 package desktop
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type heldKey struct {
 	scan uint16
@@ -78,7 +81,12 @@ func (s *InputSession) Apply(ctx context.Context, ev InputEvent) error {
 // held mouse button at the last known pointer position. It attempts every
 // release even if some fail and returns the first error. The held set is
 // empty afterwards regardless.
+//
+// It is meant for session teardown, so it detaches from ctx's cancellation
+// (keeping its values) and bounds the releases with its own 5 s timeout.
 func (s *InputSession) ReleaseAll(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	var first error
 	note := func(err error) {
 		if err != nil && first == nil {
