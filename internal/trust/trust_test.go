@@ -1,0 +1,370 @@
+package trust
+
+import (
+	"crypto/ed25519"
+	"errors"
+	"sync"
+	"testing"
+
+	"rigcontrol/internal/identity"
+)
+
+func load(t *testing.T, name string) *State {
+	t.Helper()
+	s, err := Load(t.TempDir(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (s *State) caKeyForTest() ed25519.PrivateKey { return s.ca.Key }
+
+func pubOf(s *State) ed25519.PublicKey { return s.Identity().Key.Public().(ed25519.PublicKey) }
+
+// join makes joiner a member of holder's group.
+func join(t *testing.T, holder, joiner *State) {
+	t.Helper()
+	cert, err := holder.SignJoiner(pubOf(joiner), joiner.Identity().Cert.Subject.CommonName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := joiner.AcceptMembership(cert, holder.CACert(), holder.Revocations()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCreateGroup_MakesSelfMember(t *testing.T) {
+	s := load(t, "desk")
+	if s.IsMember() || s.IsCAHolder() {
+		t.Fatal("fresh state must not be a member")
+	}
+	if err := s.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	if !s.IsMember() || !s.IsCAHolder() || s.CACert() == nil {
+		t.Fatal("creator should be member and CA holder")
+	}
+	if err := s.VerifyPeer(s.Identity().Cert); err != nil {
+		t.Fatalf("self should verify: %v", err)
+	}
+	if err := s.Revocations().Verify(s.CACert()); err != nil {
+		t.Fatalf("initial list: %v", err)
+	}
+}
+
+func TestCreateGroup_RefusesTwice(t *testing.T) {
+	s := load(t, "desk")
+	if err := s.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateGroup("home2", false); !errors.Is(err, ErrAlreadyInGroup) {
+		t.Fatalf("want ErrAlreadyInGroup, got %v", err)
+	}
+	old := s.CACert()
+	if err := s.CreateGroup("home2", true); err != nil {
+		t.Fatal(err)
+	}
+	if s.CACert().Equal(old) {
+		t.Fatal("force should create a new CA")
+	}
+}
+
+func TestSignJoiner_NonHolderRefused(t *testing.T) {
+	s := load(t, "desk")
+	if _, err := s.SignJoiner(pubOf(s), "x"); !errors.Is(err, ErrNotCAHolder) {
+		t.Fatalf("want ErrNotCAHolder, got %v", err)
+	}
+	holder, joiner, third := load(t, "h"), load(t, "j"), load(t, "t")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	if joiner.IsCAHolder() {
+		t.Fatal("joiner must not hold the CA key")
+	}
+	if _, err := joiner.SignJoiner(pubOf(third), "t"); !errors.Is(err, ErrNotCAHolder) {
+		t.Fatalf("want ErrNotCAHolder, got %v", err)
+	}
+}
+
+func TestJoinerVerifiesAgainstHolder(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	if !joiner.IsMember() {
+		t.Fatal("joiner should be member")
+	}
+	if err := holder.VerifyPeer(joiner.Identity().Cert); err != nil {
+		t.Fatalf("holder verifying joiner: %v", err)
+	}
+	if err := joiner.VerifyPeer(holder.Identity().Cert); err != nil {
+		t.Fatalf("joiner verifying holder: %v", err)
+	}
+}
+
+func TestVerifyPeer_RejectsNonMembersAndCACert(t *testing.T) {
+	holder, outsider := load(t, "h"), load(t, "o")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.VerifyPeer(outsider.Identity().Cert); err == nil {
+		t.Fatal("self-signed outsider accepted")
+	}
+	if err := holder.VerifyPeer(holder.CACert()); err == nil {
+		t.Fatal("CA cert accepted as a peer")
+	}
+	if err := outsider.VerifyPeer(holder.Identity().Cert); err == nil {
+		t.Fatal("non-member state accepted a peer")
+	}
+}
+
+func TestAcceptMembership_RejectsBadInput(t *testing.T) {
+	holder, joiner, other := load(t, "h"), load(t, "j"), load(t, "o")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	// cert for somebody else's key
+	cert, _ := holder.SignJoiner(pubOf(other), "o")
+	if err := joiner.AcceptMembership(cert, holder.CACert(), holder.Revocations()); err == nil {
+		t.Fatal("cert for foreign key accepted")
+	}
+	// forged revocation list
+	cert, _ = holder.SignJoiner(pubOf(joiner), "j")
+	bad := holder.Revocations()
+	bad.Sig[0] ^= 1
+	if err := joiner.AcceptMembership(cert, holder.CACert(), bad); err == nil {
+		t.Fatal("forged list accepted")
+	}
+	if joiner.IsMember() {
+		t.Fatal("failed join must not change state")
+	}
+}
+
+func TestRevoke_BlocksPeer(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	rl, err := holder.Revoke(joiner.Fingerprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rl.Version != 2 || len(rl.Fingerprints) != 1 {
+		t.Fatalf("unexpected list %+v", rl)
+	}
+	if err := holder.VerifyPeer(joiner.Identity().Cert); !errors.Is(err, identity.ErrRevoked) {
+		t.Fatalf("want ErrRevoked, got %v", err)
+	}
+	if _, err := holder.Revoke(holder.Fingerprint()); err == nil {
+		t.Fatal("holder revoked itself")
+	}
+	if _, err := joiner.Revoke(holder.Fingerprint()); !errors.Is(err, ErrNotCAHolder) {
+		t.Fatalf("want ErrNotCAHolder, got %v", err)
+	}
+}
+
+func TestRevoke_ResignedSameKeyStillBlocked(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	if _, err := holder.Revoke(joiner.Fingerprint()); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := holder.SignJoiner(pubOf(joiner), "j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.VerifyPeer(fresh); !errors.Is(err, identity.ErrRevoked) {
+		t.Fatalf("re-signed cert of revoked key accepted: %v", err)
+	}
+}
+
+func TestApplyRevocations_RejectsOlderOrForged(t *testing.T) {
+	holder, a, b := load(t, "h"), load(t, "a"), load(t, "b")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, a)
+	join(t, holder, b)
+	v1 := holder.Revocations()
+	v2, err := holder.Revoke(b.Fingerprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	forged := v2
+	forged.Fingerprints = []string{a.Fingerprint()}
+	if _, err := a.ApplyRevocations(forged); err == nil {
+		t.Fatal("forged list accepted")
+	}
+	changed, err := a.ApplyRevocations(v2)
+	if err != nil || !changed {
+		t.Fatalf("valid newer list: changed=%v err=%v", changed, err)
+	}
+	if err := a.VerifyPeer(b.Identity().Cert); !errors.Is(err, identity.ErrRevoked) {
+		t.Fatalf("a should reject revoked b: %v", err)
+	}
+	if changed, err := a.ApplyRevocations(v1); err == nil || changed {
+		t.Fatalf("older list accepted: changed=%v err=%v", changed, err)
+	}
+	if changed, err := a.ApplyRevocations(v2); err == nil || changed {
+		t.Fatalf("same-version list accepted: changed=%v err=%v", changed, err)
+	}
+	if a.Revocations().Version != 2 {
+		t.Fatal("version regressed")
+	}
+}
+
+func TestRevocationList_SignatureIgnoresOrder(t *testing.T) {
+	ca, _ := identity.NewCA("home")
+	rl := RevocationList{Version: 3, Fingerprints: []string{"bb", "aa"}}
+	rl.Sign(ca.Key)
+	if err := rl.Verify(ca.Cert); err != nil {
+		t.Fatal(err)
+	}
+	rl.Fingerprints = []string{"aa", "bb"}
+	if err := rl.Verify(ca.Cert); err != nil {
+		t.Fatalf("order changed signature validity: %v", err)
+	}
+	rl.Fingerprints = []string{"aa", "cc"}
+	if err := rl.Verify(ca.Cert); err == nil {
+		t.Fatal("tampered list verified")
+	}
+}
+
+func TestAcceptCAKey_RejectsWrongKey(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	_, wrong, _ := ed25519.GenerateKey(nil)
+	if err := joiner.AcceptCAKey(wrong); err == nil {
+		t.Fatal("wrong key accepted")
+	}
+	if joiner.IsCAHolder() {
+		t.Fatal("state changed on failure")
+	}
+	if err := joiner.AcceptCAKey(holder.caKeyForTest()); err != nil {
+		t.Fatal(err)
+	}
+	if !joiner.IsCAHolder() {
+		t.Fatal("promotion failed")
+	}
+	if _, err := joiner.SignJoiner(pubOf(holder), "x"); err != nil {
+		t.Fatalf("promoted node cannot sign: %v", err)
+	}
+}
+
+func TestRekey_OldMembersRejected(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	if _, err := holder.Revoke(joiner.Fingerprint()); err != nil {
+		t.Fatal(err)
+	}
+	oldCA := holder.CACert()
+	if err := holder.Rekey(); err != nil {
+		t.Fatal(err)
+	}
+	if holder.CACert().Equal(oldCA) {
+		t.Fatal("CA unchanged")
+	}
+	if err := holder.VerifyPeer(joiner.Identity().Cert); err == nil {
+		t.Fatal("old member accepted after rekey")
+	}
+	if err := holder.VerifyPeer(holder.Identity().Cert); err != nil {
+		t.Fatalf("holder lost own membership: %v", err)
+	}
+	rl := holder.Revocations()
+	if rl.Version != 1 || len(rl.Fingerprints) != 0 {
+		t.Fatalf("list not reset: %+v", rl)
+	}
+	if err := rl.Verify(holder.CACert()); err != nil {
+		t.Fatal(err)
+	}
+	if err := joiner.Rekey(); !errors.Is(err, ErrNotCAHolder) {
+		t.Fatalf("want ErrNotCAHolder, got %v", err)
+	}
+}
+
+func TestStatePersistsAcrossLoad(t *testing.T) {
+	hdir, jdir := t.TempDir(), t.TempDir()
+	holder, err := Load(hdir, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joiner, err := Load(jdir, "j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	if _, err := holder.Revoke("deadbeef"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := joiner.ApplyRevocations(holder.Revocations()); err != nil {
+		t.Fatal(err)
+	}
+
+	h2, err := Load(hdir, "ignored")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := Load(jdir, "ignored")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h2.Fingerprint() != holder.Fingerprint() || !h2.IsCAHolder() || !h2.IsMember() {
+		t.Fatal("holder state lost")
+	}
+	if !j2.IsMember() || j2.IsCAHolder() {
+		t.Fatal("joiner state wrong")
+	}
+	if err := j2.VerifyPeer(h2.Identity().Cert); err != nil {
+		t.Fatal(err)
+	}
+	if j2.Revocations().Version != 2 || len(j2.Revocations().Fingerprints) != 1 {
+		t.Fatalf("revocations lost: %+v", j2.Revocations())
+	}
+	if h2.Revocations().Version != 2 {
+		t.Fatal("holder revocations lost")
+	}
+}
+
+func TestConcurrentUse(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				_ = holder.VerifyPeer(joiner.Identity().Cert)
+				_ = holder.Revocations()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = holder.Revoke("fp" + string(rune('a'+i)))
+		}()
+	}
+	wg.Wait()
+	if holder.Revocations().Version != 9 {
+		t.Fatalf("version %d", holder.Revocations().Version)
+	}
+}
