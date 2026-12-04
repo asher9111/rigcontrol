@@ -27,7 +27,7 @@ type Info struct {
 	Fingerprint       string `json:"fingerprint"`
 	Version           string `json:"version"`
 	OS                string `json:"os"`
-	RevocationVersion int    `json:"revocationVersion"`
+	RevocationVersion int    `json:"revocation_version"`
 	// RevocationDigest is trust.RevocationList.Digest of the live list.
 	RevocationDigest string `json:"revocation_digest"`
 }

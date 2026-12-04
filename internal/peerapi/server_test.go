@@ -3,6 +3,7 @@ package peerapi_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -41,9 +42,20 @@ func TestInfo_MemberToMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var raw map[string]any
+	err = json.NewDecoder(resp.Body).Decode(&raw)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.Proto != "HTTP/2.0" {
 		t.Errorf("proto = %s, want HTTP/2.0", resp.Proto)
+	}
+	// JSON field names are snake_case (project ruling).
+	for _, k := range []string{"revocation_version", "revocation_digest"} {
+		if _, ok := raw[k]; !ok {
+			t.Errorf("info JSON lacks %q: %v", k, raw)
+		}
 	}
 }
 
