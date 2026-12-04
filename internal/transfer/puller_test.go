@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +40,7 @@ type faults struct {
 	flip    func(n int) bool         // corrupt the first body byte
 	onWrite func(n int, path string) // runs before the first body write
 	locked  func(path string) bool   // answer 423 locked instead of streaming
-	afterLs func()                   // runs after a /v1/fs/list response is built, before it is sent
+	afterLs func(dir string)         // runs after a /v1/fs/list response for dir is built, before it is sent
 }
 
 func (f *faults) fileRequests() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.offsets) }
@@ -63,7 +64,7 @@ func (f *faults) wrap(name string, h http.Handler) http.Handler {
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, r)
-			f.afterLs()
+			f.afterLs(r.URL.Query().Get("path"))
 			for k, v := range rec.Header() {
 				w.Header()[k] = v
 			}
@@ -595,7 +596,11 @@ func TestPullTree_VanishedFileIsFileError(t *testing.T) {
 	files := makeTree(t, e.srcDir, 3)
 	goneRel := filepath.Join("night2", "light_2.fits")
 	gone := filepath.Join(e.srcDir, goneRel)
-	e.f.afterLs = func() { os.Remove(gone) }
+	e.f.afterLs = func(dir string) {
+		if dir == filepath.Dir(gone) {
+			os.Remove(gone)
+		}
+	}
 	s, err := e.puller().PullTree(context.Background(), e.srcDir, e.dstDir, fsops.ListOptions{Recursive: true})
 	if !errors.Is(err, transfer.ErrPartial) {
 		t.Fatalf("err = %v, want ErrPartial", err)
@@ -633,14 +638,167 @@ func TestIsDiskFull(t *testing.T) {
 }
 
 func TestRelPath(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "night")
-	rel, err := transfer.RelPath(root+string(filepath.Separator), root+`\a/b.fits`)
-	if err != nil || rel != filepath.Join("a", "b.fits") {
-		t.Fatalf("rel %q %v", rel, err)
+	ok := []struct{ root, p, want string }{
+		{"/a/b", "/a/b/x", "x"},
+		{"/a/b/", "/a/b/c/x.fits", filepath.Join("c", "x.fits")},
+		{"D:/a", `D:\a\x`, "x"},
+		{`D:\a\`, `D:\a\x`, "x"},
+		{`D:\a`, `D:\a\s/y.fits`, filepath.Join("s", "y.fits")},
+		{"/volume1/astro", "/volume1/astro/M42 Ориона/свет 001.fits", filepath.Join("M42 Ориона", "свет 001.fits")},
+		{"/", "/x", "x"},
+		{`D:\`, `D:\x`, "x"},
 	}
-	for _, p := range []string{root + "x/b.fits", root, root + `\..\..\evil`, "/elsewhere/b.fits"} {
-		if rel, err := transfer.RelPath(root, p); err == nil {
-			t.Errorf("RelPath(%q) = %q, want error", p, rel)
+	for _, c := range ok {
+		if rel, err := transfer.RelPath(c.root, c.p); err != nil || rel != c.want {
+			t.Errorf("RelPath(%q, %q) = %q, %v; want %q", c.root, c.p, rel, err, c.want)
 		}
 	}
+	bad := []struct{ root, p string }{
+		{"/a/b", "/a/bc/x"},
+		{"/a/b", "/a/b"},
+		{"/a/b", "/a/b/../../evil"},
+		{"/a/b", "/elsewhere/b.fits"},
+		{`D:\a`, `D:\ab\x`},
+	}
+	for _, c := range bad {
+		if rel, err := transfer.RelPath(c.root, c.p); err == nil {
+			t.Errorf("RelPath(%q, %q) = %q, want error", c.root, c.p, rel)
+		}
+	}
+}
+
+func TestPullFile_UnreachableGivesUp(t *testing.T) {
+	e := newEnv(t)
+	writeFile(t, e.srcDir, "frame.fits", 1000, 20)
+	e.src.Close()
+	p := e.puller()
+	p.RetryWindow = 2 * time.Second
+	start := time.Now()
+	res, err := p.PullFile(context.Background(), filepath.Join(e.srcDir, "frame.fits"), filepath.Join(e.dstDir, "frame.fits"))
+	if !peerapi.IsUnreachable(err) {
+		t.Fatalf("result %+v err = %v, want unreachable", res, err)
+	}
+	if el := time.Since(start); el < 2*time.Second || el > 10*time.Second {
+		t.Fatalf("gave up after %v, want about 2s", el)
+	}
+}
+
+func TestPullFile_UnreachableMidTransfer(t *testing.T) {
+	e := newEnv(t)
+	writeFile(t, e.srcDir, "frame.fits", 600_000, 21)
+	const stall = 250_000
+	e.f.stallAt = func(int) int64 { return stall }
+	dst := filepath.Join(e.dstDir, "frame.fits")
+	p := e.puller()
+	p.RetryWindow = 2 * time.Second
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.PullFile(context.Background(), filepath.Join(e.srcDir, "frame.fits"), dst)
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if fi, err := os.Stat(fsops.LongPath(dst + ".rcpart")); err == nil && fi.Size() == stall {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("part never reached the stall point")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	e.src.Close()
+	select {
+	case err := <-done:
+		if !peerapi.IsUnreachable(err) {
+			t.Fatalf("err = %v, want unreachable", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("PullFile did not give up")
+	}
+	if fi, err := os.Stat(fsops.LongPath(dst + ".rcpart")); err != nil || fi.Size() != stall {
+		t.Fatalf("part not kept for resume: %v %v", fi, err)
+	}
+	assertAbsent(t, dst)
+}
+
+// extraSource adds entries to the listing of the wrapped source.
+type extraSource struct {
+	transfer.Source
+	extra []fsops.Entry
+}
+
+func (s extraSource) List(ctx context.Context, path string, o fsops.ListOptions) ([]fsops.Entry, error) {
+	es, err := s.Source.List(ctx, path, o)
+	if err != nil {
+		return nil, err
+	}
+	es = append(es, s.extra...)
+	sort.Slice(es, func(i, j int) bool { return es[i].Path < es[j].Path })
+	return es, nil
+}
+
+func TestPullTree_NameCollision(t *testing.T) {
+	e := newEnv(t)
+	data := writeFile(t, e.srcDir, filepath.Join("sub", "X.fits"), 50_000, 22)
+	fi, err := os.Stat(filepath.Join(e.srcDir, "sub", "X.fits"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := func(p string) fsops.Entry {
+		return fsops.Entry{Name: filepath.Base(p), Path: p, Size: fi.Size(), Mtime: fi.ModTime().UTC()}
+	}
+	// A Linux source can hold names that land on one local file: `sub\X.fits`
+	// vs sub/X.fits, and (on a case-insensitive destination) X.fits vs x.fits.
+	extra := []fsops.Entry{entry(e.srcDir + `\sub/X.fits`)}
+	if runtime.GOOS == "windows" {
+		extra = append(extra, entry(filepath.Join(e.srcDir, "sub", "x.fits")))
+	}
+	p := e.puller()
+	p.Src = extraSource{Source: e.client, extra: extra}
+	s, err := p.PullTree(context.Background(), e.srcDir, e.dstDir, fsops.ListOptions{Recursive: true, Glob: "*.fits"})
+	if !errors.Is(err, transfer.ErrPartial) {
+		t.Fatalf("err = %v, want ErrPartial", err)
+	}
+	if s.Copied != 1 || len(s.Failed) != len(extra) {
+		t.Fatalf("summary %+v", s)
+	}
+	for _, fe := range s.Failed {
+		if !strings.Contains(fe.Err, "collides") {
+			t.Errorf("failure %+v is not a collision", fe)
+		}
+	}
+	if n := e.f.fileRequests(); n != 1 {
+		t.Fatalf("%d file requests, want 1", n)
+	}
+	if !bytes.Equal(readFile(t, filepath.Join(e.dstDir, "sub", "X.fits")), data) {
+		t.Fatal("content differs")
+	}
+}
+
+func TestPullTree_CreatesEmptyDirs(t *testing.T) {
+	e := newEnv(t)
+	files := makeTree(t, e.srcDir, 2)
+	empties := []string{"empty", filepath.Join("nested", "deeper")}
+	for _, d := range empties {
+		if err := os.MkdirAll(filepath.Join(e.srcDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := e.puller().PullTree(context.Background(), e.srcDir, e.dstDir, fsops.ListOptions{Recursive: true})
+	if err != nil || s.Copied != 2 {
+		t.Fatalf("%+v %v", s, err)
+	}
+	checkTree(t, e.dstDir, files)
+	for _, d := range empties {
+		if fi, err := os.Stat(filepath.Join(e.dstDir, d)); err != nil || !fi.IsDir() {
+			t.Errorf("empty folder %s not recreated: %v", d, err)
+		}
+	}
+
+	// A filtered pull creates only the folders of the files it copies.
+	dst2 := t.TempDir()
+	if _, err := e.puller().PullTree(context.Background(), e.srcDir, dst2, fsops.ListOptions{Recursive: true, Glob: "*.fits"}); err != nil {
+		t.Fatal(err)
+	}
+	assertAbsent(t, filepath.Join(dst2, "empty"), filepath.Join(dst2, "nested"))
 }

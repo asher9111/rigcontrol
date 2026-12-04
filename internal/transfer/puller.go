@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -143,36 +144,57 @@ func (p *Puller) PullFile(ctx context.Context, src, dst string) (FileResult, err
 	case kFile:
 		return FileResult{}, FileError{Path: src, Err: res.err.Error()}
 	}
-	return FileResult{}, r.fatalErr()
+	if err := r.fatalErr(); err != nil {
+		return FileResult{}, err
+	}
+	return FileResult{}, res.err
 }
 
 // PullTree copies the files under the remote directory src into dst,
-// recreating the directory structure.
+// recreating the directory structure. A recursive pull without Glob or Newer
+// also recreates empty folders; a filtered one creates only the folders of
+// the files it copies.
 func (p *Puller) PullTree(ctx context.Context, src, dst string, o fsops.ListOptions) (Summary, error) {
 	r := p.newRun(ctx)
 	defer r.stop()
-	var entries []fsops.Entry
-	if err := r.retry(func() (err error) { entries, err = p.Src.List(r.ctx, src, o); return err }); err != nil {
+	entries, dirEntries, failed, err := r.listTree(src, o)
+	if err != nil {
 		if r.ctx.Err() != nil {
 			return Summary{}, r.fatalErr()
 		}
 		return Summary{}, fmt.Errorf("list %s: %w", src, err)
 	}
 
-	var sum Summary
+	sum := Summary{Failed: failed}
+	dirs := map[string]bool{dst: true}
+	for _, e := range dirEntries {
+		if rel, err := relPath(src, e.Path); err != nil {
+			sum.Failed = append(sum.Failed, FileError{Path: e.Path, Err: err.Error()})
+		} else {
+			dirs[filepath.Join(dst, rel)] = true
+		}
+	}
 	var files []file
 	var total int64
-	dirs := map[string]bool{dst: true}
+	owners := map[string]string{} // collision key of a local name -> source path
 	for _, e := range entries {
-		if e.IsDir {
-			continue
-		}
 		rel, err := relPath(src, e.Path)
 		if err != nil {
 			sum.Failed = append(sum.Failed, FileError{Path: e.Path, Err: err.Error()})
 			continue
 		}
 		d := filepath.Join(dst, rel)
+		// Two source names may land on one local file (a/b vs a\b from a Linux
+		// source, or names differing in case on Windows); their workers would
+		// share one .rcpart. The first in listing order wins.
+		names := []string{d, d + partSuffix, d + partSuffix + metaSuffix}
+		if other := firstOwner(owners, names); other != "" {
+			sum.Failed = append(sum.Failed, FileError{Path: e.Path, Err: "local name collides with " + other})
+			continue
+		}
+		for _, n := range names {
+			owners[collisionKey(n)] = e.Path
+		}
 		files = append(files, file{e, d})
 		dirs[filepath.Dir(d)] = true
 		total += e.Size
@@ -233,15 +255,97 @@ func makeDirs(dirs map[string]bool) error {
 	return nil
 }
 
-// relPath returns p relative to the remote root, in local form. The remote
-// may use either separator; the result must stay inside the destination.
+// listTree lists the files to pull under src. A recursive listing has no
+// folders, so for an unfiltered recursive pull it walks the folders one
+// level at a time instead and also returns them, so empty ones are
+// recreated. Folders it may not read are skipped, as a recursive listing
+// does; other folder errors are returned in failed.
+func (r *run) listTree(src string, o fsops.ListOptions) (files, dirs []fsops.Entry, failed []FileError, err error) {
+	list := func(path string, o fsops.ListOptions) (es []fsops.Entry, err error) {
+		err = r.retry(func() (err error) { es, err = r.p.Src.List(r.ctx, path, o); return err })
+		return es, err
+	}
+	if !o.Recursive || o.Glob != "" || o.Newer > 0 {
+		es, err := list(src, o)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, e := range es {
+			if !e.IsDir {
+				files = append(files, e)
+			}
+		}
+		return files, nil, nil, nil
+	}
+	queue := []string{src}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		es, err := list(dir, fsops.ListOptions{})
+		if err != nil {
+			var pe *peerapi.Error
+			switch {
+			case dir == src || r.classify(err) == kFatal:
+				return nil, nil, nil, err
+			case errors.As(err, &pe) && (pe.Code == peerapi.CodeForbidden || pe.Code == peerapi.CodeNotFound):
+			default:
+				failed = append(failed, FileError{Path: dir, Err: err.Error()})
+			}
+			continue
+		}
+		for _, e := range es {
+			if e.IsDir {
+				dirs = append(dirs, e)
+				queue = append(queue, e.Path)
+			} else {
+				files = append(files, e)
+			}
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, dirs, failed, nil
+}
+
+// collisionKey is the name under which the local file system tells paths
+// apart: case-insensitively on Windows.
+func collisionKey(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+func firstOwner(owners map[string]string, names []string) string {
+	for _, n := range names {
+		if o, ok := owners[collisionKey(n)]; ok {
+			return o
+		}
+	}
+	return ""
+}
+
+// relPath returns the remote path p relative to the remote root, in local
+// form. The remote may use either separator (and a different one from this
+// machine), so paths are compared element by element with '/' and '\' alike;
+// the result must stay inside the destination.
 func relPath(root, p string) (string, error) {
 	isSep := func(r rune) bool { return r == '/' || r == '\\' }
-	root = strings.TrimRightFunc(filepath.Clean(root), isSep)
-	if len(p) <= len(root) || !strings.HasPrefix(p, root) || !isSep(rune(p[len(root)])) {
-		return "", fmt.Errorf("listed path is outside %s", root)
+	var rootParts []string
+	for _, s := range strings.FieldsFunc(root, isSep) {
+		switch {
+		case s == ".":
+		case s == ".." && len(rootParts) > 0:
+			rootParts = rootParts[:len(rootParts)-1]
+		default:
+			rootParts = append(rootParts, s)
+		}
 	}
-	rel := filepath.Join(strings.FieldsFunc(p[len(root):], isSep)...)
+	parts := strings.FieldsFunc(p, isSep)
+	if len(parts) <= len(rootParts) || !slices.Equal(parts[:len(rootParts)], rootParts) {
+		return "", fmt.Errorf("listed path %s is outside %s", p, root)
+	}
+	rel := filepath.Join(parts[len(rootParts):]...)
 	if !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("unsafe relative path %q", rel)
 	}
@@ -436,7 +540,12 @@ func (r *run) retry(op func() error) error {
 func (r *run) fileFailure(src string, err error) error {
 	switch r.classify(err) {
 	case kFatal:
-		return r.fatalErr()
+		// Cancelled, or unreachable past the retry window (which sets no
+		// fatal error on this path): never report success.
+		if ferr := r.fatalErr(); ferr != nil {
+			return ferr
+		}
+		return err
 	case kFile, kFatalFile:
 		return FileError{Path: src, Err: err.Error()}
 	}
