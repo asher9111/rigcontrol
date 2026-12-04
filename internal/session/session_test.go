@@ -4,6 +4,7 @@ package session
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -11,6 +12,13 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// TestMain makes sure no test ever changes a real window station or desktop
+// ACL: the grant is a no-op unless a test injects its own fake.
+func TestMain(m *testing.M) {
+	grantStationAccess = func(*windows.SID) error { return nil }
+	os.Exit(m.Run())
+}
 
 // fakeWTS replaces the injectable Windows hooks for one test. The fakes never
 // touch real sessions; tests never call WTSQueryUserToken or
@@ -198,6 +206,80 @@ func TestPrepareUserCmd_NilSysProcAttrAndEnv(t *testing.T) {
 	}
 	if len(cmd.Env) != len(tokEnv) {
 		t.Fatalf("Env has %d entries, want the token's %d", len(cmd.Env), len(tokEnv))
+	}
+}
+
+// fakeGrant replaces the window-station grant (tests never touch a real
+// window station ACL) and clears the per-SID cache.
+func fakeGrant(t *testing.T, grant func(*windows.SID) error) {
+	t.Helper()
+	old := grantStationAccess
+	grantedSIDs.Clear()
+	t.Cleanup(func() { grantStationAccess = old; grantedSIDs.Clear() })
+	grantStationAccess = grant
+}
+
+// expectedLogonSID independently finds the token's logon SID (or its user SID).
+func expectedLogonSID(t *testing.T, tok windows.Token) string {
+	t.Helper()
+	groups, err := tok.GetTokenGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range groups.AllGroups() {
+		if g.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID {
+			return g.Sid.String()
+		}
+	}
+	u, err := tok.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.User.Sid.String()
+}
+
+func TestPrepareUserCmd_GrantsStationAccessOnce(t *testing.T) {
+	var calls []string
+	fakeGrant(t, func(sid *windows.SID) error {
+		calls = append(calls, sid.String())
+		return nil
+	})
+	want := expectedLogonSID(t, ownToken(t))
+	for i := 0; i < 3; i++ {
+		tok := ownToken(t)
+		fakeWTS(t, true, 1, func(uint32) (windows.Token, error) { return tok, nil })
+		cleanup, err := NewWTS().PrepareUserCmd(exec.Command("whoami"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanup()
+	}
+	if len(calls) != 1 || calls[0] != want {
+		t.Fatalf("grant calls = %q, want exactly [%s]", calls, want)
+	}
+}
+
+func TestPrepareUserCmd_GrantFailure(t *testing.T) {
+	boom := errors.New("boom")
+	n := 0
+	fakeGrant(t, func(*windows.SID) error { n++; return boom })
+	for i := 0; i < 2; i++ {
+		tok := ownToken(t)
+		fakeWTS(t, true, 1, func(uint32) (windows.Token, error) { return tok, nil })
+		cmd := exec.Command("whoami")
+		_, err := NewWTS().PrepareUserCmd(cmd)
+		if !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+		if cmd.SysProcAttr != nil || cmd.Env != nil {
+			t.Fatal("PrepareUserCmd changed the command on failure")
+		}
+		if !tokenClosed(tok) {
+			t.Fatal("token not closed on failure")
+		}
+	}
+	if n != 2 {
+		t.Fatalf("grant called %d times, want 2 (failures are not cached)", n)
 	}
 }
 

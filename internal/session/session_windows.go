@@ -80,6 +80,10 @@ func (wts) PrepareUserCmd(cmd *exec.Cmd) (func(), error) {
 	if err != nil {
 		return noop, err
 	}
+	if err := ensureStationAccess(tok); err != nil {
+		tok.Close()
+		return noop, err
+	}
 	env, err := tok.Environ(false)
 	if err != nil {
 		tok.Close()
