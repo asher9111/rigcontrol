@@ -1,7 +1,9 @@
 package peerapi_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -117,5 +119,73 @@ func TestAudit_FileStreamKeepsTrailersAndIsLogged(t *testing.T) {
 	evs, _ := l.Read(time.Time{})
 	if len(evs) != 1 || evs[0].Action != "GET /v1/fs/file" || evs[0].Result != "200" || evs[0].Args["path"] != p {
 		t.Fatalf("events: %+v", evs)
+	}
+}
+
+func TestAudit_RejectionsAreLogged(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	a, b := g[0], g[1]
+	l, _ := audit.Open(filepath.Join(t.TempDir(), "audit.log"), 1<<20, 5)
+	defer l.Close()
+	a.Server.Audit = l
+
+	out := peertest.Outsider(t, "mallory")
+	out.RawClient(a).Info(context.Background())
+	if _, err := a.Trust.Revoke(b.Trust.Fingerprint()); err != nil {
+		t.Fatal(err)
+	}
+	b.Client(a).Info(context.Background())
+
+	evs, _ := l.Read(time.Time{})
+	if len(evs) != 2 {
+		t.Fatalf("events: %+v", evs)
+	}
+	for _, e := range evs {
+		if e.Result != "403" || e.Action != "GET /v1/info" {
+			t.Errorf("event: %+v", e)
+		}
+	}
+	if evs[0].Peer != "mallory" || evs[0].Args["error"] != "not_member" || evs[0].PeerFP != out.Trust.Fingerprint() {
+		t.Errorf("outsider: %+v", evs[0])
+	}
+	if evs[1].Peer != "b" || evs[1].Args["error"] != "revoked" || evs[1].PeerFP != b.Trust.Fingerprint() {
+		t.Errorf("revoked: %+v", evs[1])
+	}
+}
+
+func TestAudit_UncapturedBodiesAreMarked(t *testing.T) {
+	a, b, l := auditedGroup(t)
+	b.Server.Mux.Handle("POST /v1/test/body", b.Server.Member(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		peerapi.WriteJSON(w, http.StatusOK, map[string]int64{"n": n})
+	}))
+	post := func(ct string, body []byte) {
+		req, _ := http.NewRequest(http.MethodPost, a.Client(b).Base+"/v1/test/body", bytes.NewReader(body))
+		req.Header.Set("Content-Type", ct)
+		resp, err := a.Client(b).HTTP.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]int64
+		json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if out["n"] != int64(len(body)) {
+			t.Fatalf("handler saw %d of %d bytes", out["n"], len(body))
+		}
+	}
+	big := append([]byte(`["`), bytes.Repeat([]byte("x"), 70<<10)...)
+	big = append(big, '"', ']')
+	post("application/json", big)
+	post("text/plain", []byte("hello"))
+	post("application/json", []byte(`[1,2]`))
+	evs, _ := l.Read(time.Time{})
+	if len(evs) != 3 {
+		t.Fatalf("events: %+v", evs)
+	}
+	if evs[0].Args["body"] != "[not captured: >64KiB]" || evs[1].Args["body"] != "[not captured: non-JSON]" {
+		t.Errorf("markers: %+v %+v", evs[0].Args, evs[1].Args)
+	}
+	if arr, ok := evs[2].Args["body"].([]any); !ok || len(arr) != 2 {
+		t.Errorf("array body: %+v", evs[2].Args)
 	}
 }

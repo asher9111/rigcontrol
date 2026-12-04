@@ -74,6 +74,7 @@ func NewServer(st *trust.State, self Info) *Server {
 func (s *Server) Member(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			s.auditReject(r, nil, CodeNotMember)
 			WriteError(w, http.StatusForbidden, CodeNotMember, "client certificate required")
 			return
 		}
@@ -83,6 +84,7 @@ func (s *Server) Member(h http.HandlerFunc) http.Handler {
 			if errors.Is(err, identity.ErrRevoked) {
 				code = CodeRevoked
 			}
+			s.auditReject(r, cert, code)
 			WriteError(w, http.StatusForbidden, code, err.Error())
 			return
 		}

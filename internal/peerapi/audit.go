@@ -3,10 +3,13 @@ package peerapi
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
+	"rigcontrol/internal/identity"
 	"strconv"
 	"strings"
 	"time"
@@ -66,20 +69,31 @@ func auditArgs(r *http.Request) map[string]any {
 			args[k] = v
 		}
 	}
-	if r.Method == http.MethodPost && !noBodyRoutes[r.Pattern] && r.Body != nil &&
-		strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+	if r.Method == http.MethodPost && !noBodyRoutes[r.Pattern] && r.Body != nil && r.Body != http.NoBody {
 		orig := r.Body
-		head, _ := io.ReadAll(io.LimitReader(orig, maxAuditBody+1))
+		head, rerr := io.ReadAll(io.LimitReader(orig, maxAuditBody+1))
 		r.Body = struct {
 			io.Reader
 			io.Closer
 		}{io.MultiReader(bytes.NewReader(head), orig), orig}
-		if len(head) <= maxAuditBody {
-			var m map[string]any
-			if json.Unmarshal(head, &m) == nil {
-				for k, v := range m {
-					args[k] = v
+		switch {
+		case rerr != nil:
+			args["body"] = "[not captured: read error]"
+		case len(head) > maxAuditBody:
+			args["body"] = "[not captured: >64KiB]"
+		case len(head) == 0:
+		case !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json"):
+			args["body"] = "[not captured: non-JSON]"
+		default:
+			var v any
+			if err := json.Unmarshal(head, &v); err != nil {
+				args["body"] = "[not captured: invalid JSON]"
+			} else if m, ok := v.(map[string]any); ok {
+				for k, x := range m {
+					args[k] = x
 				}
+			} else {
+				args["body"] = v
 			}
 		}
 	}
@@ -160,4 +174,19 @@ func (c *Client) Audit(ctx context.Context, since time.Time) ([]audit.Event, err
 	var out []audit.Event
 	err := c.Do(ctx, http.MethodGet, "/v1/audit"+q, nil, &out)
 	return out, err
+}
+
+// auditReject records a rejected request (cert is nil when none was offered).
+func (s *Server) auditReject(r *http.Request, cert *x509.Certificate, code string) {
+	if s.Audit == nil {
+		return
+	}
+	e := audit.Event{Time: time.Now().UTC(), Action: r.Pattern, Args: map[string]any{"error": code}, Result: "403"}
+	if cert != nil {
+		e.Peer = cert.Subject.CommonName
+		if pk, ok := cert.PublicKey.(ed25519.PublicKey); ok {
+			e.PeerFP = identity.Fingerprint(pk)
+		}
+	}
+	s.Audit.Write(e)
 }

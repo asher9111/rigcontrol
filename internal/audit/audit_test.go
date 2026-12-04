@@ -125,3 +125,17 @@ func TestNilLogIsSafe(t *testing.T) {
 		t.Fatalf("%v %v", got, err)
 	}
 }
+
+func TestRead_CapsToNewest(t *testing.T) {
+	l, _ := audit.Open(filepath.Join(t.TempDir(), "audit.log"), 1<<30, 2)
+	defer l.Close()
+	base := time.Now()
+	n := audit.MaxRead + 50
+	for i := 0; i < n; i++ {
+		l.Write(ev(i, base.Add(time.Duration(i)*time.Millisecond)))
+	}
+	got, err := l.Read(time.Time{})
+	if err != nil || len(got) != audit.MaxRead || got[len(got)-1].Action != fmt.Sprintf("GET /v1/x/%d", n-1) || got[0].Action != "GET /v1/x/50" {
+		t.Fatalf("%v len=%d first=%s", err, len(got), got[0].Action)
+	}
+}

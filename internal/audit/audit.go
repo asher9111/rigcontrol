@@ -166,27 +166,32 @@ func (l *Log) rotate() error {
 	return l.open()
 }
 
+// MaxRead is the most events Read returns (the newest ones).
+const MaxRead = 10000
+
 // Read returns events at or after since (all of them when since is zero),
-// oldest first, across the current and rotated files. Malformed lines are
-// skipped.
+// oldest first, across the current and rotated files, capped to the newest
+// MaxRead. Malformed lines are skipped. It does not hold the write lock while
+// parsing, so it never delays Write; a file rotated away mid-read is skipped.
 func (l *Log) Read(since time.Time) ([]Event, error) {
 	if l == nil {
 		return nil, nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var out []Event
 	paths := make([]string, 0, l.keep)
 	for i := l.keep - 1; i >= 1; i-- {
 		paths = append(paths, l.rotated(i))
 	}
 	paths = append(paths, l.path)
+	var out []Event
 	for _, p := range paths {
 		evs, err := readFile(p, since)
 		if err != nil {
 			return out, err
 		}
 		out = append(out, evs...)
+		if len(out) > MaxRead {
+			out = append([]Event(nil), out[len(out)-MaxRead:]...)
+		}
 	}
 	return out, nil
 }
@@ -208,6 +213,9 @@ func readFile(p string, since time.Time) ([]Event, error) {
 			var e Event
 			if json.Unmarshal(line, &e) == nil && !e.Time.Before(since) {
 				out = append(out, e)
+				if len(out) > 2*MaxRead {
+					out = append([]Event(nil), out[len(out)-MaxRead:]...)
+				}
 			}
 		}
 		if err != nil {
