@@ -51,7 +51,7 @@ func dialNode(opts *Options) (*node, error) {
 		dial := tr.DialContext
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := dial(ctx, network, addr)
-			if err != nil && ctx.Err() == nil {
+			if err != nil && ctx.Err() == nil && !errors.Is(err, localapi.ErrUntrustedServer) {
 				return nil, &pipeDialError{err}
 			}
 			return c, err
@@ -122,6 +122,9 @@ func mapErr(err error, target string) error {
 	var ce *CodedError
 	if errors.As(err, &ce) {
 		return err
+	}
+	if errors.Is(err, localapi.ErrUntrustedServer) {
+		return fail(ExitError, "untrusted_pipe", localapi.ErrUntrustedServer.Error())
 	}
 	var pe *peerapi.Error
 	if !errors.As(err, &pe) {

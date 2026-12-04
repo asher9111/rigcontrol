@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
@@ -50,14 +51,68 @@ func Listen(cfg config.Config) (net.Listener, error) {
 
 // Dial returns an HTTP/1.1 client for the local node's control pipe. Use base
 // URL http://local.
+//
+// The pipe name is a well-known one that any local user could create first,
+// and what goes through it (typed text, files, commands) is sensitive. So
+// after connecting, Dial checks who owns the pipe object and returns
+// ErrUntrustedServer unless it is SYSTEM, Administrators or the CLI's own
+// user. The owner is read from the client handle with GetSecurityInfo
+// (GENERIC_READ includes READ_CONTROL). The obvious alternative, opening the
+// server process's token, is not possible: a non-elevated CLI cannot
+// OpenProcessToken a SYSTEM or elevated process. A pipe's owner defaults to
+// the creating token's default owner, which is SYSTEM or Administrators for
+// the service and for elevated admins; a non-admin squatter cannot set
+// either as owner.
 func Dial(cfg config.Config) *http.Client {
 	pipe := cfg.Pipe
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return winio.DialPipeContext(ctx, pipe)
+			return dialVerified(ctx, pipe, pipeOwner)
 		},
 		DisableCompression: true,
 	}}
+}
+
+const (
+	sidSystem         = "S-1-5-18"
+	sidAdministrators = "S-1-5-32-544"
+)
+
+// dialVerified connects to pipe and closes the connection unless owner
+// reports a trusted owner for it.
+func dialVerified(ctx context.Context, pipe string, owner func(windows.Handle) (string, error)) (net.Conn, error) {
+	self, err := currentUserSID()
+	if err != nil {
+		return nil, fmt.Errorf("control pipe: current user: %w", err)
+	}
+	c, err := winio.DialPipeContext(ctx, pipe)
+	if err != nil {
+		return nil, err
+	}
+	f, ok := c.(interface{ Fd() uintptr })
+	if !ok {
+		c.Close()
+		return nil, ErrUntrustedServer
+	}
+	sid, err := owner(windows.Handle(f.Fd()))
+	if err != nil || (sid != sidSystem && sid != sidAdministrators && sid != self) {
+		c.Close()
+		return nil, ErrUntrustedServer
+	}
+	return c, nil
+}
+
+// pipeOwner returns the owner SID of the pipe object behind h.
+func pipeOwner(h windows.Handle) (string, error) {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return "", err
+	}
+	o, _, err := sd.Owner()
+	if err != nil || o == nil {
+		return "", fmt.Errorf("pipe has no owner: %v", err)
+	}
+	return o.String(), nil
 }
 
 func currentUserSID() (string, error) {
@@ -93,8 +148,27 @@ func callerName(c net.Conn) string {
 	if err != nil {
 		return "unknown"
 	}
-	if name, _, _, err := u.User.Sid.LookupAccount(""); err == nil && name != "" {
+	return accountName(u.User.Sid)
+}
+
+// lookupAccount resolves a SID to its account name; a seam for tests.
+var lookupAccount = func(sid *windows.SID) string {
+	if name, _, _, err := sid.LookupAccount(""); err == nil && name != "" {
 		return name
 	}
-	return u.User.Sid.String()
+	return sid.String()
+}
+
+// names caches account names by SID string: LookupAccount can be a slow
+// round trip to a domain controller, and connections are frequent.
+var names sync.Map
+
+func accountName(sid *windows.SID) string {
+	key := sid.String()
+	if v, ok := names.Load(key); ok {
+		return v.(string)
+	}
+	name := lookupAccount(sid)
+	names.Store(key, name)
+	return name
 }

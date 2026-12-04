@@ -30,14 +30,15 @@ func SetFollowHook(f func(cancel context.CancelFunc)) func() {
 // fails unless FakeAgentSpawn installs a fake) and the console session is
 // always 1. It returns a restore func.
 func FakeSCM(run func(name string, start func(context.Context) (func() error, error), onSession func(uint32, uint32)) error) func() {
-	oi, or, osp, oas := isService, runSCM, spawnAgent, agentSession
+	oi, or, osp, oas, osd := isService, runSCM, spawnAgent, agentSession, secureDataDir
+	secureDataDir = func(string) error { return nil } // tests must not change ACLs
 	isService = func() bool { return true }
 	runSCM = run
 	spawnAgent = func(string, []string) (int, uint32, error) {
 		return 0, 0, errors.New("tests never spawn the desktop helper")
 	}
 	agentSession = func() (uint32, bool) { return 1, true } // console session 1, whatever the test PC has
-	return func() { isService, runSCM, spawnAgent, agentSession = oi, or, osp, oas }
+	return func() { isService, runSCM, spawnAgent, agentSession, secureDataDir = oi, or, osp, oas, osd }
 }
 
 // FakeAgentSpawn replaces session.SpawnAgent in service mode. It returns a

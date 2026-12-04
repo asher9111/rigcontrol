@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"rigcontrol/internal/acl"
 	"rigcontrol/internal/config"
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/firewall"
@@ -34,6 +36,7 @@ var (
 	waitParent   = winsvc.WaitProcess
 	listenAgent  = winsvc.ListenAgentPipe
 	agentDesktop = desktop.NewLocal
+	secureDataDir = acl.SecureDataDir
 )
 
 func init() {
@@ -116,6 +119,22 @@ func runAgent(ctx context.Context, pipe string, parent int) error {
 	return desktop.ServeAgent(ctx, ln, agentDesktop())
 }
 
+// readConfig and warnOut are seams for tests.
+var (
+	readConfig           = config.Load
+	warnOut    io.Writer = os.Stderr
+)
+
+// warnConfigUnreadable prints the config_unreadable warning in the same
+// shapes as warn (loadConfig has no command to hang it on).
+func warnConfigUnreadable(opts *Options, msg string) {
+	if opts.JSON {
+		_ = json.NewEncoder(warnOut).Encode(map[string]errorBody{"warning": {Code: "config_unreadable", Message: msg}})
+		return
+	}
+	fmt.Fprintln(warnOut, "warning: "+msg)
+}
+
 // loadConfig reads config.json from --data-dir (default: RC_DATA_DIR or the
 // built-in data directory) and applies --pipe.
 func loadConfig(opts *Options) (config.Config, error) {
@@ -123,8 +142,14 @@ func loadConfig(opts *Options) (config.Config, error) {
 	if dir == "" {
 		dir = config.Default().DataDir
 	}
-	cfg, err := config.Load(dir)
-	if err != nil {
+	cfg, err := readConfig(dir)
+	if errors.Is(err, fs.ErrPermission) {
+		// Not readable by this user (a locked-down data folder): the
+		// defaults still find the control pipe.
+		cfg = config.Default()
+		cfg.DataDir = dir
+		warnConfigUnreadable(opts, "config.json is not readable by this account; using defaults")
+	} else if err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
 	if opts.Pipe != "" {
@@ -201,6 +226,11 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 	cfg, err := loadConfig(opts)
 	if err != nil {
 		return err
+	}
+	// Idempotent: keeps the keys private even if the folder was created or
+	// loosened by something else. A failure must not stop the node.
+	if err := secureDataDir(cfg.DataDir); err != nil {
+		log.Printf("rc: warning: could not lock down %s: %v", cfg.DataDir, err)
 	}
 	exe, err := os.Executable()
 	if err != nil {
