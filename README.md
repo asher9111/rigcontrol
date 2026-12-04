@@ -6,11 +6,11 @@ night's astrophotography frames off the rig PC onto your main PC, resuming
 automatically if the network drops, and checking every file with SHA-256.
 It can also run commands on other PCs and show what each machine has done.
 
-It is one program, `rc.exe`. Every PC runs a background node (`rc service run`);
+It is one program, `rc.exe`. Every PC runs a background node (the Windows service);
 the `rc` commands talk to the node on the same PC, which talks to the other
 PCs. PCs form a "household group" that trusts only its own members.
 
-This is Plan 1 of 3 (core and CLI). See the end for what is still to come.
+This is Plan 2 of 3 (core, CLI and Windows integration). See the end for what is still to come.
 
 ## Build
 
@@ -22,24 +22,25 @@ The same code also builds for Linux (`GOOS=linux go build ./...`), for a NAS lat
 
 Tests: `go test ./...` (`-short` skips the slow Linux cross-compile check).
 
-## First-time setup (this stage)
+## First-time setup
 
-Do these once. You need an administrator console on each PC.
+Install is one command. It copies `rc.exe` to `C:\Program Files\RigControl`,
+adds it to the PATH, locks down the data folder, opens the firewall for the
+local network and starts the Windows service. There are no manual steps.
 
-1. On every PC, start the node and leave the window open:
+1. Get `rc.exe` onto the PC (build it, see above, or copy it over).
+2. Open an administrator console (Start, type `cmd`, right-click, Run as
+   administrator) and run:
 
-       rc service run
+       rc service install
 
-   For now it runs in the foreground. If you close the window, the PC drops
-   out of the group until you start it again (Plan 2 makes it a Windows service).
-   Stopping it (Ctrl+C or closing the window) also stops commands started with
-   `rc exec` on this PC (they show as "interrupted" once the node is back);
-   transfers resume when it starts again.
-2. On the main PC (the one you will mostly sit at), create the group:
+   Run it again any time to upgrade in place; keys and group membership are kept.
+   The service starts with Windows, before anyone logs in.
+3. On the main PC (the one you will mostly sit at), create the group:
 
        rc group create
 
-3. Still on the main PC, get a one-time pairing code:
+4. Still on the main PC, get a one-time pairing code:
 
        rc group pair
 
@@ -47,17 +48,19 @@ Do these once. You need an administrator console on each PC.
    and the exact `rc group join` command to run (one line per network address
    of this PC; use the one on the network both PCs share).
    Dashes and upper/lower case do not matter when you type the code.
-4. On each other PC, join using the main PC's IP address and that code:
+5. On each other PC, join using the main PC's IP address and that code:
 
        rc group join 192.168.1.20 K7QX-2M4P
 
    The main PC learns the joining PC's address during the join (after checking
    its key there), so it can reach it even where discovery broadcasts are
    blocked, e.g. between Wi-Fi and Ethernet.
-
-5. Check that everything is online (run on any PC):
+6. Check that everything is online (run on any PC):
 
        rc machines
+
+After install, a normal (non-admin) console can use `rc` too. Only
+`rc service install` and `rc service uninstall` need an administrator console.
 
 If a PC does not show up (different subnet, or UDP blocked so automatic
 discovery cannot see it), add it by address: `rc add 192.168.1.31`.
@@ -79,14 +82,11 @@ entry; if the old installation might still exist, `rc group revoke` it first.
 
 ### Windows Firewall
 
-Nodes use TCP 47800 (the peer API) and UDP 47801 (discovery). `rc service run`
-adds the inbound rules `RigControl TCP 47800` and `RigControl UDP 47801`
-(Private profile, local subnet only) automatically when it is run as
-administrator. Rules that already exist are left alone, and without
-administrator rights it prints a warning and keeps running. Skip this with
-`rc service run --no-firewall`.
-
-Manual fallback (from an administrator console):
+Nodes use TCP 47800 (the peer API) and UDP 47801 (discovery). `rc service
+install` adds the inbound rules `RigControl TCP 47800` and `RigControl UDP
+47801` (Private profile, local subnet only). You do not need to do anything.
+If a rule is ever missing, `rc service status` shows it, and running
+`rc service install` again fixes it. Last resort, from an administrator console:
 
     netsh advfirewall firewall add rule name="RigControl TCP 47800" dir=in action=allow protocol=TCP localport=47800 profile=private remoteip=localsubnet
     netsh advfirewall firewall add rule name="RigControl UDP 47801" dir=in action=allow protocol=UDP localport=47801 profile=private remoteip=localsubnet
@@ -145,6 +145,86 @@ More commands:
 `rc exec` shows the output live and exits with the remote command's own exit
 code. Ctrl+C leaves the command running on the remote PC.
 
+## Screen and input
+
+    rc screenshot astrorig                    save a PNG of the whole desktop
+    rc screenshot astrorig -o rig.png         choose the file name
+    rc screenshot astrorig --monitor 1        one monitor only
+    rc click astrorig 640 360                 left click (--right, --middle, --double)
+    rc click astrorig -1920 500               a monitor left of the main one
+    rc move astrorig 640 360                  move the pointer
+    rc scroll astrorig 640 360 -3             scroll down 3 notches (positive = up)
+    rc type astrorig "hello"                  type text into the focused window
+    rc key astrorig ctrl+s                    press a key or chord (enter, alt+f4, ...)
+
+Coordinates are physical pixels of the whole virtual desktop, the same numbers
+the screenshot uses. The screenshot prints its rectangle; a monitor left of or
+above the main one has negative coordinates, and they work as they are, with
+no `--` in front. For text that starts with a dash use `rc type astrorig -- -hello`.
+
+`rc type` text is never logged, not on your PC, not on the rig, not in the
+audit log. The logon screen is visible and usable too: `rc screenshot` shows
+it, `rc type` the password and `rc key astrorig enter` log in. (Passwords you
+type this way travel only over the group's encrypted connection.)
+
+## Programs
+
+    rc exec astrorig -- cmd /c dir D:\NINA        run a command, show its output
+    rc exec astrorig --as system -- cmd /c whoami  run as SYSTEM
+    rc start astrorig -- NINA.exe                  start a program with a window
+    rc start astrorig --cwd D:\NINA -- NINA.exe
+    rc ps astrorig --name nina                     list processes
+    rc kill astrorig 4321 --yes                    kill one process
+    rc kill astrorig --name notepad --yes          kill all matching a name
+
+`rc exec` defaults to `--as user` (when installed as a service): the command
+runs as the logged-in user, in that user's profile, with no visible window.
+Do not use it for programs with a window; GUI programs belong to `rc start`,
+which opens them on the rig's screen and returns the PID at once.
+`--as system` is for when nobody is logged in (or you need SYSTEM rights).
+
+`rc kill` needs `--yes`. It refuses system-critical processes and the rc node.
+`rc info astrorig` shows the OS, load, memory, logged-in user and monitors.
+
+## Power
+
+    rc power astrorig reboot --yes
+    rc power astrorig shutdown --yes
+    rc power astrorig logoff --yes
+
+`--yes` is required. The action runs 10 seconds after the request is accepted.
+A PC that is shut down cannot be started again from here.
+
+## Updating
+
+Build the new `rc.exe`, then on the PC where you built it:
+
+    rc update astrorig        one machine
+    rc update --all           every online machine in the group, this PC last
+
+The machine checks the file, swaps it in and restarts. If the new version does
+not answer within 60 seconds it puts the old one back by itself. Each machine
+ends with one of:
+
+- `updated`: the new version is running.
+- `up to date`: it already runs this exact build; nothing was done.
+- `failed: ... rolled back`: the new version did not come up; the old one is
+  running again. See `update.log` in the data folder of that machine.
+- `failed: still updating ...`: the machine had not finished after the wait.
+  Check `update.log` on that machine, then `rc machines`.
+
+## The service
+
+    rc service status                    installed? answering? firewall and PATH ok?
+    rc service uninstall                 remove the service, PATH entry and firewall rules
+    rc service uninstall --purge --yes   also delete the data folder (keys, membership)
+
+Both need an administrator console (`status` works anywhere). Uninstall keeps
+the data folder unless you add `--purge --yes`. It leaves the program folder
+`C:\Program Files\RigControl` behind, because Windows cannot delete the
+running `rc.exe`; it prints the `rmdir` command to remove it.
+`rc service run` still runs the node in the foreground for testing; close it before `rc service install`.
+
 ### Scripts and Claude
 
 Every command accepts `--json` and prints one JSON document (long operations
@@ -193,28 +273,25 @@ keeps the full code.
   refuses such a PC unless you add `--rekey-ack`; then run `rc group rekey --yes`
   and re-pair every other PC. Everything done through the peer API is written to an audit
   log (`rc log`), rotated at 10 MB x 5 files.
+- On a PC with the service installed, everything in `C:\ProgramData\RigControl`
+  (keys, group data, logs) is readable only by SYSTEM and Administrators. Only
+  `config.json` is readable by local users, so a normal console can use `rc`.
 
 ## Known limitations right now
 
-- Key files in `C:\ProgramData\RigControl` (identity and CA keys) are not yet
-  locked down with Windows ACLs; Plan 2 does that. Acceptable while you are the
-  only user of these PCs; do not use it on a shared PC.
-- The node runs in a console window, not as a service.
-- `exec` runs as the account that started the node. There is no
-  "run as the logged-in user's desktop session" routing yet (Plan 2); `--as`
-  is accepted but not yet meaningful.
-- No screenshots or mouse/keyboard control yet (Plan 2), and no live viewer (Plan 3).
+- No live viewer, no fast DXGI screen capture and no Ctrl+Alt+Del (Plan 3).
+  Screenshots are single pictures.
+- The folder lockdown assumes there is no hostile second Windows account on
+  the PC (accepted risk): a local attacker who prepared the folder before
+  install could still interfere. Do not use RigControl on a shared PC.
 - Mapped network drives are listed by `rc disks` but cannot be transferred.
 - The `-race` tests have not been run (the build PC has no cgo toolchain).
   Run `go test -race ./...` somewhere with gcc before relying on it heavily.
+- Anything that needs real hardware (logon screen, UAC, RDP switching, two
+  monitors, power, real service install and update) is covered only by
+  `docs/manual-test-checklist.md`, not by automated tests.
 
 ## What comes next
 
-Plan 2 (Windows integration):
-- Install, uninstall and status for the Windows service (firewall rules included)
-- Data-directory ACLs; a session agent so `exec --as user` runs in your desktop session
-- `start`, `ps`, `kill`, `info`, `power`, `update`
-- `screenshot`, `click`, `move`, `scroll`, `type`, `key`
-
-Plan 3 (viewer):
-- A desktop viewer app with live screen streaming and a file manager window
+Plan 3 (viewer): a desktop viewer app with live screen streaming (DXGI),
+Ctrl+Alt+Del, and a file manager window.

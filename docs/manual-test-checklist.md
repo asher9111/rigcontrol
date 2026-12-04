@@ -1,0 +1,122 @@
+# RigControl manual test checklist (Plan 2)
+
+Automated tests cannot cover real hardware. Run this on the rig ("astrorig")
+and the main PC before relying on a new build. Commands are run on the main PC
+unless said otherwise. `[2 PCs]` marks items that need a second PC. Tick each
+item when the expected result happens.
+
+## 1. Install
+
+1. [ ] Fresh PC, administrator console: `rc service install`.
+   Expect: steps listed, no errors; `rc service status` says installed and
+   answering; `rc` works from a new console on any folder (it is on the PATH).
+2. [ ] Firewall: `netsh advfirewall firewall show rule name=all | findstr RigControl`.
+   Expect: `RigControl TCP 47800` and `RigControl UDP 47801`, Private profile.
+3. [ ] Join the group: main PC `rc group create`, `rc group pair`; rig
+   `rc group join <main-ip> <code>`; then `rc machines`. `[2 PCs]`
+   Expect: both machines online.
+4. [ ] Run `rc service install` a second time (upgrade), then `rc group status`
+   and `rc machines`.
+   Expect: install succeeds, membership kept, rig still online.
+5. [ ] On a PC where `rc service run` is open in a console, run
+   `rc service install` in an admin console.
+   Expect: refused with "close the `rc service run` window first"; nothing changed.
+6. [ ] Non-elevated console: `rc service status` and `rc machines`.
+   Expect: both work without "access denied".
+
+## 2. After reboot
+
+7. [ ] Reboot the rig and do NOT log in. From the main PC wait about a minute,
+   then `rc machines`. `[2 PCs]`
+   Expect: astrorig is online before anyone has logged in.
+8. [ ] Still logged out: `rc screenshot astrorig -o logon.png`.
+   Expect: the picture shows the Windows logon screen.
+9. [ ] `rc type astrorig "<password>"` then `rc key astrorig enter`.
+   Expect: the rig logs in; the desktop appears in a new `rc screenshot astrorig`.
+   Check `rc log astrorig`: the password text appears nowhere.
+10. [ ] `rc exec astrorig --as system -- cmd /c whoami` while nobody is logged in.
+    Expect: `nt authority\system`.
+
+## 3. Screen and input
+
+11. [ ] `rc screenshot astrorig`. Expect: PNG saved, rectangle printed, picture
+    shows all monitors.
+12. [ ] Click accuracy on a high-DPI, two-monitor rig: take a screenshot, pick
+    a button on each monitor, `rc click astrorig X Y` using the picture
+    positions (physical pixels). Expect: the right button is hit on both monitors.
+13. [ ] Monitor left of the primary: `rc click astrorig -1920 500` (adjust to
+    your layout, no `--`). Expect: the click lands at that spot on the left monitor.
+14. [ ] `rc move astrorig 640 360`, `rc scroll astrorig 640 360 -3` over a
+    scrollable window. Expect: pointer moves, window scrolls down.
+15. [ ] Open Notepad on the rig, `rc type astrorig "hello"`, `rc key astrorig ctrl+a`.
+    Expect: text typed, then selected.
+16. [ ] Trigger a UAC prompt on the rig (e.g. `rc start astrorig -- regedit`),
+    then `rc screenshot astrorig`. Expect: the prompt is visible; `rc key astrorig left`
+    then `rc key astrorig enter` (or `rc click` on Yes) answers it.
+17. [ ] Switch the rig between the console and an RDP session (log in over
+    RDP, then back at the console), `rc screenshot astrorig` after each,
+    waiting a few seconds. Expect: screenshots follow the active session
+    within a few seconds.
+18. [ ] During that user switch run `rc type astrorig "zzz"` repeatedly while
+    switching. Expect: the text never appears in the old (now background) session.
+19. [ ] `rc info astrorig`. Expect: OS, load, memory, logged-in user, monitors.
+
+## 4. Programs
+
+20. [ ] `rc exec astrorig -- cmd /c whoami`. Expect: the logged-in user, not SYSTEM.
+21. [ ] `rc exec astrorig -- cmd /c echo %USERPROFILE%`. Expect: the logged-in
+    user's profile folder (`C:\Users\<name>`).
+22. [ ] `rc exec astrorig -- cmd /c ping -n 60 127.0.0.1`, press Ctrl+C, then
+    `rc jobs astrorig` and `rc cancel astrorig/<id>`, then `rc ps astrorig --name ping`.
+    Expect: after the cancel, no `ping.exe` is left running (tree kill).
+23. [ ] `rc start astrorig -- notepad`. Expect: PID printed at once; Notepad
+    appears on the rig's screen (`rc screenshot astrorig`).
+24. [ ] `rc start astrorig -- NINA.exe` (use NINA's full path if needed).
+    Expect: NINA opens on the rig's screen.
+25. [ ] `rc exec` in the logged-out state with default `--as user`.
+    Expect: a clear message that nobody is logged in (hint to use `--as system`).
+26. [ ] `rc ps astrorig --name notepad`, then `rc kill astrorig <pid> --yes`.
+    Expect: Notepad closes. Without `--yes` the kill is refused (exit 2).
+
+## 5. Power
+
+27. [ ] `rc power astrorig reboot` (no `--yes`). Expect: refused, nothing happens.
+28. [ ] `rc power astrorig reboot --yes`. Expect: accepted; the rig restarts
+    after about 10 seconds and comes back online without anyone logging in.
+29. [ ] `rc power astrorig logoff --yes`. Expect: the user is logged off,
+    the service stays reachable.
+
+## 6. Update
+
+30. [ ] Build a newer `rc.exe` on the main PC; `rc update astrorig`. `[2 PCs]`
+    Expect: `updated`; `rc machines` shows the new version; the service
+    restarted and the group works.
+31. [ ] `rc update astrorig` again with the same build. Expect: `up to date`.
+32. [ ] `rc update --all`. Expect: each machine reports its result, this PC last.
+33. [ ] Update to a deliberately broken build (a copy of rc.exe that exits
+    immediately, e.g. built with a `main` that returns). Expect:
+    `failed: ... rolled back`; the old version still answers (`rc machines`);
+    `update.log` in `C:\ProgramData\RigControl` on the rig explains it.
+34. [ ] Reboot the rig during the 60 second window of an update. Expect: no
+    automatic rollback in that case. Afterwards check `rc service status` and
+    `update.log`; if the service is not running the new version, run
+    `rc service install` on the rig again.
+
+## 7. Security
+
+35. [ ] With a second local (non-admin) Windows account on the rig, try to
+    read `type C:\ProgramData\RigControl\ca.key` and `identity.key`.
+    Expect: access denied. `config.json` is readable.
+36. [ ] As that second account, `rc machines`. Expect: works (pipe is open to
+    local users) and it cannot read other data folder files.
+37. [ ] `rc service uninstall` in an admin console, then `rc service status`.
+    Expect: service, PATH entry and firewall rules gone; data folder kept;
+    the message tells how to remove `C:\Program Files\RigControl`.
+38. [ ] `rc service uninstall --purge` without `--yes`. Expect: refused. With
+    `--purge --yes`: data folder deleted.
+39. [ ] Optional, elevated PowerShell on a dev PC (installs a temporary
+    `RigControlTest` service and removes it):
+
+        $env:RC_ADMIN_TESTS=1; go test ./internal/winsvc -run TestAdmin -count=1
+
+    Expect: `ok`; no `RigControlTest` service remains (`sc query RigControlTest`).

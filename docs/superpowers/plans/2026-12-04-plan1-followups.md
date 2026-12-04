@@ -85,3 +85,28 @@ Rulings:
 - Final review: minor (deferred, not in fix wave): peer fs/file routes accept UNC paths (doc mismatch); in-flight pull keeps start-time address; silent clock-skew sensitivity; handleRevoke reports success when gossip reached nobody; push error says rc add on wrong PC; trust.persist crash window recovery note; child before AssignProcessToJobObject escapes; -race must run on a machine with cgo before rig use.
 - Final fix wave: minor (deferred): OnPaired 15 s probe can re-add a machine forgotten/renamed within that window; CAHolder not cleared on rekey; TestJoinAt_ReportsListenAddress double-unlock on failure path; code-page chunk ending in a lead-like byte delays 1-3 bytes in live follow; repeated Upsert-conflict log per sighting for a same-name reinstalled machine
 - Firewall follow-up: complete (commits df54776..2a82bf4, review Approved). minor (deferred): hint printed once per missing rule (2 lines); no env/test guard against real netsh in future tests; denied() fallback can print admin hint when elevated; netsh calls synchronous before 'started'; --json stderr routing and run-error path untested; existing same-name rule with different settings left alone (README note)
+
+## Closed by Plan 2
+
+- Data-dir ACL (ca.key/identity.key readable by local Users): closed. Commits 15cbdab, 88e3f88..5ee90d8 (lockdown), cfa071a (install applies it).
+- Pipe squatting / CLI doesn't verify the pipe server (Task 15 #5): closed. Commits 15cbdab (pipe owner check), 5c7b836..ed822b7 (agent pipe server check), e22a7a0.
+- callerName cache / LookupAccount in accept loop (Task 15 #4): closed by Plan 2 (pipe caller identity handled in the new pipe code, 15cbdab).
+- Process-tree kill, `exec --as user`, `start`, `ps`, `kill`, `info`, `power`, `update`, screenshot and input: delivered (see `git log 6b1b7f6`).
+
+## Plan 2 deferred minors
+
+Accepted risk R12: the data-folder lockdown assumes no hostile second Windows account on the PC (by-name races and pre-opened handles by a pre-creator are not defended); owner is the only user.
+
+Task 1: ToAbsolute test recomputes formula; ParseKeys accepts a+b / ctrl+ctrl and cannot express '+'; no W==1 test; VK_ underscore names.
+Task 2: GetDIBits with bitmap selected into DC; GetThreadDesktop==0 treated as restored; desktop handle leak on restore failure; bgraToRGBA untested; extended-key list incomplete; INPUT layout 64-bit only; partial SendInput batch can leave keys stuck.
+Task 3: exit code 259 ambiguity in Kill; nil Monitors marshals null; PID-reuse flake risk in kill test; MaxUint32+1 literal won't compile on 32-bit; IsProcessCritical failure indistinguishable from critical.
+Task 4: desktop tests in system_test.go; scrubInput only exact key "text"; desktop validation errors give 500 not 400; missing tests (oversize input, Monitors error fallback, screenshot audit monitor).
+Task 5: screenshot default name has 1 s resolution; kill Use string clunky; os.Chdir in test; no default --monitor / kill --json tests; defaults built before options override; machineArg may duplicate alias resolution.
+Task 6: tokenClosed check fooled by handle reuse; tree walk misses orphaned grandchildren and children spawned after the snapshot (manual checklist).
+Task 7: Kill error discarded; empty Machine text; fakeProc.killed unsynchronised.
+Task 8: loadConfig before runSCM gives SCM 1053 on bad config; StartPending lacks WaitHint/CheckPoint; request-channel close without Stop; Server wiring only indirectly tested.
+Task 9: SpawnAgent closes process handle before supervisor reopens it (PID-reuse window); predictable agent pipe name allows local DoS squatting; supervisor kills agent PID after a watch error (PID-reuse window); peer input route limit vs agent 64 KiB limit.
+Task 10: SecureDataDir failure only logged (service continues); SeTakeOwnership/SeRestore not enabled; refused (junction) data dir still lets service.log open through it (R12).
+Task 11: firewall removal uses current ports (old rules left if port changed); install doesn't roll back the exe if the new service fails to start; stored data_dir in config.json overrides --data-dir for purge; duplicate firewall warning under --json; parent path components not link-checked (R12).
+Task 12: AdjustTokenPrivileges ERROR_NOT_ALL_ASSIGNED unchecked; force=false shutdown can hang on an app refusing to close; empty peer name in reason; 202 status not asserted; time-based NeedsYes test.
+Task 13: reboot or helper kill during the health window gives no rollback (checklist 34); refused uploads still sent in full; /v1/version polling audit noise; HoldLock without O_EXCL; build that can't run `service swap` logs nothing; Discard doesn't verify staged SHA; empty oldSHA gives false "rolled back".
