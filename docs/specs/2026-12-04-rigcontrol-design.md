@@ -229,25 +229,66 @@ rc service install|uninstall|status
   (peer, fingerprint), pairing/revocation, every command with arguments, file ops with paths and sizes,
   exec command lines, input/screenshot sessions (start/stop, not every keystroke).
 
-## 7. Stage 2 — viewer (outline only)
+## 7. Stage 2 — viewer
 
-Radmin-like desktop app: address book of machines (from discovery + paired list, grouped), per-machine
-modes **Full control / View only / File transfer / Terminal / Power / Info**. Two-pane file manager able to
-copy between any two machines. Live screen: dirty-region encoding (JPEG/PNG tiles) first; H.264 via Media
-Foundation if needed. Clipboard sync, multi-monitor switching, Ctrl+Alt+Del.
-**Look (owner decision): direction C, "control panel"**. Light, flat style. Main window: PC list on the
-left (name, status line such as "NINA running", online dot). The right panel shows the selected PC:
-live screen thumbnail, action buttons (Full control, View only, Files, Terminal, Info, Power), every
-disk with a free-space bar, and running transfers with progress. Mockups are kept in
-`.superpowers/brainstorm/` (viewer-main-window.html, viewer-session-and-files.html).
-**Themes (owner request 2026-12-04, "I often use it at night"):** every viewer window (main, session,
-file manager, terminal) supports **Light** and **Dark**, switched from the title bar and remembered.
-The default follows Windows' app light/dark setting. No red night mode (owner decision). All colours
-come from theme tokens (CSS variables), never hard-coded per element. Mockup: `.superpowers/brainstorm/themes/viewer-themes.html`.
-The CLI prints no colours, so it follows the console's own dark theme.
-**GUI toolkit (my call):** Wails v2 (Go back end and HTML/CSS front end in WebView2, which ships with
-Windows 10/11). The chosen look is a modern flat UI, easy in HTML and hard in classic Win32. The
-remote screen is drawn on a canvas.
+Radmin-like desktop app on top of the node: address book of machines (the group, online state), per-machine
+modes **Full control / View only / Files / Info / Power** (Terminal moves to Plan 4). Two-pane file
+manager able to copy between any two machines. Live screen with mouse and keyboard, clipboard,
+monitor switching, Ctrl+Alt+Del.
+**Look (owner decision): direction C, "control panel".** Main window: PC list on the left (name, status
+line, online dot). The right panel shows the selected PC: live screen thumbnail, action buttons, every
+disk with a free-space bar, and running transfers with progress. Mockups in `.superpowers/brainstorm/`
+(viewer-main-window.html, viewer-session-and-files.html).
+**Themes (owner request 2026-12-04, "I often use it at night"):** every viewer window supports **Light**
+and **Dark**, switched from the title bar and remembered. The default follows Windows' app light/dark
+setting. No red night mode (owner decision). All colours come from theme tokens (CSS variables), never
+hard-coded per element. Mockup: `.superpowers/brainstorm/themes/viewer-themes.html`. The CLI prints no
+colours, so it follows the console's own theme.
+**Main target hardware (owner, 2026-12-04):** the rig is a **MeLE 4C fanless mini PC** (Intel N100) running NINA and PHD2 with ASCOM devices. Its
+CPU is shared with NINA, the camera and plate solving, and fanless boxes throttle when hot, so the live
+screen must stay light: send only changed regions, cap the frame rate, stop when nobody is looking,
+and never queue stale frames on a slow (Wi-Fi) link.
+
+### 7.1 Design (my calls, owner said "just dive in")
+- **Program:** a separate `rc-viewer.exe` (Windows GUI subsystem, no console flash) installed next to
+  `rc.exe`, with a Start-menu shortcut made by `rc service install`. Each window (main, one session per
+  machine, file manager) is its own `rc-viewer.exe` process — simple and isolated.
+- **Toolkit:** WebView2 (ships with Windows 10/11) driven from Go by `github.com/jchv/go-webview2`
+  (pure Go, no cgo, no Node/npm toolchain). Replaces the earlier Wails pick: Wails needs its own CLI and
+  a JS build chain for little gain here. UI = plain HTML/CSS/JS embedded in the binary (no framework).
+- **Back end:** each viewer process runs a tiny HTTP server on **127.0.0.1, random port**, guarded by a
+  random per-process token; the WebView loads from it. The back end talks to RigControl only through
+  the local node's pipe (same trust and owner checks as the CLI) — never directly to peers.
+- **Live screen path:** rig agent captures → service → peer mTLS stream → local node `/m/<machine>/…`
+  proxy → viewer back end → browser canvas. One HTTP request carries the frame stream (binary,
+  length-prefixed messages), a second long-lived request carries input. The service and proxies copy
+  frame bytes without decoding them.
+- **Capture:** DXGI Desktop Duplication per monitor (cheap, reports dirty rectangles). It cannot see
+  the secure desktop (logon screen, UAC), so the capturer falls back to GDI with 64×64 tile diffing
+  there and returns to DXGI when the normal desktop is back. **One monitor at a time** in the live view
+  (a monitor selector); the CLI keeps whole-desktop screenshots.
+- **Encoding:** changed regions as JPEG or PNG tiles (no H.264 for now). Presets: **Fast** (JPEG 60),
+  **Balanced** (JPEG 80, default), **Sharp** (PNG). Frame rate cap 5 / **10** (default) / 20 fps.
+  Latest-wins: while the link is busy, changes are merged and only the newest picture is sent.
+  Nothing is sent while the screen is still (a keepalive every 2 s).
+- **Thumbnails:** main window refreshes a small JPEG (max 320 px wide) of the selected PC every 5 s,
+  and stops when the window is minimised. Session windows stop streaming while minimised.
+- **Input:** the live session sends mouse down/up/move/wheel and key down/up as **scan codes** (the
+  rig's keyboard layout applies), plus Win / Alt+Tab / Ctrl+Alt+Del buttons for keys a window can't
+  catch. Clicks use positions relative to the shown monitor, mapped to physical pixels by the back end.
+  When the input stream ends for any reason the rig releases every key and button still held.
+  **View only** opens no input stream at all.
+- **Clipboard:** text only (≤ 1 MB). Focusing the session window sends your clipboard to the rig;
+  leaving it fetches the rig's clipboard; plus explicit buttons. Content is never logged, only length.
+- **Ctrl+Alt+Del:** the service calls Windows `SendSAS`, which Windows only allows after the policy
+  `SoftwareSASGeneration` is set; `rc service install` sets it to 1 (services) automatically and
+  `rc service uninstall` restores the previous value. The CLI gets `rc key <m> ctrl+alt+del` too.
+- **File manager:** two panes (any machine incl. this PC), drives, path box, list, new folder / rename /
+  delete (with confirm), copy = the same pull job `rc cp` uses, with a transfer queue showing progress.
+- **Audit:** live sessions log start/stop, duration and bytes — never keystrokes or clipboard text.
+- **Settings:** `%APPDATA%\RigControl\viewer.json` (theme, quality, fps, window sizes).
+- **Not in Plan 3:** terminal (Plan 4: ConPTY + a terminal pane), H.264, whole-desktop live view,
+  `rc update` carrying the viewer (re-run install to update it), file drag-and-drop from Explorer.
 
 ## 8. Testing approach
 - Unit tests for path parsing, trust/pairing crypto, transfer resume/verification logic.
