@@ -115,9 +115,19 @@ type remoteError struct {
 func (e *remoteError) Error() string   { return e.peer.Error() }
 func (e *remoteError) Unwrap() []error { return []error{e.peer, e.sentinel} }
 
-// mapRemote makes err match the sentinel for the peer error codes of the
-// system and desktop routes; other errors pass through.
+// mapRemote makes err match desktop.ErrNoDesktop for the no_desktop peer
+// error code; other errors pass through.
 func mapRemote(err error) error {
+	var pe *Error
+	if errors.As(err, &pe) && pe.Code == CodeNoDesktop {
+		return &remoteError{pe, desktop.ErrNoDesktop}
+	}
+	return err
+}
+
+// mapKill makes a Kill error match sysinfo.ErrNotFound / ErrProtected. Only
+// Kill maps these: elsewhere a 403 means "not a group member", not "protected".
+func mapKill(err error) error {
 	var pe *Error
 	if !errors.As(err, &pe) {
 		return err
@@ -127,8 +137,6 @@ func mapRemote(err error) error {
 		return &remoteError{pe, sysinfo.ErrNotFound}
 	case CodeForbidden:
 		return &remoteError{pe, sysinfo.ErrProtected}
-	case CodeNoDesktop:
-		return &remoteError{pe, desktop.ErrNoDesktop}
 	}
 	return err
 }
@@ -137,7 +145,7 @@ func mapRemote(err error) error {
 func (c *Client) SysInfo(ctx context.Context) (sysinfo.Info, error) {
 	var info sysinfo.Info
 	err := c.Do(ctx, http.MethodGet, "/v1/sysinfo", nil, &info)
-	return info, mapRemote(err)
+	return info, err
 }
 
 // Processes lists the peer's processes whose name contains name (all when empty).
@@ -148,11 +156,11 @@ func (c *Client) Processes(ctx context.Context, name string) ([]sysinfo.Process,
 	}
 	var ps []sysinfo.Process
 	err := c.Do(ctx, http.MethodGet, "/v1/ps"+q, nil, &ps)
-	return ps, mapRemote(err)
+	return ps, err
 }
 
 // Kill terminates a process on the peer. The error matches sysinfo.ErrNotFound
 // (no such PID) or sysinfo.ErrProtected via errors.Is, and is also a *Error.
 func (c *Client) Kill(ctx context.Context, pid int) error {
-	return mapRemote(c.Do(ctx, http.MethodPost, "/v1/kill", map[string]int{"pid": pid}, nil))
+	return mapKill(c.Do(ctx, http.MethodPost, "/v1/kill", map[string]int{"pid": pid}, nil))
 }

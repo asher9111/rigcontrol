@@ -21,6 +21,7 @@ import (
 
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
+	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/discovery"
 	"rigcontrol/internal/jobs"
 	"rigcontrol/internal/localapi"
@@ -30,6 +31,7 @@ import (
 	"rigcontrol/internal/peers"
 	"rigcontrol/internal/rpath"
 	"rigcontrol/internal/runners"
+	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/transfer"
 	"rigcontrol/internal/trust"
 )
@@ -73,10 +75,29 @@ type Service struct {
 	stopErr  error
 }
 
+// deps are the node's replaceable collaborators (tests inject fakes).
+type deps struct {
+	system  sysinfo.System
+	desktop desktop.Desktop
+}
+
+// Option customises Start.
+type Option func(*deps)
+
+// WithSystem replaces the host-inspection backend (default sysinfo.New()).
+func WithSystem(s sysinfo.System) Option { return func(d *deps) { d.system = s } }
+
+// WithDesktop replaces the desktop backend (default desktop.NewLocal()).
+func WithDesktop(dk desktop.Desktop) Option { return func(d *deps) { d.desktop = dk } }
+
 // Start brings a node up. It fails without side effects on the network when
 // the control pipe, the peer port or the discovery port is already in use.
 // ctx bounds background work; call Stop to shut the node down.
-func Start(ctx context.Context, cfg config.Config) (svc *Service, err error) {
+func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Service, err error) {
+	d := deps{system: sysinfo.New(), desktop: desktop.NewLocal()}
+	for _, o := range options {
+		o(&d)
+	}
 	if cfg.DataDir == "" {
 		return nil, errors.New("service: no data directory")
 	}
@@ -134,6 +155,8 @@ func Start(ctx context.Context, cfg config.Config) (svc *Service, err error) {
 	s.server.Audit = s.audit
 	s.server.Pairing = pairing.NewWindow(time.Now)
 	s.server.Peers = s.peers
+	s.server.System = d.system
+	s.server.Desktop = d.desktop
 	s.pool = localapi.NewPool(s.trust)
 	undo = append(undo, s.pool.Close)
 
