@@ -1,0 +1,120 @@
+package firewall
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+type fake struct {
+	existing map[string]bool
+	addCode  int
+	addOut   string
+	calls    [][]string
+}
+
+func (f *fake) install(t *testing.T) {
+	oldRun, oldSup := run, supported
+	t.Cleanup(func() { run, supported = oldRun, oldSup })
+	supported = true
+	run = func(name string, args ...string) ([]byte, int, error) {
+		f.calls = append(f.calls, append([]string{name}, args...))
+		if args[2] == "show" {
+			if f.existing[strings.TrimPrefix(args[4], "name=")] {
+				return []byte("Rule Name: x"), 0, nil
+			}
+			return []byte("No rules match the specified criteria."), 1, nil
+		}
+		return []byte(f.addOut), f.addCode, nil
+	}
+}
+
+func (f *fake) adds() [][]string {
+	var a [][]string
+	for _, c := range f.calls {
+		if c[3] == "add" {
+			a = append(a, c)
+		}
+	}
+	return a
+}
+
+func TestEnsureExistingRulesUntouched(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl TCP 47800": true, "RigControl UDP 47801": true}}
+	f.install(t)
+	var out, errb bytes.Buffer
+	Ensure(47800, 47801, &out, &errb)
+	if len(f.adds()) != 0 || out.Len() != 0 || errb.Len() != 0 {
+		t.Fatalf("adds=%v out=%q err=%q", f.adds(), out.String(), errb.String())
+	}
+}
+
+func TestEnsureAddsMissingRules(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl UDP 47801": true}}
+	f.install(t)
+	var out, errb bytes.Buffer
+	Ensure(47800, 47801, &out, &errb)
+	want := []string{"netsh", "advfirewall", "firewall", "add", "rule", "name=RigControl TCP 47800",
+		"dir=in", "action=allow", "protocol=TCP", "localport=47800", "profile=private", "remoteip=localsubnet"}
+	adds := f.adds()
+	if len(adds) != 1 || strings.Join(adds[0], "|") != strings.Join(want, "|") {
+		t.Fatalf("adds = %v", adds)
+	}
+	if out.String() != "firewall: added rule RigControl TCP 47800 (Private, local subnet)\n" || errb.Len() != 0 {
+		t.Fatalf("out=%q err=%q", out.String(), errb.String())
+	}
+}
+
+func TestEnsureAccessDeniedWarns(t *testing.T) {
+	f := &fake{existing: map[string]bool{}, addCode: 1, addOut: "The requested operation requires elevation (Run as administrator)."}
+	f.install(t)
+	var out, errb bytes.Buffer
+	Ensure(47800, 47801, &out, &errb)
+	if out.Len() != 0 {
+		t.Fatalf("out=%q", out.String())
+	}
+	for _, s := range []string{"rule for TCP 47800 is missing", "rule for UDP 47801 is missing", "isn't running as administrator"} {
+		if !strings.Contains(errb.String(), s) {
+			t.Fatalf("stderr %q lacks %q", errb.String(), s)
+		}
+	}
+}
+
+func TestEnsureOtherFailurePrintsError(t *testing.T) {
+	f := &fake{existing: map[string]bool{}, addCode: 1, addOut: "boom"}
+	f.install(t)
+	var out, errb bytes.Buffer
+	Ensure(47800, 0, &out, &errb)
+	if !strings.Contains(errb.String(), "boom") || strings.Contains(errb.String(), "administrator") {
+		t.Fatalf("err=%q", errb.String())
+	}
+}
+
+func TestEnsureDiscoveryPortZeroOnlyTCP(t *testing.T) {
+	f := &fake{existing: map[string]bool{}}
+	f.install(t)
+	var out, errb bytes.Buffer
+	Ensure(47800, 0, &out, &errb)
+	if len(f.adds()) != 1 || !strings.Contains(strings.Join(f.adds()[0], " "), "protocol=TCP") {
+		t.Fatalf("adds=%v", f.adds())
+	}
+}
+
+func TestEnsureUnsupportedDoesNothing(t *testing.T) {
+	f := &fake{}
+	f.install(t)
+	supported = false
+	Ensure(47800, 47801, &bytes.Buffer{}, &bytes.Buffer{})
+	if len(f.calls) != 0 {
+		t.Fatalf("calls=%v", f.calls)
+	}
+}
+
+func TestEnsurePortZeroDoesNothing(t *testing.T) {
+	f := &fake{}
+	f.install(t)
+	Ensure(0, 0, &bytes.Buffer{}, &bytes.Buffer{})
+	if len(f.calls) != 0 {
+		t.Fatalf("calls=%v", f.calls)
+	}
+}

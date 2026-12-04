@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"rigcontrol/internal/config"
+	"rigcontrol/internal/firewall"
 	"rigcontrol/internal/service"
 )
 
@@ -23,7 +24,8 @@ func newServiceCmd(opts *Options) *cobra.Command {
 		Args:  UsageArgs(cobra.NoArgs),
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(&cobra.Command{
+	var noFirewall bool
+	run := &cobra.Command{
 		Use:   "run",
 		Short: "Run the node in the foreground (Ctrl+C stops it)",
 		Args:  UsageArgs(cobra.NoArgs),
@@ -34,9 +36,11 @@ func newServiceCmd(opts *Options) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return runService(ctx, cmd, opts, cfg)
+			return runService(ctx, cmd, opts, cfg, !noFirewall)
 		},
-	})
+	}
+	run.Flags().BoolVar(&noFirewall, "no-firewall", false, "do not add Windows Firewall rules")
+	cmd.AddCommand(run)
 	return cmd
 }
 
@@ -57,12 +61,19 @@ func loadConfig(opts *Options) (config.Config, error) {
 	return cfg, nil
 }
 
-func runService(ctx context.Context, cmd *cobra.Command, opts *Options, cfg config.Config) error {
+func runService(ctx context.Context, cmd *cobra.Command, opts *Options, cfg config.Config, withFirewall bool) error {
 	svc, err := service.Start(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	out := cmd.OutOrStdout()
+	if withFirewall {
+		note := out
+		if opts.JSON {
+			note = cmd.ErrOrStderr() // keep stdout pure JSON
+		}
+		firewall.Ensure(cfg.Port, cfg.DiscoveryPort, note, cmd.ErrOrStderr())
+	}
 	if opts.JSON {
 		_ = json.NewEncoder(out).Encode(map[string]any{
 			"event": "started", "name": svc.Name(), "addr": svc.Addr(),

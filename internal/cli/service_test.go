@@ -30,7 +30,7 @@ func TestServiceRun_ServesUntilCancelled(t *testing.T) {
 	pr, pw := io.Pipe()
 	var stderr bytes.Buffer
 	root := cli.NewRoot(pw, &stderr)
-	root.SetArgs([]string{"--json", "--data-dir", cfg.DataDir, "--pipe", pipe, "service", "run"})
+	root.SetArgs([]string{"--json", "--data-dir", cfg.DataDir, "--pipe", pipe, "service", "run", "--no-firewall"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)

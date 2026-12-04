@@ -79,13 +79,17 @@ entry; if the old installation might still exist, `rc group revoke` it first.
 
 ### Windows Firewall
 
-Nodes use TCP 47800 (the peer API) and UDP 47801 (discovery). Windows may ask
-on first run: allow access on **Private** networks only. Or add the rules yourself:
+Nodes use TCP 47800 (the peer API) and UDP 47801 (discovery). `rc service run`
+adds the inbound rules `RigControl TCP 47800` and `RigControl UDP 47801`
+(Private profile, local subnet only) automatically when it is run as
+administrator. Rules that already exist are left alone, and without
+administrator rights it prints a warning and keeps running. Skip this with
+`rc service run --no-firewall`.
 
-    netsh advfirewall firewall add rule name="RigControl peer" dir=in action=allow protocol=TCP localport=47800 profile=private
-    netsh advfirewall firewall add rule name="RigControl discovery" dir=in action=allow protocol=UDP localport=47801 profile=private
+Manual fallback (from an administrator console):
 
-(Plan 2's installer will add these for you.)
+    netsh advfirewall firewall add rule name="RigControl TCP 47800" dir=in action=allow protocol=TCP localport=47800 profile=private remoteip=localsubnet
+    netsh advfirewall firewall add rule name="RigControl UDP 47801" dir=in action=allow protocol=UDP localport=47801 profile=private remoteip=localsubnet
 
 ### Defender / SmartScreen
 
