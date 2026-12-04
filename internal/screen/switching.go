@@ -13,9 +13,19 @@ import (
 // new one.
 var ErrAccessLost = errors.New("screen: desktop duplication access lost")
 
-// dxgiRetry is how often a switching capturer that fell back to GDI tries
-// to get DXGI back.
-const dxgiRetry = 2 * time.Second
+// errDXGIUnsuitable marks DXGI creation failures that retrying soon will
+// not fix: no output at the rect, a rotated output, a mode that does not
+// match the rect, a Windows without IDXGIOutput5.
+var errDXGIUnsuitable = errors.New("screen: output unsuitable for DXGI duplication")
+
+const (
+	// dxgiRetry is how often a switching capturer that fell back to GDI
+	// tries to get DXGI back.
+	dxgiRetry = 2 * time.Second
+	// dxgiRetryUnsuitable is the retry interval after an errDXGIUnsuitable
+	// failure, so the rig does not build a D3D device every 2 s for nothing.
+	dxgiRetryUnsuitable = 60 * time.Second
+)
 
 type capFactory func() (Capturer, error)
 
@@ -31,34 +41,38 @@ func OpenCapturer(monitor int, rect image.Rectangle) (Capturer, error) {
 }
 
 // switching starts on DXGI. When DXGI cannot be created, or a DXGI Next
-// fails with ErrAccessLost, it switches to GDI and tries DXGI again every
-// dxgiRetry. The first image after opening or after any switch is reported
-// whole, because the viewer's picture may be stale. Not safe for concurrent
-// use (like every Capturer).
+// fails for any reason (ErrAccessLost at a desktop switch being the usual
+// one), it switches to GDI, which can always capture, and tries DXGI again
+// every dxgiRetry (dxgiRetryUnsuitable after an errDXGIUnsuitable creation
+// failure). The first image after opening or after any switch is reported
+// whole, because the viewer's picture may be stale. GDI errors are
+// returned. Not safe for concurrent use (like every Capturer).
 type switching struct {
 	newDXGI, newGDI capFactory
 	now             func() time.Time
 
-	rect    image.Rectangle
-	cur     Capturer
-	onDXGI  bool
-	lastTry time.Time // last DXGI creation attempt while on GDI
-	full    bool      // report the next image whole
+	rect       image.Rectangle
+	cur        Capturer
+	onDXGI     bool
+	lastTry    time.Time     // last DXGI creation attempt (or loss) while on GDI
+	retryAfter time.Duration // wait after lastTry before trying DXGI again
+	full       bool          // report the next image whole
 }
 
 func newSwitching(newDXGI, newGDI capFactory, now func() time.Time) (*switching, error) {
 	s := &switching{newDXGI: newDXGI, newGDI: newGDI, now: now, full: true}
 	if c, err := newDXGI(); err == nil {
 		s.cur, s.onDXGI = c, true
-	} else if err := s.useGDI(); err != nil {
+	} else if err := s.useGDI(err); err != nil {
 		return nil, err
 	}
 	s.rect = s.cur.Rect()
 	return s, nil
 }
 
-// useGDI replaces the current capturer (if any) with a GDI one.
-func (s *switching) useGDI() error {
+// useGDI replaces the current capturer (if any) with a GDI one; why is the
+// DXGI failure that caused it and sets the retry interval.
+func (s *switching) useGDI(why error) error {
 	if s.cur != nil {
 		_ = s.cur.Close()
 		s.cur = nil
@@ -67,8 +81,16 @@ func (s *switching) useGDI() error {
 	if err != nil {
 		return fmt.Errorf("screen: GDI capturer: %w", err)
 	}
-	s.cur, s.onDXGI, s.lastTry, s.full = c, false, s.now(), true
+	s.cur, s.onDXGI, s.full = c, false, true
+	s.noteDXGIFailure(why)
 	return nil
+}
+
+func (s *switching) noteDXGIFailure(err error) {
+	s.lastTry, s.retryAfter = s.now(), dxgiRetry
+	if errors.Is(err, errDXGIUnsuitable) {
+		s.retryAfter = dxgiRetryUnsuitable
+	}
 }
 
 func (s *switching) Rect() image.Rectangle { return s.rect }
@@ -86,19 +108,21 @@ func (s *switching) Next(timeout time.Duration) (*image.RGBA, []image.Rectangle,
 	if s.cur == nil {
 		return nil, nil, errors.New("screen: capturer closed")
 	}
-	if !s.onDXGI && s.now().Sub(s.lastTry) >= dxgiRetry {
-		s.lastTry = s.now()
+	deadline := s.now().Add(timeout)
+	if !s.onDXGI && s.now().Sub(s.lastTry) >= s.retryAfter {
 		if c, err := s.newDXGI(); err == nil {
 			_ = s.cur.Close()
 			s.cur, s.onDXGI, s.full = c, true, true
+		} else {
+			s.noteDXGIFailure(err)
 		}
 	}
 	img, dirty, err := s.cur.Next(timeout)
-	if s.onDXGI && errors.Is(err, ErrAccessLost) {
-		if err := s.useGDI(); err != nil {
+	if s.onDXGI && err != nil {
+		if err := s.useGDI(err); err != nil {
 			return nil, nil, err
 		}
-		img, dirty, err = s.cur.Next(timeout)
+		img, dirty, err = s.cur.Next(max(deadline.Sub(s.now()), 0))
 	}
 	if err != nil || img == nil {
 		return nil, nil, err

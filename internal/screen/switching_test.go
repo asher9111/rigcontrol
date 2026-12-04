@@ -12,15 +12,21 @@ import (
 
 // fakeCap replays steps (then reports "no change") and records Close.
 type fakeCap struct {
-	rect   image.Rectangle
-	steps  []step
-	i      int
-	closed bool
+	rect     image.Rectangle
+	steps    []step
+	i        int
+	closed   bool
+	timeouts []time.Duration
+	onNext   func() // runs at the start of every Next
 }
 
 func (c *fakeCap) Rect() image.Rectangle { return c.rect }
 func (c *fakeCap) Close() error          { c.closed = true; return nil }
-func (c *fakeCap) Next(time.Duration) (*image.RGBA, []image.Rectangle, error) {
+func (c *fakeCap) Next(timeout time.Duration) (*image.RGBA, []image.Rectangle, error) {
+	c.timeouts = append(c.timeouts, timeout)
+	if c.onNext != nil {
+		c.onNext()
+	}
 	if c.closed {
 		return nil, nil, errors.New("fakeCap: Next after Close")
 	}
@@ -37,11 +43,15 @@ func (c *fakeCap) Next(time.Duration) (*image.RGBA, []image.Rectangle, error) {
 type factories struct {
 	queue []*fakeCap
 	calls int
+	err   error // returned once the queue is empty (default: a transient error)
 }
 
 func (f *factories) make() (Capturer, error) {
 	f.calls++
 	if len(f.queue) == 0 {
+		if f.err != nil {
+			return nil, f.err
+		}
 		return nil, errors.New("fake: unavailable")
 	}
 	c := f.queue[0]
@@ -174,21 +184,59 @@ func TestSwitching_DXGIUnavailableUsesGDI(t *testing.T) {
 	}
 }
 
-func TestSwitching_OtherErrorsPassThrough(t *testing.T) {
+func TestSwitching_AnyDXGIErrorFallsBackToGDI(t *testing.T) {
+	a := solid(128, 128, color.RGBA{1, 2, 3, 255})
 	boom := errors.New("boom")
-	dx := &fakeCap{rect: swRect, steps: []step{{err: boom}}}
+	clk := &testClock{t: time.Unix(1000, 0)}
+	dx := &fakeCap{rect: swRect, steps: []step{{img: a, dirty: swPart}, {err: boom}}}
+	// The failing DXGI call used 30 ms of the 100 ms budget.
+	dx.onNext = func() {
+		if dx.i == 1 {
+			clk.advance(30 * time.Millisecond)
+		}
+	}
+	gdiBoom := errors.New("gdi boom")
+	gdi := &fakeCap{rect: swRect, steps: []step{{img: a, dirty: swPart}, {err: gdiBoom}}}
 	dxF := &factories{queue: []*fakeCap{dx}}
-	gdiF := &factories{}
+	gdiF := &factories{queue: []*fakeCap{gdi}}
+	c, err := newSwitching(dxF.make, gdiF.make, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNext(t, c, a, swFull)
+	expectNext(t, c, a, swFull) // generic DXGI error: GDI, whole image
+	if !dx.closed || gdiF.calls != 1 {
+		t.Fatalf("DXGI closed = %v, GDI calls = %d; want true, 1", dx.closed, gdiF.calls)
+	}
+	if want := []time.Duration{70 * time.Millisecond}; !reflect.DeepEqual(gdi.timeouts, want) {
+		t.Fatalf("GDI got timeouts %v, want %v (the rest of the budget)", gdi.timeouts, want)
+	}
+	// GDI's own errors are the caller's business.
+	if _, _, err := c.Next(100 * time.Millisecond); !errors.Is(err, gdiBoom) {
+		t.Fatalf("err = %v, want the GDI error", err)
+	}
+}
+
+func TestSwitching_UnsuitableOutputBacksOff(t *testing.T) {
+	a := solid(128, 128, color.RGBA{1, 2, 3, 255})
+	gdi := &fakeCap{rect: swRect, steps: []step{{img: a, dirty: swPart}}}
+	dxF := &factories{err: fmt.Errorf("%w: rotated", errDXGIUnsuitable)}
+	gdiF := &factories{queue: []*fakeCap{gdi}}
 	clk := &testClock{t: time.Unix(1000, 0)}
 	c, err := newSwitching(dxF.make, gdiF.make, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := c.Next(time.Millisecond); !errors.Is(err, boom) {
-		t.Fatalf("err = %v, want boom", err)
+	expectNext(t, c, a, swFull)
+	clk.advance(dxgiRetryUnsuitable - time.Millisecond)
+	c.Next(time.Millisecond)
+	if dxF.calls != 1 {
+		t.Fatalf("unsuitable output retried before %v: calls = %d", dxgiRetryUnsuitable, dxF.calls)
 	}
-	if gdiF.calls != 0 {
-		t.Fatalf("GDI opened on a non-access-lost error")
+	clk.advance(time.Millisecond)
+	c.Next(time.Millisecond)
+	if dxF.calls != 2 {
+		t.Fatalf("DXGI calls = %d after %v, want 2", dxF.calls, dxgiRetryUnsuitable)
 	}
 }
 
