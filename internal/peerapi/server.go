@@ -56,6 +56,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	}
 	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux()}
 	s.Mux.Handle("GET /v1/info", s.Member(s.handleInfo))
+	s.registerFS()
 	return s
 }
 

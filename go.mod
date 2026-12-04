@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	filippo.io/cpace v0.0.0-20210101143347-24d601e2e469
 	github.com/spf13/cobra v1.10.2
+	golang.org/x/sys v0.50.0
 )
 
 require (
