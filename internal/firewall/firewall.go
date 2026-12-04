@@ -13,6 +13,12 @@ import (
 // so they never touch the real firewall.
 var run func(name string, args ...string) (output []byte, exitCode int, err error)
 
+// elevated reports whether the process is running as administrator. Tests
+// replace it; nil means "assume elevated".
+var elevated func() bool
+
+const adminHint = "firewall: rule for %s %d is missing and this console isn't running as administrator — run `rc service run` once in an admin console, or other PCs won't be able to connect\n"
+
 // supported is false on platforms without a Windows Firewall.
 var supported bool
 
@@ -40,6 +46,10 @@ func Ensure(port, discoveryPort int, out, errw io.Writer) {
 			return
 		}
 		if code == 0 {
+			continue
+		}
+		if elevated != nil && !elevated() {
+			fmt.Fprintf(errw, adminHint, r.protocol, r.port)
 			continue
 		}
 		addOut, code, err := run("netsh", "advfirewall", "firewall", "add", "rule",

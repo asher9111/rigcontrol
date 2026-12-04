@@ -14,8 +14,9 @@ type fake struct {
 }
 
 func (f *fake) install(t *testing.T) {
-	oldRun, oldSup := run, supported
-	t.Cleanup(func() { run, supported = oldRun, oldSup })
+	oldRun, oldSup, oldEl := run, supported, elevated
+	t.Cleanup(func() { run, supported, elevated = oldRun, oldSup, oldEl })
+	elevated = func() bool { return true }
 	supported = true
 	run = func(name string, args ...string) ([]byte, int, error) {
 		f.calls = append(f.calls, append([]string{name}, args...))
@@ -116,5 +117,30 @@ func TestEnsurePortZeroDoesNothing(t *testing.T) {
 	Ensure(0, 0, &bytes.Buffer{}, &bytes.Buffer{})
 	if len(f.calls) != 0 {
 		t.Fatalf("calls=%v", f.calls)
+	}
+}
+
+func TestEnsureNotElevatedSkipsAdd(t *testing.T) {
+	f := &fake{existing: map[string]bool{}}
+	f.install(t)
+	elevated = func() bool { return false }
+	var out, errb bytes.Buffer
+	Ensure(47800, 47801, &out, &errb)
+	if len(f.adds()) != 0 || out.Len() != 0 {
+		t.Fatalf("adds=%v out=%q", f.adds(), out.String())
+	}
+	if !strings.Contains(errb.String(), "rule for TCP 47800 is missing") || !strings.Contains(errb.String(), "UDP 47801") {
+		t.Fatalf("err=%q", errb.String())
+	}
+}
+
+func TestEnsureNotElevatedExistingRuleSilent(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl TCP 47800": true}}
+	f.install(t)
+	elevated = func() bool { return false }
+	var errb bytes.Buffer
+	Ensure(47800, 0, &bytes.Buffer{}, &errb)
+	if errb.Len() != 0 {
+		t.Fatalf("err=%q", errb.String())
 	}
 }

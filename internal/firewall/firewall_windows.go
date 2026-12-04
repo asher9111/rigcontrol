@@ -5,10 +5,13 @@ package firewall
 import (
 	"errors"
 	"os/exec"
+
+	"golang.org/x/sys/windows"
 )
 
 func init() {
 	supported = true
+	elevated = func() bool { return windows.GetCurrentProcessToken().IsElevated() }
 	run = func(name string, args ...string) ([]byte, int, error) {
 		out, err := exec.Command(name, args...).CombinedOutput()
 		var ee *exec.ExitError
