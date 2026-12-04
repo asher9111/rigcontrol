@@ -2,15 +2,21 @@ package screen
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"sync"
 	"time"
+
+	"rigcontrol/internal/winutil"
 )
 
 const (
 	diffTile      = 64
 	keepaliveIdle = 2 * time.Second
+	// maxNoDesktop is how many consecutive ticks without an input desktop
+	// (a desktop switch in progress) are tolerated before giving up.
+	maxNoDesktop = 10
 )
 
 // Capturer produces screen images of one monitor.
@@ -19,8 +25,10 @@ type Capturer interface {
 	Rect() image.Rectangle
 	// Next returns the newest image and the monitor-relative tiles that
 	// changed since the previous call. img == nil means nothing changed
-	// before timeout.
+	// before timeout. The caller owns a returned image: the capturer never
+	// modifies it afterwards (Stream may still be encoding it later).
 	Next(timeout time.Duration) (img *image.RGBA, dirty []image.Rectangle, err error)
+	// Close releases the capturer. Stream never calls it; the owner does.
 	Close() error
 }
 
@@ -61,6 +69,12 @@ func realTicker(d time.Duration) (<-chan time.Time, func()) {
 // until ctx is cancelled (nil) or capturing/writing fails. Capturing never
 // waits for the network: while the sender is busy, dirty tiles accumulate
 // and only the newest image is kept.
+//
+// Stream does not Close the capturer. On return the sender goroutine has
+// finished, so w is never used afterwards; to guarantee that, Stream waits
+// for a write in flight. Cancelling ctx must therefore unblock the
+// underlying writer (as it does for net/http responses and pipe
+// connections tied to the request context).
 func Stream(ctx context.Context, c Capturer, o Options, w *Writer) error {
 	return stream(ctx, c, o, w, config{newTicker: realTicker})
 }
@@ -123,6 +137,7 @@ func stream(ctx context.Context, c Capturer, o Options, w *Writer, cfg config) e
 	ticks, stopTicker := cfg.newTicker(interval)
 	defer stopTicker()
 	var lastSend time.Time
+	noDesktop := 0
 	for {
 		var now time.Time
 		select {
@@ -131,6 +146,9 @@ func stream(ctx context.Context, c Capturer, o Options, w *Writer, cfg config) e
 			return nil
 		case err := <-senderErr:
 			finish()
+			if ctx.Err() != nil {
+				return nil
+			}
 			return err
 		case now = <-ticks:
 		}
@@ -138,10 +156,18 @@ func stream(ctx context.Context, c Capturer, o Options, w *Writer, cfg config) e
 			lastSend = now
 		}
 		img, dirty, err := c.Next(interval)
-		if err != nil {
+		if err != nil && errors.Is(err, winutil.ErrNoDesktop) && noDesktop < maxNoDesktop {
+			noDesktop++
+			img, dirty, err = nil, nil, nil
+		} else if err != nil {
 			finish()
+			if ctx.Err() != nil {
+				return nil
+			}
 			_ = w.Error("capture_failed", err.Error())
 			return err
+		} else {
+			noDesktop = 0
 		}
 		queued := false
 		if img != nil && len(dirty) > 0 {

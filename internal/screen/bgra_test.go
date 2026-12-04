@@ -32,3 +32,19 @@ func TestCopyBGRA_SwizzlesForcesAlphaAndRespectsPitch(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffRawBGRA(t *testing.T) {
+	const w, h = 130, 70
+	prev := make([]byte, w*h*4)
+	cur := make([]byte, len(prev))
+	if got := diffRawBGRA(prev, cur, w, h, 64); len(got) != 0 {
+		t.Fatalf("identical frames differ: %v", got)
+	}
+	cur[(69*w+129)*4+1] = 9 // bottom-right pixel, in the clipped 2x1 tile grid corner
+	cur[(3*w+70)*4] = 1     // tile (1,0)
+	got := diffRawBGRA(prev, cur, w, h, 64)
+	want := []image.Rectangle{image.Rect(64, 0, 128, 64), image.Rect(128, 64, 130, 70)}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}

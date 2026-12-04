@@ -50,23 +50,37 @@ type bitmapInfoHeader struct {
 // alpha forced to 255 (GDI leaves it 0). Call it on the input desktop, e.g.
 // via winutil.OnInputDesktop.
 func CaptureGDI(r image.Rectangle) (*image.RGBA, error) {
+	if r.Empty() {
+		return nil, fmt.Errorf("screen: empty capture area %v", r)
+	}
+	raw := make([]byte, r.Dx()*r.Dy()*4)
+	if err := captureBGRA(r, raw); err != nil {
+		return nil, err
+	}
+	img := image.NewRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
+	copyBGRA(img, raw, r.Dx()*4, img.Bounds())
+	return img, nil
+}
+
+// captureBGRA grabs r into raw (len r.Dx()*r.Dy()*4) as top-down BGRA rows.
+func captureBGRA(r image.Rectangle, raw []byte) error {
 	w, h := r.Dx(), r.Dy()
 	if w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("screen: empty capture area %v", r)
+		return fmt.Errorf("screen: empty capture area %v", r)
 	}
 	scr, _, _ := procGetDC.Call(0)
 	if scr == 0 {
-		return nil, fmt.Errorf("screen: GetDC failed")
+		return fmt.Errorf("screen: GetDC failed")
 	}
 	defer procReleaseDC.Call(0, scr)
 	mem, _, _ := procCreateCompatibleDC.Call(scr)
 	if mem == 0 {
-		return nil, fmt.Errorf("screen: CreateCompatibleDC failed")
+		return fmt.Errorf("screen: CreateCompatibleDC failed")
 	}
 	defer procDeleteDC.Call(mem)
 	bmp, _, _ := procCreateCompatibleBitmap.Call(scr, uintptr(w), uintptr(h))
 	if bmp == 0 {
-		return nil, fmt.Errorf("screen: CreateCompatibleBitmap failed")
+		return fmt.Errorf("screen: CreateCompatibleBitmap failed")
 	}
 	defer procDeleteObject.Call(bmp)
 	old, _, _ := procSelectObject.Call(mem, bmp)
@@ -77,26 +91,26 @@ func CaptureGDI(r image.Rectangle) (*image.RGBA, error) {
 		uintptr(int32(r.Min.X)), uintptr(int32(r.Min.Y)), srcCopy|captureBlt)
 	procSelectObject.Call(mem, old)
 	if ok == 0 {
-		return nil, fmt.Errorf("screen: BitBlt: %w", e)
+		return fmt.Errorf("screen: BitBlt: %w", e)
 	}
 	bi := bitmapInfoHeader{size: uint32(unsafe.Sizeof(bitmapInfoHeader{})),
 		width: int32(w), height: -int32(h), planes: 1, bitCount: 32, compression: biRGB}
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	if n, _, e := procGetDIBits.Call(mem, bmp, 0, uintptr(h),
-		uintptr(unsafe.Pointer(&img.Pix[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors); n == 0 {
-		return nil, fmt.Errorf("screen: GetDIBits: %w", e)
+		uintptr(unsafe.Pointer(&raw[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors); n == 0 {
+		return fmt.Errorf("screen: GetDIBits: %w", e)
 	}
-	// BGRA -> RGBA, force opaque.
-	for i := 0; i < len(img.Pix); i += 4 {
-		img.Pix[i], img.Pix[i+2] = img.Pix[i+2], img.Pix[i]
-		img.Pix[i+3] = 0xFF
-	}
-	return img, nil
+	return nil
 }
 
+// gdiCapturer keeps the raw BGRA of the previous capture so a still screen
+// is detected by comparing bytes, with no allocation and no pixel
+// conversion. Only when something changed does it build a new RGBA image:
+// a copy of the previously returned one with the changed tiles converted.
 type gdiCapturer struct {
-	rect image.Rectangle
-	prev *image.RGBA
+	rect    image.Rectangle
+	scratch []byte      // capture target
+	prevRaw []byte      // raw frame behind prevImg
+	prevImg *image.RGBA // last returned image; never written again
 }
 
 // NewGDICapturer captures rect (virtual-desktop coordinates) of the input
@@ -105,19 +119,38 @@ type gdiCapturer struct {
 func NewGDICapturer(_ int, rect image.Rectangle) Capturer { return &gdiCapturer{rect: rect} }
 
 func (g *gdiCapturer) Rect() image.Rectangle { return g.rect }
-func (g *gdiCapturer) Close() error          { g.prev = nil; return nil }
+func (g *gdiCapturer) Close() error          { g.scratch, g.prevRaw, g.prevImg = nil, nil, nil; return nil }
 
 // Next captures once; pacing is the caller's job, so timeout is unused.
 func (g *gdiCapturer) Next(time.Duration) (*image.RGBA, []image.Rectangle, error) {
-	var cur *image.RGBA
-	err := winutil.OnInputDesktop(func() (err error) { cur, err = CaptureGDI(g.rect); return })
-	if err != nil {
+	w, h := g.rect.Dx(), g.rect.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, nil, fmt.Errorf("screen: empty capture area %v", g.rect)
+	}
+	if g.scratch == nil {
+		g.scratch = make([]byte, w*h*4)
+	}
+	if err := winutil.OnInputDesktop(func() error { return captureBGRA(g.rect, g.scratch) }); err != nil {
 		return nil, nil, err
 	}
-	dirty := DiffTiles(g.prev, cur, diffTile)
-	if len(dirty) == 0 {
-		return nil, nil, nil
+	bounds := image.Rect(0, 0, w, h)
+	var dirty []image.Rectangle
+	if g.prevImg == nil {
+		dirty = tilesCovering([]image.Rectangle{bounds}, bounds, diffTile)
+	} else {
+		dirty = diffRawBGRA(g.prevRaw, g.scratch, w, h, diffTile)
+		if len(dirty) == 0 {
+			return nil, nil, nil
+		}
 	}
-	g.prev = cur
-	return cur, dirty, nil
+	img := image.NewRGBA(bounds)
+	if g.prevImg != nil {
+		copy(img.Pix, g.prevImg.Pix)
+	}
+	for _, t := range dirty {
+		copyBGRA(img, g.scratch, w*4, t)
+	}
+	g.scratch, g.prevRaw = g.prevRaw, g.scratch // scratch is nil after the first frame and re-made next call
+	g.prevImg = img
+	return img, dirty, nil
 }

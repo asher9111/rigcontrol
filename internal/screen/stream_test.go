@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"rigcontrol/internal/winutil"
 )
 
 // fakeClock hands out ticks under test control.
@@ -72,12 +74,29 @@ func solid(w, h int, c color.RGBA) *image.RGBA {
 
 // sink collects written bytes; slowF delays every write that starts a frame.
 type sink struct {
-	mu    sync.Mutex
-	buf   bytes.Buffer
-	slowF time.Duration
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	slowF    time.Duration
+	blockCtx context.Context // frame writes block until it is done
+	failF    error           // frame writes fail with this
+	blocked  chan struct{}   // closed when a frame write starts blocking
+	once     sync.Once
+	started  chan struct{} // closed when the first frame write starts (optional)
+	startOne sync.Once
 }
 
 func (s *sink) Write(p []byte) (int, error) {
+	if s.blockCtx != nil && len(p) > 0 && p[0] == TypeFrame {
+		s.once.Do(func() { close(s.blocked) })
+		<-s.blockCtx.Done()
+		return 0, s.blockCtx.Err()
+	}
+	if s.failF != nil && len(p) > 0 && p[0] == TypeFrame {
+		return 0, s.failF
+	}
+	if s.started != nil && len(p) > 0 && p[0] == TypeFrame {
+		s.startOne.Do(func() { close(s.started) })
+	}
 	if s.slowF > 0 && len(p) > 0 && p[0] == TypeFrame {
 		time.Sleep(s.slowF)
 	}
@@ -127,7 +146,11 @@ type run struct {
 }
 
 func start(c Capturer, o Options, s *sink, clk *fakeClock) *run {
-	ctx, cancel := context.WithCancel(context.Background())
+	return startCtx(context.Background(), c, o, s, clk)
+}
+
+func startCtx(parent context.Context, c Capturer, o Options, s *sink, clk *fakeClock) *run {
+	ctx, cancel := context.WithCancel(parent)
 	r := &run{cancel: cancel, done: make(chan error, 1)}
 	go func() { r.done <- stream(ctx, c, o, NewWriter(s), config{newTicker: clk.ticker}) }()
 	return r
@@ -290,6 +313,185 @@ func TestOptions_Validate(t *testing.T) {
 	} {
 		if err := tc.o.Validate(); (err == nil) != tc.ok {
 			t.Errorf("%+v: err = %v, want ok=%v", tc.o, err, tc.ok)
+		}
+	}
+}
+
+func oneTile(img *image.RGBA, r image.Rectangle) step { return step{img, []image.Rectangle{r}, nil} }
+
+func TestStream_CancelUnblocksStalledWriter(t *testing.T) {
+	img := solid(64, 64, color.RGBA{1, 2, 3, 255})
+	c := &scriptCap{rect: img.Bounds(), steps: []step{oneTile(img, img.Bounds())}}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &sink{blockCtx: ctx, blocked: make(chan struct{})}
+	clk := newFakeClock()
+	r := startCtx(ctx, c, opts10, s, clk)
+	r.cancel = cancel
+	clk.tick(t, 100*time.Millisecond)
+	select {
+	case <-s.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sender never wrote a frame")
+	}
+	select {
+	case err := <-r.done:
+		t.Fatalf("returned while the writer was stalled: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := r.stop(t); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+}
+
+func TestStream_SenderWriteErrorIsReturned(t *testing.T) {
+	boom := errors.New("peer gone")
+	img := solid(64, 64, color.RGBA{1, 2, 3, 255})
+	c := &scriptCap{rect: img.Bounds(), steps: []step{oneTile(img, img.Bounds())}}
+	s := &sink{failF: boom}
+	clk := newFakeClock()
+	r := start(c, opts10, s, clk)
+	clk.tick(t, 100*time.Millisecond)
+	select {
+	case err := <-r.done:
+		if !errors.Is(err, boom) {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		clk.tick(t, 100*time.Millisecond) // loop notices the sender error on its next select
+		t.Fatal("stream did not return the write error")
+	}
+}
+
+func TestStream_SlowWriterMergesDistinctRects(t *testing.T) {
+	// Frame 1 occupies the slow writer; captures 2..4 each dirty a
+	// different tile, and the next frame must carry all three.
+	base := solid(192, 64, color.RGBA{0, 0, 0, 255})
+	var steps []step
+	steps = append(steps, oneTile(base, image.Rect(0, 0, 64, 64)))
+	var last *image.RGBA
+	for i := 0; i < 3; i++ {
+		last = solid(192, 64, color.RGBA{uint8(10 + i), 0, 0, 255})
+		steps = append(steps, oneTile(last, image.Rect(i*64, 0, i*64+64, 64)))
+	}
+	c := &scriptCap{rect: base.Bounds(), steps: steps}
+	s := &sink{slowF: 300 * time.Millisecond, started: make(chan struct{})}
+	clk := newFakeClock()
+	r := start(c, opts10, s, clk)
+	clk.tick(t, 100*time.Millisecond)
+	<-s.started // frame 1 is now in flight
+	for i := 0; i < 3; i++ {
+		clk.tick(t, 100*time.Millisecond)
+	}
+	waitFor(t, "merged frame", func() bool {
+		n := 0
+		for _, m := range s.msgs(t) {
+			if m.Type == TypeFrame {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	r.stop(t)
+	var frames []*Frame
+	for _, m := range s.msgs(t) {
+		if m.Type == TypeFrame {
+			frames = append(frames, m.Frame)
+		}
+	}
+	if len(frames) != 2 || len(frames[1].Tiles) != 3 {
+		t.Fatalf("frames = %d, tiles in 2nd = %v", len(frames), frames)
+	}
+	for i, tl := range frames[1].Tiles {
+		img, err := png.Decode(bytes.NewReader(tl.Data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rr, _, _, _ := img.At(0, 0).RGBA(); uint8(rr>>8) != 10+2 {
+			t.Errorf("tile %d red = %d, want newest image (12)", i, rr>>8)
+		}
+	}
+}
+
+func TestStream_NoDesktopTolerated(t *testing.T) {
+	img := solid(64, 64, color.RGBA{9, 9, 9, 255})
+	steps := make([]step, 0, 12)
+	for i := 0; i < maxNoDesktop; i++ {
+		steps = append(steps, step{err: winutil.ErrNoDesktop})
+	}
+	steps = append(steps, oneTile(img, img.Bounds()))
+	c := &scriptCap{rect: img.Bounds(), steps: steps}
+	s := &sink{}
+	clk := newFakeClock()
+	r := start(c, opts10, s, clk)
+	for i := 0; i < maxNoDesktop+1; i++ {
+		clk.tick(t, 100*time.Millisecond)
+	}
+	waitFor(t, "frame after desktop switch", func() bool { return s.types(t) == "HF" })
+	if err := r.stop(t); err != nil {
+		t.Fatal(err)
+	}
+
+	// One more consecutive failure than tolerated is fatal.
+	steps = steps[:0]
+	for i := 0; i <= maxNoDesktop; i++ {
+		steps = append(steps, step{err: winutil.ErrNoDesktop})
+	}
+	s2 := &sink{}
+	clk2 := newFakeClock()
+	r2 := start(&scriptCap{rect: img.Bounds(), steps: steps}, opts10, s2, clk2)
+	for i := 0; i <= maxNoDesktop; i++ {
+		clk2.tick(t, 100*time.Millisecond)
+	}
+	select {
+	case err := <-r2.done:
+		if !errors.Is(err, winutil.ErrNoDesktop) {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream kept going")
+	}
+	if got := s2.types(t); got != "HE" {
+		t.Fatalf("messages = %q, want HE", got)
+	}
+}
+
+// The stream must encode exactly the image it was handed, even when the
+// capturer later hands out more (ownership contract of Capturer.Next).
+func TestStream_EncodesImageGiven(t *testing.T) {
+	var imgs []*image.RGBA
+	var steps []step
+	for i := 0; i < 3; i++ {
+		img := solid(64, 64, color.RGBA{uint8(50 * (i + 1)), 0, 0, 255})
+		imgs = append(imgs, img)
+		steps = append(steps, oneTile(img, img.Bounds()))
+	}
+	c := &scriptCap{rect: imgs[0].Bounds(), steps: steps}
+	s := &sink{}
+	clk := newFakeClock()
+	r := start(c, opts10, s, clk)
+	for i := 0; i < 3; i++ {
+		clk.tick(t, 100*time.Millisecond)
+	}
+	waitFor(t, "last frame", func() bool {
+		msgs := s.msgs(t)
+		if len(msgs) < 2 {
+			return false
+		}
+		m := msgs[len(msgs)-1]
+		if m.Type != TypeFrame {
+			return false
+		}
+		img, err := png.Decode(bytes.NewReader(m.Frame.Tiles[0].Data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rr, _, _, _ := img.At(0, 0).RGBA()
+		return uint8(rr>>8) == 150
+	})
+	r.stop(t)
+	for i, img := range imgs {
+		if img.Pix[0] != uint8(50*(i+1)) {
+			t.Errorf("image %d was modified: %d", i, img.Pix[0])
 		}
 	}
 }
