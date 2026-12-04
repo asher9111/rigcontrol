@@ -8,6 +8,7 @@ import (
 
 func TestAllowed(t *testing.T) {
 	_, ext, _ := net.ParseCIDR("8.8.8.0/24")
+	_, ula, _ := net.ParseCIDR("fd00::/8")
 	tests := []struct {
 		ip    string
 		extra []*net.IPNet
@@ -20,6 +21,10 @@ func TestAllowed(t *testing.T) {
 		{"127.0.0.1", nil, true},
 		{"::1", nil, true},
 		{"fe80::1", nil, true},
+		{"fd00::1", nil, false},
+		{"fd00::1", []*net.IPNet{ula}, true},
+		{"::ffff:10.0.0.1", nil, true},
+		{"::ffff:8.8.8.8", nil, false},
 		{"8.8.8.8", nil, false},
 		{"2001:4860::8888", nil, false},
 		{"172.32.0.1", nil, false},

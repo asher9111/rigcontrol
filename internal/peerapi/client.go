@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"time"
 
 	"rigcontrol/internal/trust"
 )
@@ -22,11 +24,17 @@ func NewClient(st *trust.State, addr string) *Client {
 	return &Client{
 		Base: "https://" + addr,
 		HTTP: &http.Client{Transport: &http.Transport{
-			TLSClientConfig:   ClientTLSConfig(st),
-			ForceAttemptHTTP2: true,
+			TLSClientConfig:     ClientTLSConfig(st),
+			ForceAttemptHTTP2:   true,
+			DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+			TLSHandshakeTimeout: 10 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
 		}},
 	}
 }
+
+// Close releases idle connections; call it when the client is discarded.
+func (c *Client) Close() { c.HTTP.CloseIdleConnections() }
 
 // Do sends method path with in (if non-nil) as a JSON body and decodes a
 // successful response into out (if non-nil). Non-2xx responses become *Error.

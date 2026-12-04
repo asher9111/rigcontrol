@@ -23,15 +23,20 @@ type Node struct {
 	Server *peerapi.Server
 	URL    string // https://127.0.0.1:port
 	Addr   string // 127.0.0.1:port
+	t      *testing.T
 }
 
 // Client returns a client from n to "to" using n's identity.
-func (n *Node) Client(to *Node) *peerapi.Client { return peerapi.NewClient(n.Trust, to.Addr) }
+func (n *Node) Client(to *Node) *peerapi.Client {
+	c := peerapi.NewClient(n.Trust, to.Addr)
+	n.t.Cleanup(c.Close)
+	return c
+}
 
 // RawClient is like Client but does not verify the server's certificate, so
 // tests can exercise the server's own membership checks from a non-member.
 func (n *Node) RawClient(to *Node) *peerapi.Client {
-	return &peerapi.Client{Base: to.URL, HTTP: &http.Client{Transport: &http.Transport{
+	c := &peerapi.Client{Base: to.URL, HTTP: &http.Client{Transport: &http.Transport{
 		ForceAttemptHTTP2: true,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS13,
@@ -42,6 +47,8 @@ func (n *Node) RawClient(to *Node) *peerapi.Client {
 			},
 		},
 	}}}
+	n.t.Cleanup(c.Close)
+	return c
 }
 
 // NewGroup creates one node per name. The first creates the group; the others
@@ -81,7 +88,7 @@ func newNode(t *testing.T, name string) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{Name: name, Trust: st}
+	n := &Node{Name: name, Trust: st, t: t}
 	n.Server = peerapi.NewServer(st, peerapi.Info{Name: name, Fingerprint: st.Fingerprint()})
 
 	srv := httptest.NewUnstartedServer(n.Server.Mux)

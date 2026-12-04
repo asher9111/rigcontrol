@@ -112,6 +112,7 @@ func TestIsUnreachable(t *testing.T) {
 	l.Close() // nothing listens any more: connection refused
 	g := peertest.NewGroup(t, "alpha")
 	c := peerapi.NewClient(g[0].Trust, addr)
+	defer c.Close()
 	_, err = c.Info(ctx(t))
 	if !peerapi.IsUnreachable(err) {
 		t.Errorf("refused connection should be unreachable, got %v", err)

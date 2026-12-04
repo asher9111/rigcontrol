@@ -3,14 +3,31 @@ package netguard
 
 import "net"
 
-// Allowed reports whether ip is a loopback, link-local or private (RFC 1918,
-// plus IPv6 unique-local) address, or lies in one of the extra networks.
+var rfc1918 = func() []*net.IPNet {
+	var nets []*net.IPNet
+	for _, c := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		_, n, _ := net.ParseCIDR(c)
+		nets = append(nets, n)
+	}
+	return nets
+}()
+
+// Allowed reports whether ip is loopback, link-local, RFC 1918 or in one of the
+// extra networks. IPv6 unique-local addresses are only allowed via extra.
 func Allowed(ip net.IP, extra []*net.IPNet) bool {
 	if ip == nil {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsPrivate() {
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 		return true
+	}
+	for _, n := range rfc1918 {
+		if n.Contains(ip) {
+			return true
+		}
 	}
 	for _, n := range extra {
 		if n.Contains(ip) {
