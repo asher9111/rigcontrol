@@ -239,7 +239,9 @@ func TestExecRunner_DetachedSurvivorOutlivesJob(t *testing.T) {
 		bat := filepath.Join(dir, "child.bat")
 		body := "@echo off\r\nping -n 10 127.0.0.1 >nul\r\necho x>\"" + marker + "\"\r\n"
 		os.WriteFile(bat, []byte(body), 0o644)
-		argv = []string{"cmd", "/c", "start", "", "cmd", "/c", bat}
+		// /b: no new console window; the redirect keeps the survivor off
+		// the job's output pipes. It exits on its own after the marker.
+		argv = []string{"cmd", "/c", "start", "", "/b", "cmd", "/c", bat, ">nul", "2>&1"}
 	} else {
 		argv = []string{"sh", "-c", "(sleep 7; echo x > " + marker + ") >/dev/null 2>&1 &"}
 	}
