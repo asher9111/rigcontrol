@@ -15,6 +15,9 @@ func CaptureGDI(image.Rectangle) (*image.RGBA, error) { return nil, errUnsupport
 
 type unsupportedCapturer struct{ rect image.Rectangle }
 
+// NewDXGICapturer is unsupported off Windows.
+func NewDXGICapturer(int, image.Rectangle) (Capturer, error) { return nil, errUnsupported }
+
 // NewGDICapturer returns a Capturer whose Next always fails off Windows.
 func NewGDICapturer(_ int, rect image.Rectangle) Capturer { return unsupportedCapturer{rect} }
 

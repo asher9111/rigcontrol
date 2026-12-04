@@ -1,0 +1,200 @@
+package screen
+
+import (
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"reflect"
+	"testing"
+	"time"
+)
+
+// fakeCap replays steps (then reports "no change") and records Close.
+type fakeCap struct {
+	rect   image.Rectangle
+	steps  []step
+	i      int
+	closed bool
+}
+
+func (c *fakeCap) Rect() image.Rectangle { return c.rect }
+func (c *fakeCap) Close() error          { c.closed = true; return nil }
+func (c *fakeCap) Next(time.Duration) (*image.RGBA, []image.Rectangle, error) {
+	if c.closed {
+		return nil, nil, errors.New("fakeCap: Next after Close")
+	}
+	if c.i >= len(c.steps) {
+		return nil, nil, nil
+	}
+	s := c.steps[c.i]
+	c.i++
+	return s.img, s.dirty, s.err
+}
+
+// factories hands out the queued capturers in order and counts calls; once
+// the queue is empty it fails.
+type factories struct {
+	queue []*fakeCap
+	calls int
+}
+
+func (f *factories) make() (Capturer, error) {
+	f.calls++
+	if len(f.queue) == 0 {
+		return nil, errors.New("fake: unavailable")
+	}
+	c := f.queue[0]
+	f.queue = f.queue[1:]
+	return c, nil
+}
+
+type testClock struct{ t time.Time }
+
+func (c *testClock) now() time.Time          { return c.t }
+func (c *testClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+var (
+	swRect = image.Rect(-128, 0, 0, 128) // 128×128: four 64×64 tiles
+	swFull = []image.Rectangle{
+		image.Rect(0, 0, 64, 64), image.Rect(64, 0, 128, 64),
+		image.Rect(0, 64, 64, 128), image.Rect(64, 64, 128, 128),
+	}
+	swPart = []image.Rectangle{image.Rect(64, 64, 128, 128)}
+)
+
+func expectNext(t *testing.T, c Capturer, wantImg *image.RGBA, wantDirty []image.Rectangle) {
+	t.Helper()
+	img, dirty, err := c.Next(100 * time.Millisecond)
+	if err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if img != wantImg {
+		t.Fatalf("Next returned image %p, want %p", img, wantImg)
+	}
+	if !reflect.DeepEqual(dirty, wantDirty) {
+		t.Fatalf("dirty = %v, want %v", dirty, wantDirty)
+	}
+}
+
+func TestSwitching_FallsBackAndRecovers(t *testing.T) {
+	a := solid(128, 128, color.RGBA{1, 2, 3, 255})
+	b := solid(128, 128, color.RGBA{4, 5, 6, 255})
+	dx1 := &fakeCap{rect: swRect, steps: []step{
+		{img: a, dirty: swPart},
+		{img: b, dirty: swPart},
+		{err: fmt.Errorf("acquire: %w", ErrAccessLost)},
+	}}
+	dx2 := &fakeCap{rect: swRect, steps: []step{
+		{}, // nothing new before the timeout
+		{img: b, dirty: swPart},
+		{img: a, dirty: swPart},
+	}}
+	gdi := &fakeCap{rect: swRect, steps: []step{
+		{img: a, dirty: swPart},
+		{img: b, dirty: swPart},
+	}}
+	dxF := &factories{queue: []*fakeCap{dx1, dx2}}
+	gdiF := &factories{queue: []*fakeCap{gdi}}
+	clk := &testClock{t: time.Unix(1000, 0)}
+
+	c, err := newSwitching(dxF.make, gdiF.make, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Rect() != swRect {
+		t.Fatalf("Rect = %v, want %v", c.Rect(), swRect)
+	}
+	expectNext(t, c, a, swFull) // first frame of a session is always whole
+	expectNext(t, c, b, swPart) // then DXGI's own dirty tiles
+
+	// Access lost (desktop switch): GDI takes over in the same call and
+	// its first image is reported whole.
+	expectNext(t, c, a, swFull)
+	if !dx1.closed {
+		t.Fatal("lost DXGI capturer not closed")
+	}
+	if gdiF.calls != 1 {
+		t.Fatalf("GDI factory calls = %d, want 1", gdiF.calls)
+	}
+
+	clk.advance(1999 * time.Millisecond) // too early to retry DXGI
+	expectNext(t, c, b, swPart)
+	if dxF.calls != 1 {
+		t.Fatalf("DXGI retried after %v: calls = %d", 1999*time.Millisecond, dxF.calls)
+	}
+
+	clk.advance(time.Millisecond) // 2 s after the fallback: DXGI is back
+	expectNext(t, c, nil, nil)    // dx2 had nothing yet ...
+	if dxF.calls != 2 || !gdi.closed {
+		t.Fatalf("DXGI calls = %d, GDI closed = %v; want 2, true", dxF.calls, gdi.closed)
+	}
+	expectNext(t, c, b, swFull) // ... so its first image is still reported whole
+	expectNext(t, c, a, swPart)
+
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !dx2.closed {
+		t.Fatal("Close did not close the active capturer")
+	}
+}
+
+func TestSwitching_DXGIUnavailableUsesGDI(t *testing.T) {
+	a := solid(128, 128, color.RGBA{1, 2, 3, 255})
+	b := solid(128, 128, color.RGBA{4, 5, 6, 255})
+	gdi := &fakeCap{rect: swRect, steps: []step{
+		{img: a, dirty: swPart},
+		{img: b, dirty: swPart},
+		{img: a, dirty: swPart},
+	}}
+	dxF := &factories{}
+	gdiF := &factories{queue: []*fakeCap{gdi}}
+	clk := &testClock{t: time.Unix(1000, 0)}
+
+	c, err := newSwitching(dxF.make, gdiF.make, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNext(t, c, a, swFull)
+	clk.advance(time.Second)
+	expectNext(t, c, b, swPart)
+	if dxF.calls != 1 {
+		t.Fatalf("DXGI factory calls = %d, want 1", dxF.calls)
+	}
+	clk.advance(time.Second) // retry is due; it fails again: stay on GDI
+	expectNext(t, c, a, swPart)
+	if dxF.calls != 2 || gdiF.calls != 1 || gdi.closed {
+		t.Fatalf("DXGI calls = %d, GDI calls = %d, GDI closed = %v; want 2, 1, false",
+			dxF.calls, gdiF.calls, gdi.closed)
+	}
+	c.Close()
+	if !gdi.closed {
+		t.Fatal("Close did not close the GDI capturer")
+	}
+}
+
+func TestSwitching_OtherErrorsPassThrough(t *testing.T) {
+	boom := errors.New("boom")
+	dx := &fakeCap{rect: swRect, steps: []step{{err: boom}}}
+	dxF := &factories{queue: []*fakeCap{dx}}
+	gdiF := &factories{}
+	clk := &testClock{t: time.Unix(1000, 0)}
+	c, err := newSwitching(dxF.make, gdiF.make, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Next(time.Millisecond); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want boom", err)
+	}
+	if gdiF.calls != 0 {
+		t.Fatalf("GDI opened on a non-access-lost error")
+	}
+}
+
+func TestSwitching_NoCapturerAtAll(t *testing.T) {
+	clk := &testClock{t: time.Unix(1000, 0)}
+	if _, err := newSwitching((&factories{}).make, (&factories{}).make, clk.now); err == nil {
+		t.Fatal("newSwitching succeeded with both factories failing")
+	}
+}

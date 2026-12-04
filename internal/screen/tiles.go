@@ -82,3 +82,33 @@ func Split(rs []image.Rectangle, max int) []image.Rectangle {
 	}
 	return out
 }
+
+// tilesCovering returns the size×size grid tiles (clipped to bounds) that
+// any of rs touches, without duplicates, ordered by row then column. It
+// turns arbitrary dirty rectangles into the same tiles DiffTiles reports.
+func tilesCovering(rs []image.Rectangle, bounds image.Rectangle, size int) []image.Rectangle {
+	if size <= 0 {
+		return nil
+	}
+	seen := make(map[image.Rectangle]struct{})
+	var out []image.Rectangle
+	for _, r := range rs {
+		r = r.Intersect(bounds)
+		if r.Empty() {
+			continue
+		}
+		x0 := bounds.Min.X + (r.Min.X-bounds.Min.X)/size*size
+		y0 := bounds.Min.Y + (r.Min.Y-bounds.Min.Y)/size*size
+		for y := y0; y < r.Max.Y; y += size {
+			for x := x0; x < r.Max.X; x += size {
+				t := image.Rect(x, y, min(x+size, bounds.Max.X), min(y+size, bounds.Max.Y))
+				if _, ok := seen[t]; !ok {
+					seen[t] = struct{}{}
+					out = append(out, t)
+				}
+			}
+		}
+	}
+	sortRects(out)
+	return out
+}

@@ -89,3 +89,26 @@ func TestMerge_Dedupes(t *testing.T) {
 		t.Fatal("empty merge")
 	}
 }
+
+func TestTilesCovering_SnapsClipsAndDedups(t *testing.T) {
+	bounds := image.Rect(0, 0, 130, 100)
+	got := tilesCovering([]image.Rectangle{
+		image.Rect(10, 10, 20, 20),    // inside tile (0,0)
+		image.Rect(60, 60, 70, 70),    // spans four tiles
+		image.Rect(120, 90, 500, 500), // runs off the image: clipped
+		image.Rect(-50, -50, -1, -1),  // fully outside: ignored
+		image.Rect(5, 5, 5, 5),        // empty: ignored
+	}, bounds, 64)
+	want := []image.Rectangle{
+		image.Rect(0, 0, 64, 64), image.Rect(64, 0, 128, 64),
+		image.Rect(0, 64, 64, 100), image.Rect(64, 64, 128, 100), image.Rect(128, 64, 130, 100),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
