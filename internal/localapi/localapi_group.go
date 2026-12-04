@@ -128,7 +128,8 @@ func (a *API) handleJoin(w http.ResponseWriter, r *http.Request) {
 	host.Addr, host.LastSeen = addr, time.Now().UTC()
 	resp := map[string]any{"group": a.self().Group}
 	if err := a.o.Peers.Upsert(host); err != nil {
-		resp["warning"] = "joined, but the host could not be registered: " + err.Error()
+		resp["warning"] = "joined, but the host could not be registered: " + err.Error() +
+			" (if " + host.Name + " was reinstalled, run `rc forget " + host.Name + " --yes`, then `rc add " + addr + "`)"
 	}
 	if p, ok := a.registered(host.Fingerprint); ok {
 		resp["host"] = Machine{Name: p.Name, Alias: p.Alias, Fingerprint: p.Fingerprint, Addr: p.Addr, Online: true, Member: true, LastSeen: &host.LastSeen}

@@ -33,6 +33,9 @@ const (
 	CodeWrongMachine   = "wrong_machine"
 )
 
+// logf reports background problems (stderr).
+var logf = log.Printf
+
 // probeTimeout bounds each Info probe made for /local/machines.
 const probeTimeout = 2 * time.Second
 
@@ -87,6 +90,7 @@ func New(o Options) *API {
 	a.mux.HandleFunc("GET /local/resolve", a.handleResolve)
 	a.mux.Handle("POST /local/peers/add", a.audited(a.handlePeersAdd))
 	a.mux.Handle("POST /local/peers/rename", a.audited(a.handlePeersRename))
+	a.mux.Handle("POST /local/peers/forget", a.audited(a.handlePeersForget))
 	a.registerGroup()
 	a.mux.HandleFunc("/m/{machine}/{rest...}", a.handleMachine)
 	a.srv = &http.Server{

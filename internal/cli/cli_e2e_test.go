@@ -450,3 +450,77 @@ func TestCLI_JSONStderrAlwaysJSON(t *testing.T) {
 		}
 	}
 }
+
+// A PC reinstalled with a new key under the same name is refused until the
+// host forgets the old entry; then it joins normally.
+func TestCLI_ForgetLetsReinstalledMachineRejoin(t *testing.T) {
+	ns := testenv.Group(t, "rig", "work")
+	rig, oldWork := ns[0], ns[1]
+	oldWork.Stop()
+	work := testenv.StartNode(t, "work") // same name, new identity
+
+	code := func() string {
+		t.Helper()
+		var pc struct {
+			Code string `json:"code"`
+		}
+		out, errs, c := rig.RC("group", "pair", "--json")
+		if c != 0 {
+			t.Fatalf("pair: %d %s", c, errs)
+		}
+		mustJSON(t, out, &pc)
+		return pc.Code
+	}
+	_, errs, c := work.RC("group", "join", rig.Addr(), code())
+	if c == 0 || !strings.Contains(errs, "rc forget work") {
+		t.Fatalf("join over a known name: %d %s", c, errs)
+	}
+	if _, errs, c := rig.RC("forget", "work"); c != 2 || !strings.Contains(errs, "--yes") {
+		t.Fatalf("forget without --yes: %d %s", c, errs)
+	}
+	if out, errs, c := rig.RC("forget", "work", "--yes"); c != 0 || !strings.Contains(out, "work") {
+		t.Fatalf("forget: %d %s %s", c, out, errs)
+	}
+	if _, errs, c := rig.RC("forget", "work", "--yes"); c != 1 || !strings.Contains(errs, "unknown machine") {
+		t.Fatalf("forget again: %d %s", c, errs)
+	}
+	if _, errs, c := rig.RC("forget", "rig", "--yes"); c != 1 || !strings.Contains(errs, "this PC") {
+		t.Fatalf("forget self: %d %s", c, errs)
+	}
+	if _, errs, c := work.RC("group", "join", rig.Addr(), code()); c != 0 {
+		t.Fatalf("join after forget: %d %s", c, errs)
+	}
+	out, _, _ := rig.RC("machines", "--json")
+	var ms []map[string]any
+	mustJSON(t, out, &ms)
+	found := false
+	for _, m := range ms {
+		if m["name"] == "work" {
+			found = m["fingerprint"] == work.Svc.Trust().Fingerprint()
+		}
+	}
+	if !found {
+		t.Fatalf("rig does not list the new work: %s", out)
+	}
+	if !auditHasAction(t, rig, "POST /local/peers/forget") {
+		t.Fatal("forget not audited")
+	}
+}
+
+// auditHasAction reports whether n's audit log records action.
+func auditHasAction(t *testing.T, n *testenv.Node, action string) bool {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(n.Cfg.DataDir, "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		var e struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal([]byte(l), &e) == nil && e.Action == action {
+			return true
+		}
+	}
+	return false
+}

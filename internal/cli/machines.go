@@ -13,6 +13,44 @@ func init() {
 	Register(newMachinesCmd)
 	Register(newAddCmd)
 	Register(newRenameCmd)
+	Register(newForgetCmd)
+}
+
+func newForgetCmd(opts *Options) *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "forget <machine>",
+		Short: "Remove a machine from this PC's list (e.g. one reinstalled with a new key)",
+		Long: `Remove a machine from this PC's list of known machines, so a PC that was
+reinstalled (and so has a new key) can join or be added again under its name.
+This does not revoke the old key: if the old installation may still exist,
+run ` + "`rc group revoke <machine> --yes`" + ` first.`,
+		Args: UsageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !yes {
+				return usageFail("forgetting " + args[0] + " removes it from this PC's list — add --yes to confirm")
+			}
+			n, err := dialNode(opts)
+			if err != nil {
+				return err
+			}
+			defer n.close()
+			var res struct {
+				Name        string `json:"name"`
+				Fingerprint string `json:"fingerprint"`
+			}
+			if err := n.local(cmd.Context(), http.MethodPost, "/local/peers/forget", map[string]string{"machine": args[0]}, &res); err != nil {
+				return mapErr(err, args[0])
+			}
+			if opts.JSON {
+				return printJSON(cmd.OutOrStdout(), res)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "forgot %s\n", res.Name)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&yes, "yes", false, "confirm")
+	return cmd
 }
 
 // machineWire is a row of the local API's /local/machines.

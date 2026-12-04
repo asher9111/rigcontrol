@@ -125,7 +125,9 @@ func (a *API) learned(name, fp, addr string, info peerapi.Info) {
 		if known {
 			name = p.Name // keep the registry's label; identity is the fingerprint
 		}
-		_ = a.o.Peers.Upsert(peers.Peer{Name: name, Fingerprint: fp, Addr: addr, LastSeen: time.Now().UTC()})
+		if err := a.o.Peers.Upsert(peers.Peer{Name: name, Fingerprint: fp, Addr: addr, LastSeen: time.Now().UTC()}); err != nil {
+			logf("rc: not registering %s at %s: %v (if %s was reinstalled, run rc forget %s --yes)", name, addr, err, name, name)
+		}
 	}
 	rl := a.o.Trust.Revocations()
 	if info.RevocationVersion != rl.Version || info.RevocationDigest != rl.Digest() {
@@ -344,7 +346,8 @@ func (a *API) handlePeersAdd(w http.ResponseWriter, r *http.Request) {
 		name = p.Name
 	}
 	if err := a.o.Peers.Upsert(peers.Peer{Name: name, Fingerprint: fp, Addr: addr, LastSeen: time.Now().UTC()}); err != nil {
-		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeExists, err.Error())
+		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeExists,
+			err.Error()+" (if "+name+" was reinstalled, run `rc forget "+name+" --yes` first)")
 		return
 	}
 	a.learned(name, fp, addr, info)
@@ -382,4 +385,37 @@ func (a *API) handlePeersRename(w http.ResponseWriter, r *http.Request) {
 	default:
 		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeExists, err.Error())
 	}
+}
+
+// handlePeersForget removes a machine from the registry (e.g. one that was
+// reinstalled with a new key, so its name can be paired or added again) and
+// drops any connection to it. It does not revoke the machine's key.
+func (a *API) handlePeersForget(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Machine string `json:"machine"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if a.isSelf(req.Machine) {
+		peerapi.WriteError(w, http.StatusBadRequest, peerapi.CodeBadRequest, req.Machine+" is this PC")
+		return
+	}
+	p, err := a.o.Peers.Resolve(req.Machine)
+	if err != nil {
+		peerapi.WriteError(w, http.StatusNotFound, CodeUnknownMachine, "unknown machine: "+req.Machine)
+		return
+	}
+	if err := a.o.Peers.Remove(p.Name); err != nil {
+		peerapi.WriteError(w, http.StatusInternalServerError, peerapi.CodeInternal, err.Error())
+		return
+	}
+	if p.Fingerprint != "" {
+		a.o.Pool.Drop(p.Fingerprint)
+		a.mu.Lock()
+		delete(a.seen, p.Fingerprint)
+		delete(a.verified, p.Fingerprint)
+		a.mu.Unlock()
+	}
+	peerapi.WriteJSON(w, http.StatusOK, map[string]string{"name": p.Name, "fingerprint": p.Fingerprint})
 }

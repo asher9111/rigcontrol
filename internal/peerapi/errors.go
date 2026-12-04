@@ -22,6 +22,9 @@ const (
 	CodeForbidden   = "forbidden"
 	CodeInternal    = "internal"
 	CodeUnavailable = "unavailable"
+	// CodeNameTaken: pairing refused because another key is registered
+	// under the joiner's name (e.g. the PC was reinstalled).
+	CodeNameTaken = "name_taken"
 )
 
 type errorBody struct {

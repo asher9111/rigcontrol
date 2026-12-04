@@ -195,7 +195,9 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Peers != nil {
 		if known, err := s.Peers.Resolve(name); err == nil && known.Fingerprint != "" && known.Fingerprint != p.FP {
-			pairDeny(w, r, http.StatusConflict, CodeExists, "another machine is already known by this name; remove it first or pick another name")
+			pairDeny(w, r, http.StatusConflict, CodeNameTaken, fmt.Sprintf(
+				"%s already knows another machine (another key) named %q; if that PC was reinstalled, run `rc forget %s --yes` on %s first, or give this PC another \"name\" in config.json",
+				s.Self.Name, name, name, s.Self.Name))
 			return
 		}
 	}

@@ -67,6 +67,16 @@ func (p *Pool) Client(fp, addr string) (*peerapi.Client, error) {
 	return c, nil
 }
 
+// Drop closes and forgets the client for fingerprint fp, if any.
+func (p *Pool) Drop(fp string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.clients[fp]; ok {
+		e.c.Close()
+		delete(p.clients, fp)
+	}
+}
+
 // Reset drops every client (after a group change); new ones are made on
 // demand.
 func (p *Pool) Reset() {
