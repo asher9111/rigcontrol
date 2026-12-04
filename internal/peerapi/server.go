@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net/http"
 	"runtime"
+	"sync"
 
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
 	"rigcontrol/internal/identity"
 	"rigcontrol/internal/jobs"
+	"rigcontrol/internal/pairing"
+	"rigcontrol/internal/peers"
 	"rigcontrol/internal/trust"
 )
 
@@ -53,6 +56,15 @@ type Server struct {
 	Audit *audit.Log
 	// Jobs runs submitted jobs; nil makes the job routes answer 503.
 	Jobs *jobs.Manager
+	// Pairing is the one-time pairing window (codes are made with
+	// Pairing.Open); nil means no code can be open. Set it before serving.
+	Pairing *pairing.Window
+	// Peers, when non-nil, receives every machine admitted through pairing.
+	// Set it before serving.
+	Peers *peers.Registry
+
+	pairMu    sync.Mutex
+	pairNames map[string]string // pairing session -> requested machine name
 }
 
 // NewServer returns a server with the built-in routes registered. Self.OS and
@@ -70,6 +82,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.registerFS()
 	s.registerFile()
 	s.registerJobs()
+	s.registerTrust()
 	return s
 }
 

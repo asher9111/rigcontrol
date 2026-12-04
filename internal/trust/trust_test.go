@@ -212,14 +212,43 @@ func TestApplyRevocations_RejectsOlderOrForged(t *testing.T) {
 	if err := a.VerifyPeer(b.Identity().Cert); !errors.Is(err, identity.ErrRevoked) {
 		t.Fatalf("a should reject revoked b: %v", err)
 	}
-	if changed, err := a.ApplyRevocations(v1); err == nil || changed {
-		t.Fatalf("older list accepted: changed=%v err=%v", changed, err)
+	// Lists that are not newer are a no-op (gossip delivers them routinely).
+	if changed, err := a.ApplyRevocations(v1); err != nil || changed {
+		t.Fatalf("older list: changed=%v err=%v", changed, err)
 	}
-	if changed, err := a.ApplyRevocations(v2); err == nil || changed {
-		t.Fatalf("same-version list accepted: changed=%v err=%v", changed, err)
+	if changed, err := a.ApplyRevocations(v2); err != nil || changed {
+		t.Fatalf("same-version list: changed=%v err=%v", changed, err)
 	}
-	if a.Revocations().Version != 2 {
-		t.Fatal("version regressed")
+	if got := a.Revocations(); got.Version != 2 || len(got.Fingerprints) != 1 {
+		t.Fatalf("list changed: %+v", got)
+	}
+	// A forged old list is still an error, not a silent no-op.
+	forgedOld := v1
+	forgedOld.Fingerprints = []string{a.Fingerprint()}
+	if _, err := a.ApplyRevocations(forgedOld); err == nil {
+		t.Fatal("forged older list not reported")
+	}
+}
+
+func TestCAKey_OnlyOnHolder(t *testing.T) {
+	holder, joiner := load(t, "h"), load(t, "j")
+	if _, err := holder.CAKey(); !errors.Is(err, ErrNotCAHolder) {
+		t.Fatalf("outsider: %v", err)
+	}
+	if err := holder.CreateGroup("home", false); err != nil {
+		t.Fatal(err)
+	}
+	join(t, holder, joiner)
+	k, err := holder.CAKey()
+	if err != nil || !k.Equal(holder.caKeyForTest()) {
+		t.Fatalf("holder: %v", err)
+	}
+	k[0] ^= 0xff // a copy: mutating it must not touch the state
+	if !holder.IsCAHolder() || holder.caKeyForTest()[0] == k[0] {
+		t.Fatal("CAKey returned the internal slice")
+	}
+	if _, err := joiner.CAKey(); !errors.Is(err, ErrNotCAHolder) {
+		t.Fatalf("member: %v", err)
 	}
 }
 

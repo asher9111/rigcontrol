@@ -275,6 +275,17 @@ func (s *State) AcceptMembership(memberCert, caCert *x509.Certificate, rl Revoca
 	return nil
 }
 
+// CAKey returns a copy of the group CA private key, or ErrNotCAHolder. It is
+// only for promoting another member; never log or persist the result.
+func (s *State) CAKey() (ed25519.PrivateKey, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.holder() {
+		return nil, ErrNotCAHolder
+	}
+	return append(ed25519.PrivateKey(nil), s.ca.Key...), nil
+}
+
 // AcceptCAKey promotes this member to CA holder. The key must match the CA
 // certificate.
 func (s *State) AcceptCAKey(key ed25519.PrivateKey) error {
@@ -319,7 +330,9 @@ func (s *State) Revoke(fp string) (RevocationList, error) {
 }
 
 // ApplyRevocations adopts rl if it is correctly signed and newer than the
-// current list.
+// current list, reporting whether it did. A correctly signed list that is not
+// newer is a no-op (false, nil): gossip delivers such lists routinely. An
+// invalid signature is always an error.
 func (s *State) ApplyRevocations(rl RevocationList) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,7 +343,7 @@ func (s *State) ApplyRevocations(rl RevocationList) (bool, error) {
 		return false, err
 	}
 	if rl.Version <= s.rl.Version {
-		return false, fmt.Errorf("trust: revocation list version %d is not newer than %d", rl.Version, s.rl.Version)
+		return false, nil
 	}
 	rl = rl.clone()
 	if err := writeAtomic(filepath.Join(s.dir, revocationsFile), encodeRL(rl), 0o644); err != nil {

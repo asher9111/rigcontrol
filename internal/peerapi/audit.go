@@ -128,6 +128,8 @@ func (s *Server) audited(p Peer, h http.HandlerFunc, w http.ResponseWriter, r *h
 		return
 	}
 	args := auditArgs(r)
+	notes := map[string]any{}
+	r = r.WithContext(context.WithValue(r.Context(), auditNotesKey{}, notes))
 	sw := &statusWriter{ResponseWriter: w}
 	done := false
 	defer func() {
@@ -138,10 +140,27 @@ func (s *Server) audited(p Peer, h http.HandlerFunc, w http.ResponseWriter, r *h
 				res = "200"
 			}
 		}
+		if len(notes) > 0 && args == nil {
+			args = map[string]any{}
+		}
+		for k, v := range notes {
+			args[k] = v
+		}
 		s.Audit.Write(audit.Event{Time: time.Now().UTC(), Peer: p.Name, PeerFP: p.FP, Action: r.Pattern, Args: args, Result: res})
 	}()
 	h(sw, r)
 	done = true
+}
+
+type auditNotesKey struct{}
+
+// noteAudit adds k=v to the audit event of the request being served, e.g. the
+// reason a request was refused. It is a no-op when the request is not audited.
+// Never pass secrets.
+func noteAudit(r *http.Request, k string, v any) {
+	if m, ok := r.Context().Value(auditNotesKey{}).(map[string]any); ok {
+		m[k] = v
+	}
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
