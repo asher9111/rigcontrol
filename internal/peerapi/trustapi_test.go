@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -711,5 +712,35 @@ func TestRelayHelperUsesOwnKey(t *testing.T) {
 	pub := conn.ConnectionState().PeerCertificates[0].PublicKey.(ed25519.PublicKey)
 	if identity.Fingerprint(pub) == h.Trust.Fingerprint() {
 		t.Fatal("relay presents the host's key")
+	}
+}
+
+// The joiner's listen port reaches the host's OnPaired with the IP the
+// joiner connected from; without a port OnPaired is not called.
+func TestJoinAt_ReportsListenAddress(t *testing.T) {
+	h := peertest.NewGroup(t, "holder")[0]
+	var mu sync.Mutex
+	var got []string
+	h.Server.OnPaired = func(name, fp, addr string) { mu.Lock(); got = append(got, name+" "+fp+" "+addr); mu.Unlock() }
+	code, _ := openPairing(t, h)
+	j := peertest.Outsider(t, "joiner")
+	if _, err := peerapi.JoinAt(ctx(t), j.Trust, h.Addr, "joiner", code, 4242); err != nil {
+		t.Fatal(err)
+	}
+	want := "joiner " + j.Trust.Fingerprint() + " 127.0.0.1:4242"
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("OnPaired calls %q, want %q", got, want)
+	}
+	mu.Unlock()
+	code, _ = openPairing(t, h)
+	k := peertest.Outsider(t, "other")
+	if _, err := peerapi.Join(ctx(t), k.Trust, h.Addr, "other", code); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(got) != 1 {
+		t.Fatalf("OnPaired called without a port: %q", got)
 	}
 }

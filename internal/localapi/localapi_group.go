@@ -3,7 +3,9 @@ package localapi
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -110,7 +112,7 @@ func (a *API) handleJoin(w http.ResponseWriter, r *http.Request) {
 	addr := a.withPort(req.Addr)
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	host, err := peerapi.Join(ctx, a.o.Trust, addr, a.o.Name, req.Code)
+	host, err := peerapi.JoinAt(ctx, a.o.Trust, addr, a.o.Name, req.Code, a.listenPort())
 	if err != nil {
 		var pe *peerapi.Error
 		switch {
@@ -135,6 +137,49 @@ func (a *API) handleJoin(w http.ResponseWriter, r *http.Request) {
 		resp["host"] = Machine{Name: p.Name, Alias: p.Alias, Fingerprint: p.Fingerprint, Addr: p.Addr, Online: true, Member: true, LastSeen: &host.LastSeen}
 	}
 	peerapi.WriteJSON(w, http.StatusOK, resp)
+}
+
+// listenPort is this node's peer API port (0 when unknown).
+func (a *API) listenPort() int {
+	_, p, err := net.SplitHostPort(a.o.Addr)
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(p)
+	return n
+}
+
+// Joiner address verification (OnPaired): the joiner installs its membership
+// only after the host's reply, so the first tries may fail.
+var (
+	pairedProbeFor   = 15 * time.Second
+	pairedProbeEvery = 300 * time.Millisecond
+)
+
+// OnPaired is peerapi.Server.OnPaired: in the background it calls Info at
+// addr pinned to the joiner's fingerprint, retrying for a few seconds, and
+// records addr in the registry only once the joiner proves its key there.
+func (a *API) OnPaired(name, fp, addr string) {
+	a.goBG(func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, pairedProbeFor)
+		defer cancel()
+		c := peerapi.NewPinnedClient(a.o.Trust, addr, fp)
+		defer c.Close()
+		for {
+			pctx, pcancel := context.WithTimeout(ctx, probeTimeout)
+			info, err := c.Info(pctx)
+			pcancel()
+			if err == nil {
+				a.learned(name, fp, addr, info)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(pairedProbeEvery):
+			}
+		}
+	})
 }
 
 // resolvePeer finds a registered machine for a group route, answering 404

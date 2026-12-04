@@ -64,6 +64,11 @@ type Server struct {
 	// Peers, when non-nil, receives every machine admitted through pairing.
 	// Set it before serving.
 	Peers *peers.Registry
+	// OnPaired, when non-nil, is called after a machine joined through this
+	// node, with the address it says it listens on (its connection's IP and
+	// the port it sent), before the reply is sent; it must not block. The
+	// address is unproven. Set it before serving.
+	OnPaired func(name, fp, addr string)
 
 	pairMu    sync.Mutex
 	pairNames map[string]string // pairing session -> requested machine name

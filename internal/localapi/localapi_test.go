@@ -68,3 +68,28 @@ func TestOnBeacon_VerifiedBeforeRegistering(t *testing.T) {
 		t.Fatalf("non-member sighting = %+v, %v", s, ok)
 	}
 }
+
+// The address a joiner reports is recorded only after the machine there
+// proves the joiner's key.
+func TestOnPaired_VerifiedBeforeRegistering(t *testing.T) {
+	defer func(d time.Duration) { pairedProbeFor = d }(pairedProbeFor)
+	pairedProbeFor = time.Second
+	g := peertest.NewGroup(t, "rig", "work", "nas")
+	rig, work, nas := g[0], g[1], g[2]
+	a := newTestAPI(t, rig)
+	nasFP := nas.Trust.Fingerprint()
+	if err := a.o.Peers.Upsert(peers.Peer{Name: "nas", Fingerprint: nasFP}); err != nil {
+		t.Fatal(err)
+	}
+
+	a.OnPaired("nas", nasFP, work.Addr) // work cannot prove nas's key
+	a.wg.Wait()
+	if p, _ := a.o.Peers.Resolve("nas"); p.Addr != "" {
+		t.Fatalf("unproven address recorded: %+v", p)
+	}
+	a.OnPaired("nas", nasFP, nas.Addr)
+	a.wg.Wait()
+	if p, _ := a.o.Peers.Resolve("nas"); p.Addr != nas.Addr {
+		t.Fatalf("proven address not recorded: %+v", p)
+	}
+}

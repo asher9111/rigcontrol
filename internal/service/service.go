@@ -159,6 +159,7 @@ func Start(ctx context.Context, cfg config.Config) (svc *Service, err error) {
 		opts.Query = s.query
 	}
 	s.api = localapi.New(opts)
+	s.server.OnPaired = s.api.OnPaired
 
 	s.http = newPeerHTTPServer(s.server.Mux, peerapi.ServerTLSConfig(s.trust))
 	guarded := netguard.WrapListener(peerLn, extra)

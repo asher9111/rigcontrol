@@ -524,3 +524,38 @@ func auditHasAction(t *testing.T, n *testenv.Node, action string) bool {
 	}
 	return false
 }
+
+// With discovery off and no `rc add`, the host still learns where the joiner
+// listens: the joiner sends its port and the host proves the address.
+func TestCLI_HostLearnsJoinerAddress(t *testing.T) {
+	rig := testenv.StartNode(t, "rig")
+	work := testenv.StartNode(t, "work")
+	if _, errs, c := rig.RC("group", "create"); c != 0 {
+		t.Fatalf("create: %d %s", c, errs)
+	}
+	out, _, _ := rig.RC("group", "pair", "--json")
+	var pc struct {
+		Code string `json:"code"`
+	}
+	mustJSON(t, out, &pc)
+	if _, errs, c := work.RC("group", "join", rig.Addr(), pc.Code); c != 0 {
+		t.Fatalf("join: %d %s", c, errs)
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "light.fits"), []byte("x"), 0o644)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		out, errs, c := rig.RC("ls", "work:"+dir)
+		if c == 0 && strings.Contains(out, "light.fits") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("host cannot reach the joiner: %d %s %s", c, out, errs)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	out, _, _ = rig.RC("machines", "--json")
+	if !strings.Contains(out, `"addr": "`+work.Addr()+`"`) {
+		t.Fatalf("registry address: %s", out)
+	}
+}

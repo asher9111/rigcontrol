@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,9 @@ type pairStartResp struct {
 type pairFinishReq struct {
 	Session       string `json:"session"`
 	JoinerConfirm []byte `json:"joiner_confirm"`
+	// ListenPort is the joiner's peer API port (0: not given). It is only a
+	// hint: the host uses it after proving the joiner's key there.
+	ListenPort int `json:"listen_port,omitempty"`
 }
 
 type pairFinishResp struct {
@@ -261,6 +265,11 @@ func (s *Server) handlePairFinish(w http.ResponseWriter, r *http.Request) {
 		if err := s.Peers.Upsert(peers.Peer{Name: name, Fingerprint: p.FP, LastSeen: time.Now().UTC()}); err != nil {
 			pairDeny(w, r, http.StatusConflict, CodeExists, "could not register the machine: "+err.Error())
 			return
+		}
+	}
+	if s.OnPaired != nil && req.ListenPort > 0 && req.ListenPort <= 65535 {
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			s.OnPaired(name, p.FP, net.JoinHostPort(host, strconv.Itoa(req.ListenPort)))
 		}
 	}
 	WriteJSON(w, http.StatusOK, pairFinishResp{
@@ -590,6 +599,12 @@ func (pc *pairClient) post(ctx context.Context, hostFP, path string, in, out any
 // can register it. Membership is accepted only after the host has proved it
 // knows the code on connections pinned to the same host key.
 func Join(ctx context.Context, st *trust.State, addr, name, code string) (peers.Peer, error) {
+	return JoinAt(ctx, st, addr, name, code, 0)
+}
+
+// JoinAt is Join that also tells the host this machine's peer API port, so
+// the host can reach it without discovery (it verifies the address first).
+func JoinAt(ctx context.Context, st *trust.State, addr, name, code string, listenPort int) (peers.Peer, error) {
 	pc, err := dialPairing(ctx, st, addr)
 	if err != nil {
 		return peers.Peer{}, fmt.Errorf("pairing: connect to %s: %w", addr, err)
@@ -609,7 +624,7 @@ func Join(ctx context.Context, st *trust.State, addr, name, code string) (peers.
 		return peers.Peer{}, fmt.Errorf("pairing: invalid reply from host: %w", err)
 	}
 	var fin pairFinishResp
-	if err := pc.post(ctx, js.HostFP(), "/v1/pair/finish", pairFinishReq{Session: start.Session, JoinerConfirm: confirm}, &fin); err != nil {
+	if err := pc.post(ctx, js.HostFP(), "/v1/pair/finish", pairFinishReq{Session: start.Session, JoinerConfirm: confirm, ListenPort: listenPort}, &fin); err != nil {
 		return peers.Peer{}, fmt.Errorf("pairing: %w", err)
 	}
 	// Nothing the host sent is trusted until it proves it knows the code.
