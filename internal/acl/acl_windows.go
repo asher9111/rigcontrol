@@ -45,13 +45,21 @@ func SecureDataDir(dir string) error {
 // injectable, so a non-elevated test can use its own SID and ACE and not lock
 // itself out of a temp dir.
 func applyDataDirSDDL(dir, dirSDDL, cfgSDDL, owner string) error {
-	// Check the whole tree before changing anything.
-	var paths []string // every child, parents before children
-	if err := checkTree(dir, true, &paths); err != nil {
+	// Order matters, so a non-admin pre-creator cannot swap a child for a
+	// link between the check and the change: (a) the folder itself must not
+	// be a link; (b) lock the folder (owner, protected DACL) - from then on
+	// the pre-creator has no access to it; (c) only then check and reset the
+	// children. A link found in (c) is an error and the folder stays locked,
+	// the safe state.
+	if err := checkNode(dir, true); err != nil {
 		return err
 	}
 	if err := setSecurity(dir, dirSDDL, owner); err != nil {
 		return fmt.Errorf("secure %s: %w", dir, err)
+	}
+	var paths []string // every child, parents before children
+	if err := checkTree(dir, true, &paths); err != nil {
+		return err
 	}
 	for _, p := range paths {
 		if err := setSecurity(p, "", owner); err != nil {
@@ -73,9 +81,9 @@ func applyDataDirSDDL(dir, dirSDDL, cfgSDDL, owner string) error {
 	return nil
 }
 
-// checkTree refuses reparse points and multiply-linked files under (and
-// including) path, without following any link, and collects the children.
-func checkTree(path string, isRoot bool, out *[]string) error {
+// checkNode refuses a link, a multiply-linked file, or (for the root) a
+// non-directory.
+func checkNode(path string, isRoot bool) error {
 	attrs, links, err := inspect(path)
 	if err != nil {
 		return fmt.Errorf("secure %s: %w", path, err)
@@ -90,6 +98,17 @@ func checkTree(path string, isRoot bool, out *[]string) error {
 	if !isDir && links > 1 {
 		return fmt.Errorf("secure %s: refusing a file with %d hard links", path, links)
 	}
+	return nil
+}
+
+// checkTree runs checkNode on path and everything under it, without following
+// any link, and collects the children.
+func checkTree(path string, isRoot bool, out *[]string) error {
+	if err := checkNode(path, isRoot); err != nil {
+		return err
+	}
+	attrs, _, _ := inspect(path)
+	isDir := attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0
 	if !isRoot {
 		*out = append(*out, path)
 	}

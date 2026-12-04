@@ -300,7 +300,17 @@ func TestSecureDataDir_RefusesLinks(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Errorf("victim DACL changed: %+v -> %+v", before, after)
 	}
-	if o := ownerOf(t, d2); o != me {
-		t.Errorf("owner changed on refused tree: %s", o)
+	// A refused tree (junction or hard link below the folder) ends up with
+	// the folder already locked: protected DACL of exactly the SDDL's ACEs.
+	want, _ := aces(t, mustSD(t, DataDirSDDL+"(A;OICI;FA;;;"+me+")"))
+	for _, d := range []string{d2, d3} {
+		got, prot := aces(t, readSD(t, d))
+		if !prot || !reflect.DeepEqual(sorted(got), sorted(want)) {
+			t.Errorf("%s not locked after refusal: protected=%v aces=%+v", d, prot, got)
+		}
+	}
+	// The refused root (a junction) was not touched at all.
+	if got, _ := aces(t, readSD(t, victim)); !reflect.DeepEqual(before, got) {
+		t.Errorf("victim changed")
 	}
 }
