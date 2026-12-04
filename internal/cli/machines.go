@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,6 +26,7 @@ type machineWire struct {
 	LastSeen    *time.Time `json:"last_seen"`
 	Member      bool       `json:"member"`
 	Self        bool       `json:"self"`
+	Addrs       []string   `json:"addrs"` // this PC only
 }
 
 // machineRow is the JSON shape printed by `rc machines` and `rc add`.
@@ -86,7 +88,11 @@ func newMachinesCmd(opts *Options) *cobra.Command {
 				if m.LastSeen != nil {
 					seen = localTime(*m.LastSeen)
 				}
-				rows = append(rows, []string{m.Name, dash(m.Alias), machineStatus(m), dash(m.Addr), dash(m.Version), seen})
+				addr := m.Addr
+				if len(m.Addrs) > 0 {
+					addr = strings.Join(m.Addrs, ", ")
+				}
+				rows = append(rows, []string{m.Name, dash(m.Alias), machineStatus(m), dash(addr), dash(m.Version), seen})
 			}
 			printTable(out, []string{"NAME", "ALIAS", "STATUS", "ADDRESS", "VERSION", "LAST SEEN"}, rows)
 			return nil

@@ -41,6 +41,7 @@ type Machine struct {
 	LastSeen    *time.Time `json:"last_seen"`
 	Member      bool       `json:"member"`
 	Self        bool       `json:"self"`
+	Addrs       []string   `json:"addrs,omitempty"` // this node only: all its LAN addresses
 }
 
 // sighting is a discovery beacon. addr is the unauthenticated source address
@@ -191,8 +192,9 @@ func (a *API) handleMachines(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 
 	now := time.Now().UTC()
+	selfAddr, selfAddrs := a.selfAddrs()
 	out := []Machine{{
-		Name: a.o.Name, Fingerprint: selfFP, Addr: a.o.Addr, Online: true,
+		Name: a.o.Name, Fingerprint: selfFP, Addr: selfAddr, Addrs: selfAddrs, Online: true,
 		Version: a.o.Server.Self.Version, LastSeen: &now, Member: inGroup, Self: true,
 	}}
 	var cands []*candidate

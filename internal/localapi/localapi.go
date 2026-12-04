@@ -44,7 +44,10 @@ type Options struct {
 	Server *peerapi.Server // this node's peer API, served in-process for /m/<Name>
 	Pool   *Pool           // per-machine clients
 	Audit  *audit.Log      // records /local/* changes (nil: none)
-	Addr   string          // this node's peer API address, as reported
+	Addr   string          // this node's peer API listen address
+	// Addrs, when non-nil, returns the addresses other PCs reach this node
+	// at (host:port); /local/self reports them instead of a wildcard Addr.
+	Addrs func() []string
 	// DefaultPort is used for addresses given without a port.
 	DefaultPort int
 	// Query, when non-nil, runs an active discovery query for /local/machines.
@@ -190,8 +193,25 @@ type groupStatus struct {
 
 type selfResp struct {
 	peerapi.Info
-	Addr  string      `json:"addr"`
+	Addr  string      `json:"addr"`  // the first of Addrs, else the listen address
+	Addrs []string    `json:"addrs"` // where other PCs can reach this node
 	Group groupStatus `json:"group"`
+}
+
+// selfAddrs returns where other PCs can reach this node, best first, and the
+// single address to show when one is wanted.
+func (a *API) selfAddrs() (string, []string) {
+	var addrs []string
+	if a.o.Addrs != nil {
+		addrs = a.o.Addrs()
+	}
+	if addrs == nil {
+		addrs = []string{}
+	}
+	if len(addrs) > 0 {
+		return addrs[0], addrs
+	}
+	return a.o.Addr, addrs
 }
 
 func (a *API) self() selfResp {
@@ -201,7 +221,8 @@ func (a *API) self() selfResp {
 	if ca := st.CACert(); ca != nil {
 		g.Name = ca.Subject.CommonName
 	}
-	return selfResp{Info: a.selfInfo(), Addr: a.o.Addr, Group: g}
+	addr, addrs := a.selfAddrs()
+	return selfResp{Info: a.selfInfo(), Addr: addr, Addrs: addrs, Group: g}
 }
 
 func (a *API) handleSelf(w http.ResponseWriter, r *http.Request) {

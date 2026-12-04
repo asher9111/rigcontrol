@@ -85,6 +85,9 @@ func TestCLI_GroupStatusPairAndJoinGuards(t *testing.T) {
 	if !regexp.MustCompile(`[A-Z2-9]{4}-[A-Z2-9]{4}`).MatchString(out) || !strings.Contains(out, "expires") {
 		t.Fatalf("pair output: %q", out)
 	}
+	if !strings.Contains(out, "rc group join "+rig.Addr()+" ") {
+		t.Fatalf("pair output has no join command for %s: %q", rig.Addr(), out)
+	}
 	out, _, _ = rig.RC("group", "pair", "--json")
 	var pc struct {
 		Code    string    `json:"code"`

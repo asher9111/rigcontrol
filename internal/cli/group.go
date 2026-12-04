@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ type selfWire struct {
 	Fingerprint string    `json:"fingerprint"`
 	Version     string    `json:"version"`
 	Addr        string    `json:"addr"`
+	Addrs       []string  `json:"addrs"`
 	Group       groupInfo `json:"group"`
 }
 
@@ -121,9 +123,10 @@ func newGroupCmd(opts *Options) *cobra.Command {
 			}
 			fmt.Fprintf(out, "pairing code: %s\nexpires at %s (3 attempts)\n", groupedCode(res.Code), localTime(res.Expires))
 			var s selfWire
-			if n.local(cmd.Context(), http.MethodGet, "/local/self", nil, &s) == nil && s.Addr != "" {
-				fmt.Fprintf(out, "on the other PC run: rc group join %s %s\n", s.Addr, groupedCode(res.Code))
+			if n.local(cmd.Context(), http.MethodGet, "/local/self", nil, &s) != nil {
+				return nil
 			}
+			io.WriteString(out, joinHints(s.Addrs, groupedCode(res.Code)))
 			return nil
 		}),
 	}
@@ -226,10 +229,14 @@ func newGroupCmd(opts *Options) *cobra.Command {
 			out := cmd.OutOrStdout()
 			if opts.JSON {
 				return printJSON(out, map[string]any{
-					"machine": s.Name, "fingerprint": s.Fingerprint, "version": s.Version, "addr": s.Addr, "group": s.Group,
+					"machine": s.Name, "fingerprint": s.Fingerprint, "version": s.Version, "addr": s.Addr, "addrs": s.Addrs, "group": s.Group,
 				})
 			}
-			fmt.Fprintf(out, "machine:     %s\nfingerprint: %s\naddress:     %s\n", s.Name, s.Fingerprint, dash(s.Addr))
+			addrs := strings.Join(s.Addrs, ", ")
+			if addrs == "" {
+				addrs = s.Addr
+			}
+			fmt.Fprintf(out, "machine:     %s\nfingerprint: %s\naddress:     %s\n", s.Name, s.Fingerprint, dash(addrs))
 			switch {
 			case !s.Group.Member:
 				fmt.Fprintln(out, "group:       none (create one with `rc group create` or join with `rc group join`)")
@@ -245,4 +252,22 @@ func newGroupCmd(opts *Options) *cobra.Command {
 
 	cmd.AddCommand(create, pair, join, promote, revoke, rekey, status)
 	return cmd
+}
+
+// joinHints tells the user what to run on the other PC: one join command per
+// address this PC can be reached at.
+func joinHints(addrs []string, code string) string {
+	var b strings.Builder
+	switch len(addrs) {
+	case 0:
+		fmt.Fprintf(&b, "on the other PC run: rc group join <this PC's IP address> %s\n", code)
+	case 1:
+		fmt.Fprintf(&b, "on the other PC run: rc group join %s %s\n", addrs[0], code)
+	default:
+		b.WriteString("on the other PC run one of these (use the address on the network you share):\n")
+		for _, a := range addrs {
+			fmt.Fprintf(&b, "  rc group join %s %s\n", a, code)
+		}
+	}
+	return b.String()
 }

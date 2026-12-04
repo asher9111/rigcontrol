@@ -152,7 +152,7 @@ func Start(ctx context.Context, cfg config.Config) (svc *Service, err error) {
 
 	opts := localapi.Options{
 		Name: s.name, Trust: s.trust, Peers: s.peers, Server: s.server, Pool: s.pool,
-		Audit: s.audit, Addr: s.addr, DefaultPort: defaultPort(cfg.Port),
+		Audit: s.audit, Addr: s.addr, Addrs: s.lanAddrs, DefaultPort: defaultPort(cfg.Port),
 		OnTrustChange: s.trustChanged,
 	}
 	if cfg.DiscoveryPort != 0 {
@@ -384,6 +384,22 @@ func parseCIDRs(cs []string) ([]*net.IPNet, error) {
 		out = append(out, n)
 	}
 	return out, nil
+}
+
+// lanAddrs is where other PCs reach this node: its listen address when it
+// listens on one, else the LAN addresses of this PC's interfaces (looked up
+// on each call, so a new DHCP lease shows).
+func (s *Service) lanAddrs() []string {
+	return reachableAddrs(s.cfg.ListenHost, s.addr, func() []string { return netguard.LANAddrs(s.port, s.extra) })
+}
+
+// reachableAddrs is listenAddr when the node listens on a specific host, else
+// what lan (the interfaces' LAN addresses) returns.
+func reachableAddrs(listenHost, listenAddr string, lan func() []string) []string {
+	if ip := net.ParseIP(listenHost); listenHost != "" && (ip == nil || !ip.IsUnspecified()) {
+		return []string{listenAddr}
+	}
+	return lan()
 }
 
 // selfHost is the host this node dials itself on.
