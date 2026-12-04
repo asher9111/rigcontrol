@@ -3,8 +3,10 @@ package winsvc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -158,7 +160,7 @@ func newTestSupervisor(t *testing.T, f *fakeProcs, clk *fakeClock) (*Supervisor,
 	s := NewSupervisor(f.spawn, testExe)
 	s.kill = f.kill
 	s.wait = f.wait
-	s.activeSession = f.activeSession
+	s.ActiveSession = f.activeSession
 	s.now = clk.now
 	s.after = clk.after
 	s.selfPID = 4242
@@ -220,9 +222,15 @@ func TestSupervisor_RespawnsOnSessionChange(t *testing.T) {
 		t.Fatalf("Dial went to %+v", d)
 	}
 
+	// While the console already shows another session, Dial refuses: input
+	// must not land on the previous session's agent.
+	f.setActive(2, true)
+	if _, err := s.Dial(context.Background()); err == nil {
+		t.Fatal("Dial reached the previous session's agent")
+	}
+
 	// A user logs on in a new session: the old agent is killed by PID and a
 	// new one starts for the new console session. OnSession never blocks.
-	f.setActive(2, true)
 	onSessionQuick(t, s, wtsSessionLogon, 2)
 	second := recv(t, f.spawned, "spawn after logon")
 	if !reflect.DeepEqual(second.args, agentArgs("2")) || second.session != 2 {
@@ -263,7 +271,18 @@ func TestSupervisor_RespawnsOnSessionChange(t *testing.T) {
 		t.Fatalf("20 events caused %d extra restarts, want them coalesced", n)
 	}
 
-	// Logoff also restarts the agent; Stop kills the current one.
+	// Logon and logoff of a session that is not on the console (a remote
+	// session) leave the agent alone.
+	killedBefore := len(f.killedPIDs())
+	onSessionQuick(t, s, wtsSessionLogon, 7)
+	onSessionQuick(t, s, wtsSessionLogoff, 7)
+	noRecv(t, f.spawned, "spawn after another session's logon/logoff")
+	if k := f.killedPIDs(); len(k) != killedBefore {
+		t.Fatalf("agent killed for another session's logon/logoff: %v", k)
+	}
+
+	// Logoff of the console session restarts the agent; Stop kills the
+	// current one.
 	onSessionQuick(t, s, wtsSessionLogoff, 3)
 	if c := recv(t, f.spawned, "spawn after logoff"); !reflect.DeepEqual(c.args, agentArgs("3")) {
 		t.Fatalf("spawn after logoff %q", c.args)
@@ -393,5 +412,38 @@ func TestSupervisor_BackoffOnCrash(t *testing.T) {
 	// Crashed agents are never killed (their PID may already be reused).
 	if k := f.killedPIDs(); len(k) != 0 {
 		t.Fatalf("killed %v", k)
+	}
+}
+
+// An agent the supervisor cannot watch is killed and restarted, and the
+// reason is logged.
+func TestSupervisor_LogsWatchError(t *testing.T) {
+	f, clk := newFakeProcs(1), newFakeClock()
+	s, _ := newTestSupervisor(t, f, clk)
+	var mu sync.Mutex
+	var logs []string
+	s.logf = func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	s.wait = func(ctx context.Context, pid int) error {
+		if pid == 100 {
+			return errors.New("OpenProcess: access denied")
+		}
+		return f.wait(ctx, pid)
+	}
+	s.Start(context.Background())
+	recv(t, f.spawned, "initial spawn")
+	if w := recv(t, clk.waits, "restart wait"); w.d != time.Second {
+		t.Fatalf("restart after %s, want 1s", w.d)
+	}
+	if k := f.killedPIDs(); !reflect.DeepEqual(k, []int{100}) {
+		t.Fatalf("killed %v, want the unwatched agent [100]", k)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(strings.Join(logs, "|"), "access denied") {
+		t.Fatalf("watch error not logged: %q", logs)
 	}
 }

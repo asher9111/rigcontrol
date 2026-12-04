@@ -14,8 +14,8 @@ import (
 	"rigcontrol/internal/session"
 )
 
-// Session change events (WTS_*) after which the console shows another
-// session, or the same session with another desktop: the agent is restarted.
+// Session change events (WTS_*) after which the console may show another
+// session, or the same session with another desktop.
 const (
 	wtsConsoleConnect = 0x1
 	wtsSessionLogon   = 0x5
@@ -29,9 +29,12 @@ const (
 	healthyRun = time.Minute
 	// How long a restart waits for a killed agent to exit (and free its pipe).
 	killWait = 5 * time.Second
+	// Queued session events beyond this collapse into one console connect,
+	// which restarts the agent anyway.
+	maxPending = 32
 )
 
-// errNoAgent is what Dial returns while no agent is running.
+// errNoAgent is what Dial returns while no agent serves the console.
 var errNoAgent = errors.New("the desktop helper is not running")
 
 // AgentPipe is the pipe of the agent serving console session id.
@@ -43,26 +46,32 @@ func AgentPipe(id uint32) string {
 // console session: it starts it, restarts it with backoff when it exits and
 // moves it when the console switches sessions.
 type Supervisor struct {
+	// ActiveSession reports the console session (session.ActiveSession by
+	// default). Set it before Start.
+	ActiveSession func() (uint32, bool)
+
 	spawn func(exe string, args []string) (pid int, session uint32, err error)
 	exe   string
 
 	// Injectable for tests; nothing in tests touches real processes.
-	kill          func(pid int) error
-	wait          func(ctx context.Context, pid int) error // until pid exits
-	dial          func(ctx context.Context, pipe string, pid int) (net.Conn, error)
-	activeSession func() (uint32, bool)
-	now           func() time.Time
-	after         func(time.Duration) <-chan time.Time
-	logf          func(format string, args ...any)
-	selfPID       int
+	kill    func(pid int) error
+	wait    func(ctx context.Context, pid int) error // until pid exits
+	dial    func(ctx context.Context, pipe string, pid int) (net.Conn, error)
+	now     func() time.Time
+	after   func(time.Duration) <-chan time.Time
+	logf    func(format string, args ...any)
+	selfPID int
 
-	kick chan struct{} // a session change is pending (capacity 1: coalesces)
+	kick chan struct{} // session events are pending (capacity 1: coalesces)
 
-	mu     sync.Mutex
-	cur    *agentProc // nil while no agent runs
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu      sync.Mutex
+	pending []sessionEvent // events the loop has not looked at yet
+	cur     *agentProc     // nil while no agent runs
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
+
+type sessionEvent struct{ event, id uint32 }
 
 type agentProc struct {
 	pid     int
@@ -76,12 +85,12 @@ type agentProc struct {
 // (session.SpawnAgent in the service). Start runs it.
 func NewSupervisor(spawn func(exe string, args []string) (pid int, session uint32, err error), exe string) *Supervisor {
 	return &Supervisor{
+		ActiveSession: session.ActiveSession,
 		spawn:         spawn,
 		exe:           exe,
 		kill:          killPID,
 		wait:          WaitProcess,
 		dial:          dialAgent,
-		activeSession: session.ActiveSession,
 		now:           time.Now,
 		after:         time.After,
 		logf:          log.Printf,
@@ -117,19 +126,56 @@ func (s *Supervisor) Stop() {
 }
 
 // OnSession receives the SCM's session change events. It never blocks: the
-// SCM calls it from its request loop, and the restart happens on the
-// supervisor's own goroutine.
-func (s *Supervisor) OnSession(event, _ uint32) {
+// SCM calls it from its request loop, and whether to restart is decided on
+// the supervisor's own goroutine.
+func (s *Supervisor) OnSession(event, id uint32) {
 	switch event {
 	case wtsConsoleConnect, wtsSessionLogon, wtsSessionLogoff:
-		select {
-		case s.kick <- struct{}{}:
-		default: // a restart is already pending
-		}
+	default:
+		return
+	}
+	s.mu.Lock()
+	if len(s.pending) < maxPending {
+		s.pending = append(s.pending, sessionEvent{event, id})
+	} else {
+		s.pending[maxPending-1] = sessionEvent{wtsConsoleConnect, id}
+	}
+	s.mu.Unlock()
+	select {
+	case s.kick <- struct{}{}:
+	default: // the loop has not looked at the previous kick yet
 	}
 }
 
-// Dial connects to the running agent's pipe.
+// takePending returns and clears the queued session events.
+func (s *Supervisor) takePending() []sessionEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.pending
+	s.pending = nil
+	return p
+}
+
+// needsRestart reports whether events mean agent a no longer serves the
+// console: the console shows another session than a's, a session connected
+// to the console, or the console session itself logged on or off. A logon
+// or logoff elsewhere (e.g. a remote session) leaves a alone.
+func (s *Supervisor) needsRestart(a *agentProc, events []sessionEvent) bool {
+	active, ok := s.ActiveSession()
+	if !ok || active != a.session {
+		return true
+	}
+	for _, e := range events {
+		if e.event == wtsConsoleConnect || e.id == active {
+			return true
+		}
+	}
+	return false
+}
+
+// Dial connects to the running agent's pipe. While the console shows another
+// session than the agent's (a switch in progress) it refuses, so input never
+// lands on the previous session.
 func (s *Supervisor) Dial(ctx context.Context) (net.Conn, error) {
 	s.mu.Lock()
 	a := s.cur
@@ -137,8 +183,20 @@ func (s *Supervisor) Dial(ctx context.Context) (net.Conn, error) {
 	if a == nil {
 		return nil, errNoAgent
 	}
+	if active, ok := s.ActiveSession(); !ok || active != a.session {
+		return nil, errNoAgent
+	}
 	return s.dial(ctx, a.pipe, a.pid)
 }
+
+// Why watch stopped waiting on an agent.
+type outcome int
+
+const (
+	cancelled outcome = iota // ctx done; the agent was killed
+	exited                   // the agent exited by itself
+	switched                 // the console moved; the agent was killed
+)
 
 func (s *Supervisor) run(ctx context.Context, done chan struct{}) {
 	defer close(done)
@@ -151,6 +209,7 @@ func (s *Supervisor) run(ctx context.Context, done chan struct{}) {
 			case <-ctx.Done():
 				return
 			case <-s.kick: // the console moved: try now
+				s.takePending()
 				backoff = minBackoff
 			case <-s.after(delay):
 			}
@@ -170,21 +229,38 @@ func (s *Supervisor) run(ctx context.Context, done chan struct{}) {
 		}
 		lastErr = ""
 		s.logf("rc: desktop helper started in session %d (pid %d)", a.session, a.pid)
-		select {
-		case <-ctx.Done():
-			s.stopAgent(a)
+		switch s.watch(ctx, a) {
+		case cancelled:
 			return
-		case <-s.kick:
-			s.logf("rc: console session changed; restarting the desktop helper")
-			s.stopAgent(a)
+		case switched:
 			delay, backoff = 0, minBackoff
-		case <-a.exited:
-			s.forget(a)
+		case exited:
 			if s.now().Sub(started) >= healthyRun {
 				backoff = minBackoff
 			}
 			s.logf("rc: desktop helper (pid %d) exited; restarting in %s", a.pid, backoff)
 			delay, backoff = backoff, nextBackoff(backoff)
+		}
+	}
+}
+
+// watch waits while agent a serves the console.
+func (s *Supervisor) watch(ctx context.Context, a *agentProc) outcome {
+	for {
+		select {
+		case <-ctx.Done():
+			s.stopAgent(a)
+			return cancelled
+		case <-s.kick:
+			if !s.needsRestart(a, s.takePending()) {
+				continue
+			}
+			s.logf("rc: console session changed; restarting the desktop helper")
+			s.stopAgent(a)
+			return switched
+		case <-a.exited:
+			s.forget(a)
+			return exited
 		}
 	}
 }
@@ -195,7 +271,7 @@ func nextBackoff(d time.Duration) time.Duration {
 
 // start spawns the agent for the active console session and watches it.
 func (s *Supervisor) start() (*agentProc, error) {
-	id, ok := s.activeSession()
+	id, ok := s.ActiveSession()
 	if !ok {
 		return nil, errors.New("no session is attached to the console")
 	}
@@ -214,7 +290,11 @@ func (s *Supervisor) start() (*agentProc, error) {
 	wctx, unwatch := context.WithCancel(context.Background())
 	a := &agentProc{pid: pid, session: id, pipe: pipe, exited: make(chan struct{}), unwatch: unwatch}
 	go func() {
-		_ = s.wait(wctx, pid)
+		if err := s.wait(wctx, pid); err != nil && wctx.Err() == nil {
+			// Unwatched, it would hold its pipe and block its successor.
+			s.logf("rc: desktop helper (pid %d): cannot watch it, restarting: %v", pid, err)
+			_ = s.kill(pid)
+		}
 		close(a.exited)
 	}()
 	s.mu.Lock()

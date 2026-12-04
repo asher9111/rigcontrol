@@ -114,7 +114,7 @@ func TestServiceRun_UnderSCMLogsToFile(t *testing.T) {
 		case c := <-spawns:
 			exe, _ := os.Executable()
 			if c.exe != exe || len(c.args) != 5 || c.args[0] != "agent" || c.args[1] != "--pipe" ||
-				!strings.HasPrefix(c.args[2], `\\.\pipe\rigcontrol-agent-`) || c.args[3] != "--parent" || c.args[4] != strconv.Itoa(os.Getpid()) {
+				c.args[2] != `\\.\pipe\rigcontrol-agent-1` || c.args[3] != "--parent" || c.args[4] != strconv.Itoa(os.Getpid()) {
 				t.Errorf("agent spawned as %q %q", c.exe, c.args)
 			}
 		case <-time.After(5 * time.Second):

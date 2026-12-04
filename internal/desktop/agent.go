@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -164,6 +166,36 @@ func (e *noHelperError) Error() string        { return "the desktop helper isn't
 func (e *noHelperError) Unwrap() error        { return e.cause }
 func (e *noHelperError) Is(target error) bool { return target == ErrNoDesktop }
 
+// lostError is a connection that broke in the middle of a call: the agent
+// was killed or exited (typically a console session switch).
+type lostError struct{ cause error }
+
+func (e *lostError) Error() string {
+	return "the desktop helper went away (the console session may have changed)"
+}
+func (e *lostError) Unwrap() error        { return e.cause }
+func (e *lostError) Is(target error) bool { return target == ErrNoDesktop }
+
+// connLost reports whether err means the agent's end of the connection
+// closed: EOF, reset, or a broken Windows pipe.
+func connLost(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	// ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED.
+	var errno syscall.Errno
+	return runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == 109 || errno == 232 || errno == 233)
+}
+
+// transportError wraps a failure while talking to the agent.
+func transportError(what string, err error) error {
+	if connLost(err) {
+		return &lostError{err}
+	}
+	return fmt.Errorf("desktop helper: %s%w", what, err)
+}
+
 // agentError is an error answered by the agent.
 type agentError struct {
 	msg      string
@@ -196,7 +228,7 @@ func (c *AgentClient) call(ctx context.Context, method, path string, body []byte
 		if errors.As(err, &nh) {
 			return nil, nil, nh
 		}
-		return nil, nil, fmt.Errorf("desktop helper: %w", err)
+		return nil, nil, transportError("", err)
 	}
 	if resp.StatusCode/100 != 2 {
 		defer cancel()
@@ -228,7 +260,7 @@ func (c *AgentClient) Monitors(ctx context.Context) ([]Monitor, error) {
 	defer done()
 	var mons []Monitor
 	if err := json.NewDecoder(resp.Body).Decode(&mons); err != nil {
-		return nil, fmt.Errorf("desktop helper: monitors: %w", err)
+		return nil, transportError("monitors: ", err)
 	}
 	return mons, nil
 }
@@ -246,7 +278,7 @@ func (c *AgentClient) Screenshot(ctx context.Context, monitor int) ([]byte, Rect
 	}
 	png, err := readBounded(resp.Body, resp.ContentLength, agentScreenshotMax)
 	if err != nil {
-		return nil, Rect{}, fmt.Errorf("desktop helper: screenshot: %w", err)
+		return nil, Rect{}, transportError("screenshot: ", err)
 	}
 	return png, rect, nil
 }

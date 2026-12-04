@@ -26,16 +26,18 @@ func SetFollowHook(f func(cancel context.CancelFunc)) func() {
 }
 
 // FakeSCM makes `service run` believe it runs under the SCM and replaces
-// winsvc.Run with run. The desktop helper is never really spawned: spawning
-// fails unless FakeAgentSpawn installs a fake. It returns a restore func.
+// winsvc.Run with run. The desktop helper is never really spawned (spawning
+// fails unless FakeAgentSpawn installs a fake) and the console session is
+// always 1. It returns a restore func.
 func FakeSCM(run func(name string, start func(context.Context) (func() error, error), onSession func(uint32, uint32)) error) func() {
-	oi, or, osp := isService, runSCM, spawnAgent
+	oi, or, osp, oas := isService, runSCM, spawnAgent, agentSession
 	isService = func() bool { return true }
 	runSCM = run
 	spawnAgent = func(string, []string) (int, uint32, error) {
 		return 0, 0, errors.New("tests never spawn the desktop helper")
 	}
-	return func() { isService, runSCM, spawnAgent = oi, or, osp }
+	agentSession = func() (uint32, bool) { return 1, true } // console session 1, whatever the test PC has
+	return func() { isService, runSCM, spawnAgent, agentSession = oi, or, osp, oas }
 }
 
 // FakeAgentSpawn replaces session.SpawnAgent in service mode. It returns a
@@ -44,6 +46,14 @@ func FakeAgentSpawn(spawn func(exe string, args []string) (int, uint32, error)) 
 	old := spawnAgent
 	spawnAgent = spawn
 	return func() { spawnAgent = old }
+}
+
+// FakeParentWait replaces winsvc.WaitProcess for the agent's parent watch.
+// It returns a restore func.
+func FakeParentWait(wait func(ctx context.Context, pid int) error) func() {
+	old := waitParent
+	waitParent = wait
+	return func() { waitParent = old }
 }
 
 // FakeAgent makes `rc agent` listen with listen instead of the SYSTEM-only

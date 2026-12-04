@@ -30,6 +30,8 @@ var (
 	isService    = winsvc.IsService
 	runSCM       = winsvc.Run
 	spawnAgent   = session.SpawnAgent
+	agentSession = session.ActiveSession
+	waitParent   = winsvc.WaitProcess
 	listenAgent  = winsvc.ListenAgentPipe
 	agentDesktop = desktop.NewLocal
 )
@@ -93,8 +95,9 @@ func newAgentCmd(_ *Options) *cobra.Command {
 }
 
 // runAgent serves the console desktop on pipe until ctx is done or the
-// parent process (the service) exits. It has no idle exit: it stays up for
-// as long as the service runs, so desktop calls never hit a restart gap.
+// parent process (the service) exits or cannot be watched. It has no idle
+// exit: it stays up as long as the service runs, so desktop calls never hit
+// a restart gap.
 func runAgent(ctx context.Context, pipe string, parent int) error {
 	ln, err := listenAgent(pipe)
 	if err != nil {
@@ -104,9 +107,10 @@ func runAgent(ctx context.Context, pipe string, parent int) error {
 	defer cancel()
 	if parent > 0 {
 		go func() {
-			if winsvc.WaitProcess(ctx, parent) == nil {
-				cancel()
-			}
+			// Fails closed: if the parent cannot be watched, the agent
+			// exits rather than outlive the service.
+			_ = waitParent(ctx, parent)
+			cancel()
 		}()
 	}
 	return desktop.ServeAgent(ctx, ln, agentDesktop())
@@ -205,6 +209,7 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 	// The supervisor keeps `rc agent` running in the console session; the
 	// SCM's session events move it along.
 	sup := winsvc.NewSupervisor(spawnAgent, exe)
+	sup.ActiveSession = agentSession
 	start := func(ctx context.Context) (func() error, error) {
 		sup.Start(ctx)
 		svc, err := service.Start(ctx, cfg, serviceOptions(sup)...)

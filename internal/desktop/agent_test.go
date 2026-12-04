@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"reflect"
@@ -60,6 +61,14 @@ func (f *fakeDesktop) Input(_ context.Context, ev InputEvent) error {
 	}
 	f.inputs = append(f.inputs, ev)
 	return nil
+}
+
+// got returns the last captured monitor and the input events, read under
+// the lock (the agent's handlers write them on their own goroutines).
+func (f *fakeDesktop) got() (monitor int, inputs []InputEvent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gotMonitor, append([]InputEvent(nil), f.inputs...)
 }
 
 func (f *fakeDesktop) setErr(err error) {
@@ -136,8 +145,8 @@ func TestAgent_RoundTripOverPipe(t *testing.T) {
 		if !bytes.Equal(got, png) || rect != fake.rect {
 			t.Fatalf("Screenshot(%d) = %d bytes %+v, want %d bytes %+v", m, len(got), rect, len(png), fake.rect)
 		}
-		if fake.gotMonitor != m {
-			t.Fatalf("agent captured monitor %d, want %d", fake.gotMonitor, m)
+		if got, _ := fake.got(); got != m {
+			t.Fatalf("agent captured monitor %d, want %d", got, m)
 		}
 	}
 
@@ -149,8 +158,8 @@ func TestAgent_RoundTripOverPipe(t *testing.T) {
 	if err := c.Input(ctx, click); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(fake.inputs, []InputEvent{ev, click}) {
-		t.Fatalf("inputs = %+v", fake.inputs)
+	if _, inputs := fake.got(); !reflect.DeepEqual(inputs, []InputEvent{ev, click}) {
+		t.Fatalf("inputs = %+v", inputs)
 	}
 
 	// no_desktop crosses the pipe and maps back to ErrNoDesktop.
@@ -185,8 +194,8 @@ func TestAgent_RejectsBadRequests(t *testing.T) {
 	if err := c.Input(ctx, big); err == nil || errors.Is(err, ErrNoDesktop) {
 		t.Fatalf("oversized Input err = %v, want a bad request", err)
 	}
-	if len(fake.inputs) != 0 {
-		t.Fatalf("oversized input reached the desktop: %d events", len(fake.inputs))
+	if _, inputs := fake.got(); len(inputs) != 0 {
+		t.Fatalf("oversized input reached the desktop: %d events", len(inputs))
 	}
 }
 
@@ -204,6 +213,48 @@ func TestAgent_DialFailureIsNoDesktop(t *testing.T) {
 	}
 	if err := c.Input(ctx, InputEvent{Kind: "move"}); !errors.Is(err, ErrNoDesktop) {
 		t.Fatalf("Input err = %v", err)
+	}
+}
+
+// A connection that breaks in the middle of a call (the agent was killed for
+// a session switch) is ErrNoDesktop, before or during the response body.
+func TestAgent_ConnectionLostIsNoDesktop(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string // written after the request is read, then the pipe closes
+	}{
+		{"no response", ""},
+		{"truncated body", "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-RC-Rect: 0,0,1,1\r\nContent-Length: 1000\r\n\r\n0123456789"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, name := testPipe(t)
+			defer ln.Close()
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					buf := make([]byte, 4096)
+					_, _ = c.Read(buf)
+					_, _ = io.WriteString(c, tc.reply)
+					c.Close()
+				}
+			}()
+			c := NewAgentClient(pipeDialer(name))
+			ctx := context.Background()
+			if _, _, err := c.Screenshot(ctx, -1); !errors.Is(err, ErrNoDesktop) {
+				t.Fatalf("Screenshot err = %v, want ErrNoDesktop", err)
+			}
+			if tc.reply == "" {
+				if _, err := c.Monitors(ctx); !errors.Is(err, ErrNoDesktop) {
+					t.Fatalf("Monitors err = %v, want ErrNoDesktop", err)
+				}
+				if err := c.Input(ctx, InputEvent{Kind: "move"}); !errors.Is(err, ErrNoDesktop) {
+					t.Fatalf("Input err = %v, want ErrNoDesktop", err)
+				}
+			}
+		})
 	}
 }
 

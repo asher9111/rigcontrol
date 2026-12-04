@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"strconv"
@@ -84,6 +85,27 @@ func TestAgentCmd_ExitsWithoutParent(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("agent kept running without its parent")
+	}
+}
+
+// If the parent cannot be watched the agent exits rather than outlive the
+// service (fail closed).
+func TestAgentCmd_ExitsWhenParentWatchFails(t *testing.T) {
+	fakeAgentPipe(t, &fakeDesk{})
+	t.Cleanup(cli.FakeParentWait(func(context.Context, int) error {
+		return errors.New("OpenProcess: access denied")
+	}))
+	root := cli.NewRoot(&bytes.Buffer{}, &bytes.Buffer{})
+	root.SetArgs([]string{"agent", "--pipe", testenv.UniquePipe(), "--parent", strconv.Itoa(os.Getpid())})
+	done := make(chan error, 1)
+	go func() { done <- root.Execute() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent kept running although its parent could not be watched")
 	}
 }
 
