@@ -3,7 +3,9 @@ package peerapi
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net/http"
+	"os/exec"
 
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/session"
@@ -41,6 +43,8 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusOK, map[string]int{"pid": pid})
 	case errors.Is(err, session.ErrNoUserSession):
 		WriteError(w, http.StatusConflict, CodeNoUserSession, err.Error())
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, fs.ErrNotExist):
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 	case errors.Is(err, session.ErrNotService), errors.Is(err, desktop.ErrUnsupported):
 		WriteError(w, http.StatusServiceUnavailable, CodeUnavailable, err.Error())
 	default:

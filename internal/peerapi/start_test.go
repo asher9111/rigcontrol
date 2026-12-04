@@ -73,8 +73,9 @@ func TestStart_ForegroundStartsDetached(t *testing.T) {
 		t.Fatalf("pid=%d err=%v", pid, err)
 	}
 	_, err = g[0].Client(g[1]).Start(context.Background(), []string{"definitely-not-a-program-xyz"}, "")
-	if err == nil {
-		t.Error("starting a missing program succeeded")
+	var pe *peerapi.Error
+	if !errors.As(err, &pe) || pe.Status != http.StatusBadRequest || pe.Code != "bad_request" {
+		t.Errorf("missing program: %v", err)
 	}
 }
 

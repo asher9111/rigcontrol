@@ -22,6 +22,8 @@ type fakeLauncher struct {
 	mu       sync.Mutex
 	events   []string
 	startErr error
+	waitErr  error         // Wait returns it after Kill
+	gate     chan struct{} // StartUser blocks until closed
 	spec     session.UserSpec
 }
 
@@ -39,6 +41,9 @@ func (f *fakeLauncher) log() []string {
 
 func (f *fakeLauncher) StartUser(spec session.UserSpec) (session.UserProcess, error) {
 	f.note("start")
+	if f.gate != nil {
+		<-f.gate
+	}
 	f.mu.Lock()
 	f.spec = spec
 	f.mu.Unlock()
@@ -59,21 +64,25 @@ func (f *fakeLauncher) StartUser(spec session.UserSpec) (session.UserProcess, er
 func (f *fakeLauncher) StartAsUser([]string, string) (int, error) { return 0, errors.New("unused") }
 
 type fakeProc struct {
-	f   *fakeLauncher
-	cmd *exec.Cmd
+	killed bool
+	f      *fakeLauncher
+	cmd    *exec.Cmd
 }
 
 func (p *fakeProc) Pid() int { return p.cmd.Process.Pid }
 func (p *fakeProc) Wait() (int, error) {
 	err := p.cmd.Wait()
 	p.f.note("wait-returned")
+	if p.killed && p.f.waitErr != nil {
+		return -1, p.f.waitErr
+	}
 	var ee *exec.ExitError
 	if err != nil && !errors.As(err, &ee) {
 		return -1, err
 	}
 	return p.cmd.ProcessState.ExitCode(), nil
 }
-func (p *fakeProc) Kill() error { p.f.note("kill"); return p.cmd.Process.Kill() }
+func (p *fakeProc) Kill() error { p.killed = true; p.f.note("kill"); return p.cmd.Process.Kill() }
 func (p *fakeProc) Close()      { p.f.note("close") }
 
 func echoEnv() []string {
@@ -184,5 +193,50 @@ func TestExecAs_InvalidValue(t *testing.T) {
 	}
 	if ev := fl.log(); len(ev) != 0 {
 		t.Errorf("launcher used: %v", ev)
+	}
+}
+
+func TestExecAsUser_WaitErrorAfterKillIsStillACancel(t *testing.T) {
+	fl := &fakeLauncher{waitErr: errors.New("wait failed")}
+	m := newMgr(t, map[string]jobs.Runner{jobs.KindExec: runners.ExecRunner{Launcher: fl}})
+	j, _ := m.Submit(jobs.Spec{Kind: jobs.KindExec, Exec: &jobs.ExecSpec{Argv: sleeper()}}, "t")
+	time.Sleep(500 * time.Millisecond)
+	if err := m.Cancel(j.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	j, err := m.Wait(ctx, j.ID)
+	if err != nil || j.State != jobs.StateCancelled {
+		t.Fatalf("state=%s err=%v job error %q", j.State, err, j.Error)
+	}
+}
+
+func TestExecAsUser_WaitErrorAfterKillOnTimeout(t *testing.T) {
+	fl := &fakeLauncher{waitErr: errors.New("wait failed")}
+	_, j := runExec(t, runners.ExecRunner{Launcher: fl}, &jobs.ExecSpec{Argv: sleeper(), Timeout: "300ms"})
+	if j.State != jobs.StateFailed || j.Error != "timed out after 300ms" {
+		t.Fatalf("state=%s err=%q", j.State, j.Error)
+	}
+}
+
+func TestExecAsUser_CancelDuringStartKillsLateProcess(t *testing.T) {
+	fl := &fakeLauncher{gate: make(chan struct{})}
+	m := newMgr(t, map[string]jobs.Runner{jobs.KindExec: runners.ExecRunner{Launcher: fl}})
+	j, _ := m.Submit(jobs.Spec{Kind: jobs.KindExec, Exec: &jobs.ExecSpec{Argv: sleeper()}}, "t")
+	time.Sleep(500 * time.Millisecond) // StartUser is blocked
+	if err := m.Cancel(j.ID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(fl.gate)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	j, err := m.Wait(ctx, j.ID)
+	if err != nil || j.State != jobs.StateCancelled {
+		t.Fatalf("state=%s err=%v", j.State, err)
+	}
+	if got := strings.Join(fl.log(), ","); got != "start,kill,wait-returned,close" {
+		t.Errorf("events %s", got)
 	}
 }

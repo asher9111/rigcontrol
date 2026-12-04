@@ -134,6 +134,9 @@ func (r ExecRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (int
 // cancel or timeout it kills the process tree, waits for Wait to return and
 // only then closes the handles.
 func (r ExecRunner) runAsUser(ctx context.Context, spec *jobs.ExecSpec, out *jobs.Output) (int, any, error) {
+	if ctx.Err() != nil {
+		return execResult(ctx, spec.Timeout, -1, nil, true) // cancelled before starting
+	}
 	p, err := r.Launcher.StartUser(session.UserSpec{
 		Argv: spec.Argv, Cwd: spec.Cwd, Stdout: out.Stdout(), Stderr: out.Stderr(),
 	})
@@ -210,7 +213,7 @@ func execResult(ctx context.Context, timeout string, code int, err error, killed
 		return code, nil, nil
 	}
 	var ee *exec.ExitError
-	if err == nil || errors.As(err, &ee) {
+	if err == nil || errors.As(err, &ee) || (killed && ctx.Err() != nil) {
 		// Killed by cancel/shutdown/timeout or an ordinary non-zero exit: the
 		// manager decides state from its context; a timeout is a failure.
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
