@@ -407,3 +407,36 @@ func TestGroupRoutes(t *testing.T) {
 		t.Fatal("pairing code written to the audit log")
 	}
 }
+
+// Any group change (create --force, rekey, join) closes an open pairing
+// window: a code handed out under the old CA must not admit anyone.
+func TestTrustChange_ClosesPairingWindow(t *testing.T) {
+	host := testenv.StartNode(t, "rig")
+	joiner := testenv.StartNode(t, "work")
+	if err := host.LocalJSON(http.MethodPost, "/local/group/create", map[string]any{"name": "g"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func() error{
+		func() error {
+			return host.LocalJSON(http.MethodPost, "/local/group/rekey", struct{}{}, nil)
+		},
+		func() error {
+			return host.LocalJSON(http.MethodPost, "/local/group/create", map[string]any{"name": "g2", "force": true}, nil)
+		},
+	} {
+		var pc struct {
+			Code string `json:"code"`
+		}
+		if err := host.LocalJSON(http.MethodPost, "/local/group/pair-code", struct{}{}, &pc); err != nil {
+			t.Fatal(err)
+		}
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		err := joiner.LocalJSON(http.MethodPost, "/local/group/join", map[string]any{"addr": host.Addr(), "code": pc.Code}, nil)
+		var pe *peerapi.Error
+		if !errors.As(err, &pe) || pe.Code != "forbidden" || !strings.Contains(pe.Message, "no pairing code") {
+			t.Fatalf("join with a code from before the group change: %v", err)
+		}
+	}
+}

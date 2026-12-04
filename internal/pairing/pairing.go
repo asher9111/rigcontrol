@@ -242,6 +242,15 @@ func (w *Window) Confirm(sessionID string, joinerConfirm []byte, joinerFP, hostF
 	return out, nil
 }
 
+// Close ends any open window and its sessions (e.g. after the group changed,
+// so a code handed out under the old CA admits no one). Safe to call when
+// nothing is open.
+func (w *Window) Close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.close()
+}
+
 func (w *Window) close() {
 	w.open = false
 	w.code = ""

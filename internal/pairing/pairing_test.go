@@ -249,3 +249,22 @@ func TestConfirm_FingerprintMismatch(t *testing.T) {
 		})
 	}
 }
+
+func TestClose_EndsWindowAndSessions(t *testing.T) {
+	w, _ := newTestWindow()
+	code := w.Open(10*time.Minute, 3)
+	msgA, js, _ := StartJoin(code, "J", "H")
+	sid, msgB, err := w.Respond(msgA, "J", "H")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jc, _ := js.Finish(msgB)
+	w.Close()
+	if _, err := w.Confirm(sid, jc, "J", "H"); !errors.Is(err, ErrNoCode) {
+		t.Fatalf("Confirm after Close err = %v", err)
+	}
+	if _, _, err := attempt(w, code, "J", "H", "J", "H"); !errors.Is(err, ErrNoCode) {
+		t.Fatalf("Respond after Close err = %v", err)
+	}
+	w.Close() // idempotent
+}

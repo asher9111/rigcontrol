@@ -28,9 +28,13 @@ func (a *API) registerGroup() {
 	a.mux.Handle("POST /local/group/rekey", a.audited(a.handleRekey))
 }
 
-// trustChanged runs after the group CA changed: connections made under the
-// old group are dropped and the node is told (e.g. to restart discovery).
+// trustChanged runs after the group CA changed: an open pairing window is
+// closed (its code belongs to the old group), connections made under the old
+// group are dropped and the node is told (e.g. to restart discovery).
 func (a *API) trustChanged() {
+	if a.o.Server != nil && a.o.Server.Pairing != nil {
+		a.o.Server.Pairing.Close()
+	}
 	a.o.Pool.Reset()
 	if a.o.OnTrustChange != nil {
 		a.o.OnTrustChange()
