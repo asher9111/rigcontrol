@@ -101,6 +101,27 @@ func (f *fakeDesk) got() []desktop.InputEvent {
 	return append([]desktop.InputEvent(nil), f.events...)
 }
 
+func (f *fakeSys) lastName() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gotName
+}
+
+func (f *fakeDesk) lastMonitor() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.monitor
+}
+
+func absPath(t *testing.T, p string) string {
+	t.Helper()
+	a, err := filepath.Abs(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
 func sysNode(t *testing.T) (*testenv.Node, *fakeSys, *fakeDesk) {
 	t.Helper()
 	fs := &fakeSys{procs: []sysinfo.Process{
@@ -139,8 +160,8 @@ func TestCLI_PsNameFilter(t *testing.T) {
 		t.Fatalf("code %d: %s", code, errOut)
 	}
 	var ps []sysinfo.Process
-	if err := json.Unmarshal([]byte(out), &ps); err != nil || len(ps) != 1 || ps[0].PID != 12 || fs.gotName != "nina" {
-		t.Fatalf("%v %+v %q", err, ps, fs.gotName)
+	if err := json.Unmarshal([]byte(out), &ps); err != nil || len(ps) != 1 || ps[0].PID != 12 || fs.lastName() != "nina" {
+		t.Fatalf("%v %+v %q", err, ps, fs.lastName())
 	}
 	out, _, code = n.RC("--json", "ps", "rig", "--name", "zzz")
 	if code != 0 || strings.TrimSpace(out) != "[]" {
@@ -160,8 +181,8 @@ func TestCLI_KillNeedsYes(t *testing.T) {
 			t.Errorf("%v: code %d, want 2", args, code)
 		}
 	}
-	if len(fs.killedPIDs()) != 0 || fs.gotName != "" {
-		t.Errorf("something was sent: %v %q", fs.killedPIDs(), fs.gotName)
+	if len(fs.killedPIDs()) != 0 || fs.lastName() != "" {
+		t.Errorf("something was sent: %v %q", fs.killedPIDs(), fs.lastName())
 	}
 	if out, errOut, code := n.RC("kill", "rig", "10", "--yes"); code != 0 || !strings.Contains(out, "killed 10") {
 		t.Errorf("kill: %d %q %q", code, out, errOut)
@@ -214,8 +235,8 @@ func TestCLI_ScreenshotWritesFile(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, out)
 	}
-	if res.Path != dst || res.Rect != (desktop.Rect{X: -1920, W: 3840, H: 1080}) || fd.monitor != 1 {
-		t.Errorf("res %+v monitor %d", res, fd.monitor)
+	if res.Path != absPath(t, dst) || res.Rect != (desktop.Rect{X: -1920, W: 3840, H: 1080}) || fd.lastMonitor() != 1 {
+		t.Errorf("res %+v monitor %d", res, fd.lastMonitor())
 	}
 	f, err := os.Open(dst)
 	if err != nil {
@@ -248,7 +269,9 @@ func TestCLI_ScreenshotDefaultName(t *testing.T) {
 
 func TestCLI_NoDesktop(t *testing.T) {
 	n, _, fd := sysNode(t)
+	fd.mu.Lock()
 	fd.err = desktop.ErrNoDesktop
+	fd.mu.Unlock()
 	_, errOut, code := n.RC("click", "rig", "1", "2")
 	if code != 1 || !strings.Contains(errOut, "no interactive desktop") {
 		t.Errorf("click: %d %q", code, errOut)
@@ -267,6 +290,11 @@ func TestCLI_ClickPassesCoordinates(t *testing.T) {
 		{"click", "rig", "--", "-200", "100"},
 		{"move", "rig", "7", "8"},
 		{"scroll", "rig", "9", "10", "--", "-3"},
+		{"click", "rig", "-1920", "500"},
+		{"click", "rig", "-200", "100", "--right", "--double"},
+		{"click", "rig", "--right", "-200", "100"},
+		{"scroll", "rig", "100", "100", "-3", "--json"},
+		{"move", "rig", "--", "-5", "-5"},
 	} {
 		if _, errOut, code := n.RC(args...); code != 0 {
 			t.Fatalf("%v: %d %s", args, code, errOut)
@@ -278,6 +306,11 @@ func TestCLI_ClickPassesCoordinates(t *testing.T) {
 		{Kind: "click", X: -200, Y: 100, Button: "left"},
 		{Kind: "move", X: 7, Y: 8},
 		{Kind: "scroll", X: 9, Y: 10, Delta: -3},
+		{Kind: "click", X: -1920, Y: 500, Button: "left"},
+		{Kind: "click", X: -200, Y: 100, Button: "right", Double: true},
+		{Kind: "click", X: -200, Y: 100, Button: "right"},
+		{Kind: "scroll", X: 100, Y: 100, Delta: -3},
+		{Kind: "move", X: -5, Y: -5},
 	}
 	got := fd.got()
 	if len(got) != len(want) {

@@ -58,7 +58,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 
 func execute(args []string, stdout, stderr io.Writer) int {
 	root := NewRoot(stdout, stderr)
-	root.SetArgs(args)
+	root.SetArgs(reorderNegatives(root, args))
 	if err := root.Execute(); err != nil {
 		code := exitCodeFor(err)
 		if errors.Is(err, errSilent) {

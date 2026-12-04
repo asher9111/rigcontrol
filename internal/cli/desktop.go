@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/peerapi"
@@ -24,7 +27,74 @@ func init() {
 	Register(newKeyCmd)
 }
 
-const negativeHint = "A negative number needs -- before it, e.g. rc scroll rig 100 100 -- -3"
+var negInt = regexp.MustCompile(`^-[0-9]+$`)
+
+// negativeArgCmds take numeric positionals that may be negative.
+var negativeArgCmds = map[string]bool{"click": true, "move": true, "scroll": true}
+
+// reorderNegatives lets plain negative integers be positionals of click, move
+// and scroll without "--" while flags stay parsed anywhere: the arguments
+// after the command are rewritten as flags..., "--", positionals.
+func reorderNegatives(root *cobra.Command, args []string) []string {
+	takesValue := func(tok string) bool {
+		if strings.Contains(tok, "=") {
+			return false
+		}
+		var f *pflag.Flag
+		if strings.HasPrefix(tok, "--") {
+			f = root.PersistentFlags().Lookup(tok[2:])
+		} else if len(tok) == 2 {
+			f = root.PersistentFlags().ShorthandLookup(tok[1:])
+		}
+		return f != nil && f.NoOptDefVal == "" && f.Value.Type() != "bool"
+	}
+	i := 0
+	for ; i < len(args); i++ {
+		t := args[i]
+		if t == "--" {
+			return args
+		}
+		if strings.HasPrefix(t, "-") && len(t) > 1 {
+			if takesValue(t) {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if i >= len(args) || !negativeArgCmds[args[i]] {
+		return args
+	}
+	var flags, pos []string
+	sawNeg := false
+	rest := args[i+1:]
+	for j := 0; j < len(rest); j++ {
+		t := rest[j]
+		switch {
+		case t == "--":
+			pos = append(pos, rest[j+1:]...)
+			j = len(rest)
+		case negInt.MatchString(t):
+			sawNeg = true
+			pos = append(pos, t)
+		case strings.HasPrefix(t, "-") && len(t) > 1:
+			flags = append(flags, t)
+			if takesValue(t) && j+1 < len(rest) {
+				j++
+				flags = append(flags, rest[j])
+			}
+		default:
+			pos = append(pos, t)
+		}
+	}
+	if !sawNeg {
+		return args
+	}
+	out := append([]string{}, args[:i+1]...)
+	out = append(out, flags...)
+	out = append(out, "--")
+	return append(out, pos...)
+}
 
 // desktopErr maps a desktop call error to a CLI error.
 func desktopErr(err error, machine string) error {
@@ -73,7 +143,7 @@ into rc click coordinates.`,
 				return fail(ExitError, "write_failed", err.Error())
 			}
 			shown := path
-			if abs, err := filepath.Abs(path); err == nil && outFile == "" {
+			if abs, err := filepath.Abs(path); err == nil {
 				shown = abs
 			}
 			out := cmd.OutOrStdout()
@@ -111,7 +181,7 @@ func newClickCmd(opts *Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "click <machine> X Y",
 		Short:   "Click at desktop coordinates",
-		Example: "  rc click rig 640 360\n  rc click rig 640 360 --right\n  rc click rig -- -200 100   (a monitor left of the primary)",
+		Example: "  rc click rig 640 360\n  rc click rig 640 360 --right\n  rc click rig -1920 500   (a monitor left of the primary)",
 		Args:    UsageArgs(cobra.ExactArgs(3)),
 		RunE: withNode(opts, func(cmd *cobra.Command, n *node, args []string) error {
 			machine, err := machineArg(args[0])
@@ -178,7 +248,7 @@ func newScrollCmd(opts *Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "scroll <machine> X Y <notches>",
 		Short: "Scroll the mouse wheel at desktop coordinates (negative = down)",
-		Long:  "Scroll the mouse wheel at desktop coordinates. Positive notches scroll up, negative down.\n" + negativeHint,
+		Long:  "Scroll the mouse wheel at desktop coordinates. Positive notches scroll up, negative down.\n",
 		Args:  UsageArgs(cobra.ExactArgs(4)),
 		RunE: withNode(opts, func(cmd *cobra.Command, n *node, args []string) error {
 			machine, err := machineArg(args[0])
@@ -203,7 +273,7 @@ func newTypeCmd(opts *Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "type <machine> <text>",
 		Short: "Type text into the focused window",
-		Long:  "Type text into the focused window. The text is never echoed back or logged by rc.",
+		Long:  "Type text into the focused window. The text is never echoed back or logged by rc.\nText starting with a dash needs -- first: rc type rig -- -hello",
 		Args:  UsageArgs(cobra.ExactArgs(2)),
 		RunE: withNode(opts, func(cmd *cobra.Command, n *node, args []string) error {
 			machine, err := machineArg(args[0])
