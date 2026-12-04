@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -557,5 +558,30 @@ func TestCLI_HostLearnsJoinerAddress(t *testing.T) {
 	out, _, _ = rig.RC("machines", "--json")
 	if !strings.Contains(out, `"addr": "`+work.Addr()+`"`) {
 		t.Fatalf("registry address: %s", out)
+	}
+}
+
+// A promoted machine keeps a copy of the CA key, so revoking it is not final
+// until the group is rekeyed: rc group revoke says so and wants an explicit
+// acknowledgement.
+func TestCLI_RevokeCAHolderNeedsRekeyAck(t *testing.T) {
+	ns := testenv.Group(t, "rig", "work")
+	rig := ns[0]
+	if _, errs, c := rig.RC("group", "promote", "work"); c != 0 {
+		t.Fatalf("promote: %d %s", c, errs)
+	}
+	_, errs, c := rig.RC("group", "revoke", "work", "--yes")
+	if c != 1 || !strings.Contains(errs, "--rekey-ack") || !strings.Contains(errs, "rc group rekey") {
+		t.Fatalf("revoke CA holder without ack: %d %s", c, errs)
+	}
+	if _, err := rig.Peer("work").Info(context.Background()); err != nil {
+		t.Fatalf("work was revoked anyway: %v", err)
+	}
+	out, errs, c := rig.RC("group", "revoke", "work", "--yes", "--rekey-ack")
+	if c != 0 || !strings.Contains(out+errs, "rc group rekey") {
+		t.Fatalf("revoke with ack: %d %s %s", c, out, errs)
+	}
+	if _, err := rig.Peer("work").Info(context.Background()); err == nil {
+		t.Fatal("work still reachable after revoke")
 	}
 }

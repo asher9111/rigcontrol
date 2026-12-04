@@ -35,6 +35,9 @@ type Peer struct {
 	Fingerprint string    `json:"fingerprint,omitempty"`
 	Addr        string    `json:"addr,omitempty"`
 	LastSeen    time.Time `json:"last_seen,omitempty"`
+	// CAHolder records that this node gave the machine the group CA key
+	// (promote). Upsert never clears it.
+	CAHolder bool `json:"ca_holder,omitempty"`
 }
 
 // Registry is a mutex-guarded, file-backed peer list.
@@ -177,6 +180,7 @@ func (r *Registry) Upsert(p Peer) error {
 	if !p.LastSeen.IsZero() {
 		cur.LastSeen = p.LastSeen
 	}
+	cur.CAHolder = cur.CAHolder || p.CAHolder
 	if p.Alias != "" {
 		if clash(next, p.Alias, idx) || p.Alias == cur.Name {
 			return fmt.Errorf("alias %q already in use", p.Alias)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"rigcontrol/internal/localapi"
 	"rigcontrol/internal/peerapi"
 )
 
@@ -173,7 +174,7 @@ func newGroupCmd(opts *Options) *cobra.Command {
 		}),
 	}
 
-	var yesRevoke bool
+	var yesRevoke, rekeyAck bool
 	revoke := &cobra.Command{
 		Use:   "revoke <machine>",
 		Short: "Remove a machine from the group for good",
@@ -183,17 +184,27 @@ func newGroupCmd(opts *Options) *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			if err := n.local(cmd.Context(), http.MethodPost, "/local/group/revoke", map[string]string{"machine": args[0]}, &res); err != nil {
+			err := n.local(cmd.Context(), http.MethodPost, "/local/group/revoke", map[string]any{"machine": args[0], "rekey_ack": rekeyAck}, &res)
+			var pe *peerapi.Error
+			if errors.As(err, &pe) && pe.Code == localapi.CodeCAHolder {
+				return fail(ExitError, pe.Code, args[0]+" holds a copy of the group CA key (it was promoted), so it can still sign certificates after being revoked. "+
+					"The revocation is final only after `rc group rekey` and re-pairing every other machine. Add --rekey-ack to revoke it now and do that next")
+			}
+			if err != nil {
 				return mapErr(err, args[0])
 			}
 			if opts.JSON {
 				return printJSON(cmd.OutOrStdout(), res)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "revoked %s; the other machines are being told\n", args[0])
+			if res["rekey_needed"] == true {
+				warn(cmd, opts, "rekey_needed", args[0]+" still has a copy of the group CA key: run `rc group rekey --yes` now and re-pair every other machine to make this final")
+			}
 			return nil
 		}),
 	}
 	revoke.Flags().BoolVar(&yesRevoke, "yes", false, "confirm")
+	revoke.Flags().BoolVar(&rekeyAck, "rekey-ack", false, "revoke a promoted machine (it keeps a CA key copy until you rekey)")
 
 	var yesRekey bool
 	rekey := &cobra.Command{

@@ -43,6 +43,14 @@ func (a *API) trustChanged() {
 	}
 }
 
+// CodeCAHolder refuses revoking a promoted machine without rekey_ack.
+const CodeCAHolder = "ca_holder"
+
+func caHolderRevokeMsg(name string) string {
+	return name + " was given the group CA key (promote) and can still sign certificates with its copy; " +
+		"the revocation is final only after `rc group rekey` on a CA holder and re-pairing every other machine"
+}
+
 func notHolder(w http.ResponseWriter) {
 	peerapi.WriteError(w, http.StatusForbidden, peerapi.CodeForbidden,
 		"this machine does not hold the group CA key (run this on the machine that created the group, or promote one)")
@@ -218,12 +226,18 @@ func (a *API) handlePromote(w http.ResponseWriter, r *http.Request) {
 		writePeerError(w, p.Name, err)
 		return
 	}
-	peerapi.WriteJSON(w, http.StatusOK, map[string]any{"machine": p.Name, "ca_holder": true})
+	resp := map[string]any{"machine": p.Name, "ca_holder": true}
+	// Remembered so revoking it later warns that the key copy stays valid.
+	if err := a.o.Peers.Upsert(peers.Peer{Name: p.Name, Fingerprint: p.Fingerprint, CAHolder: true}); err != nil {
+		resp["warning"] = "promoted, but this could not be recorded: " + err.Error()
+	}
+	peerapi.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (a *API) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Machine string `json:"machine"`
+		Machine  string `json:"machine"`
+		RekeyAck bool   `json:"rekey_ack"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -234,6 +248,11 @@ func (a *API) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := a.resolvePeer(w, req.Machine)
 	if !ok {
+		return
+	}
+	if p.CAHolder && !req.RekeyAck {
+		peerapi.WriteError(w, http.StatusConflict, CodeCAHolder, caHolderRevokeMsg(p.Name)+
+			"; confirm with rekey_ack (rc group revoke --rekey-ack) to revoke it now anyway")
 		return
 	}
 	if p.Fingerprint == "" {
@@ -249,9 +268,14 @@ func (a *API) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	peerapi.Gossip(ctx, a.o.Trust, a.o.Peers.All())
-	peerapi.WriteJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"machine": p.Name, "fingerprint": p.Fingerprint, "revocation_version": rl.Version,
-	})
+	}
+	if p.CAHolder {
+		resp["rekey_needed"] = true
+		resp["warning"] = caHolderRevokeMsg(p.Name)
+	}
+	peerapi.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (a *API) handleRekey(w http.ResponseWriter, r *http.Request) {

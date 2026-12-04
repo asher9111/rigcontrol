@@ -148,3 +148,23 @@ func TestInvalidNamesRejected(t *testing.T) {
 		t.Fatalf("clearing alias: %v", err)
 	}
 }
+
+func TestUpsert_KeepsCAHolder(t *testing.T) {
+	r, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Upsert(Peer{Name: "work", Fingerprint: "fp1", CAHolder: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Upsert(Peer{Name: "work", Fingerprint: "fp1", Addr: "10.0.0.5:47800"}); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := Load(filepath.Dir(r.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := r2.Resolve("work"); err != nil || !p.CAHolder || p.Addr != "10.0.0.5:47800" {
+		t.Fatalf("after reload: %+v %v", p, err)
+	}
+}
