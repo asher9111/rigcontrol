@@ -16,7 +16,7 @@ import (
 	"rigcontrol/internal/peerapi"
 )
 
-const nodeDownMsg = "the RigControl node isn't running on this PC — start it with `rc service run`"
+const nodeDownMsg = "RigControl isn't running on this PC — check `rc service status`; if it isn't installed, run `rc service install` in an admin console (or `rc service run` to try it without installing)"
 
 // apiError is a failure with a stable machine-readable code, shown as
 // {"error":{"code","message"}} under --json.

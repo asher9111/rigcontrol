@@ -45,3 +45,10 @@ func TestMapErr_UntrustedPipe(t *testing.T) {
 		t.Fatalf("api error = %#v", ae)
 	}
 }
+
+func TestNodeDownMsg(t *testing.T) {
+	want := "RigControl isn't running on this PC \u2014 check `rc service status`; if it isn't installed, run `rc service install` in an admin console (or `rc service run` to try it without installing)"
+	if nodeDownMsg != want {
+		t.Fatalf("nodeDownMsg = %q", nodeDownMsg)
+	}
+}

@@ -20,24 +20,47 @@ import (
 // appended. "P" blocks inherited entries.
 const pipeSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
+// pipeClientMask is FILE_GENERIC_READ|FILE_GENERIC_WRITE without
+// FILE_APPEND_DATA (0x4), which on a pipe is FILE_CREATE_PIPE_INSTANCE. All
+// instances of a pipe name share the first creator's security descriptor, so a
+// client allowed to create an instance could run its own server on the name
+// with an owner that passes Dial's check.
+const pipeClientMask = "0x12019b"
+
+// buildPipeSDDL returns the pipe's SDDL: SYSTEM and Administrators full, the
+// process's own account (self) full (it creates the pipe's later instances in
+// console mode), every other allowed SID connect-only.
+func buildPipeSDDL(sids []string, self string) (string, error) {
+	sd := pipeSDDL
+	for _, s := range sids {
+		sid, err := windows.StringToSid(s)
+		if err != nil {
+			return "", fmt.Errorf("invalid allowed SID %q: %w", s, err)
+		}
+		if sid.String() == self {
+			sd += "(A;;GA;;;" + s + ")"
+		} else {
+			sd += "(A;;" + pipeClientMask + ";;;" + s + ")"
+		}
+	}
+	return sd, nil
+}
+
 // Listen opens the control pipe cfg.Pipe. Access is limited to SYSTEM,
 // Administrators and cfg.AllowedSIDs (the current user when none are set).
 // It fails if another process already owns the pipe.
 func Listen(cfg config.Config) (net.Listener, error) {
+	self, err := currentUserSID()
+	if err != nil {
+		return nil, fmt.Errorf("control pipe: current user: %w", err)
+	}
 	sids := cfg.AllowedSIDs
 	if len(sids) == 0 {
-		sid, err := currentUserSID()
-		if err != nil {
-			return nil, fmt.Errorf("control pipe: current user: %w", err)
-		}
-		sids = []string{sid}
+		sids = []string{self}
 	}
-	sd := pipeSDDL
-	for _, s := range sids {
-		if _, err := windows.StringToSid(s); err != nil {
-			return nil, fmt.Errorf("control pipe: invalid allowed SID %q: %w", s, err)
-		}
-		sd += "(A;;GA;;;" + s + ")"
+	sd, err := buildPipeSDDL(sids, self)
+	if err != nil {
+		return nil, fmt.Errorf("control pipe: %w", err)
 	}
 	ln, err := winio.ListenPipe(cfg.Pipe, &winio.PipeConfig{SecurityDescriptor: sd})
 	if err != nil {
@@ -115,13 +138,15 @@ func pipeOwner(h windows.Handle) (string, error) {
 	return o.String(), nil
 }
 
-func currentUserSID() (string, error) {
+var userSID = sync.OnceValues(func() (string, error) {
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return "", err
 	}
 	return u.User.Sid.String(), nil
-}
+})
+
+func currentUserSID() (string, error) { return userSID() }
 
 // callerName returns the account of the process on the other end of a pipe
 // connection, from that process's token (the kernel reports the client PID).

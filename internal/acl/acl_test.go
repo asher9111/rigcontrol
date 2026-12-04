@@ -4,7 +4,12 @@ package acl
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -111,58 +116,191 @@ func readSD(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {
 	return sd
 }
 
+func ownerOf(t *testing.T, path string) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _, err := sd.Owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o.String()
+}
+
+func sorted(as []ace) []ace {
+	out := append([]ace(nil), as...)
+	sort.Slice(out, func(i, j int) bool { return out[i].sid < out[j].sid })
+	return out
+}
+
+// setRaw applies an SDDL DACL (unprotected unless it says P) to a test path.
+func setRaw(t *testing.T, path, sddl string) {
+	t.Helper()
+	if err := setSecurity(path, sddl, userSID(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSecureDataDir_TempDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	key := filepath.Join(dir, "identity.key")
+	deep := filepath.Join(sub, "ca.key")
 	cfg := filepath.Join(dir, "config.json")
-	for _, p := range []string{key, cfg} {
+	for _, p := range []string{key, deep, cfg} {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// The test user is not SYSTEM/admin-elevated: keep it in, or the temp
-	// dir would lock the test out.
-	me := "(A;OICI;FA;;;" + userSID(t) + ")"
-	meCfg := "(A;;FA;;;" + userSID(t) + ")"
-	if err := applyDataDirSDDL(dir, DataDirSDDL+me, ConfigSDDL+meCfg); err != nil {
-		t.Fatal(err)
+	me := userSID(t)
+	meDir, meCfg := "(A;OICI;FA;;;"+me+")", "(A;;FA;;;"+me+")"
+
+	// Pre-state a hostile pre-creator could leave: an inheritable Users ACE
+	// on the folder and explicit Everyone ACEs on existing children.
+	setRaw(t, dir, "D:(A;OICI;FR;;;BU)(A;OICI;FA;;;"+me+")")
+	setRaw(t, key, "D:(A;;FR;;;WD)")
+	setRaw(t, deep, "D:(A;;FR;;;WD)")
+	if as, _ := aces(t, readSD(t, key)); find(as, "S-1-1-0") == nil || find(as, "S-1-5-32-545") == nil {
+		t.Fatalf("pre-state not set up: %+v", as)
 	}
 
-	as, protected := aces(t, readSD(t, dir))
+	apply := func() {
+		if err := applyDataDirSDDL(dir, DataDirSDDL+meDir, ConfigSDDL+meCfg, me); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply()
+
+	// Folder: exactly the SDDL's ACEs, protected.
+	want, _ := aces(t, mustSD(t, DataDirSDDL+meDir))
+	fas, protected := aces(t, readSD(t, dir))
 	if !protected {
 		t.Error("folder DACL not protected")
 	}
-	for _, sid := range []string{"S-1-5-18", "S-1-5-32-544"} {
-		if a := find(as, sid); a == nil || a.flags&oici != oici {
-			t.Errorf("folder %s ace = %+v", sid, a)
+	if !reflect.DeepEqual(sorted(fas), sorted(want)) {
+		t.Errorf("folder aces = %+v, want %+v", fas, want)
+	}
+	// Existing children (also nested): only inherited SY, BA, me; the
+	// planted BU/WD ACEs are gone.
+	for _, p := range []string{key, sub, deep} {
+		cas, _ := aces(t, readSD(t, p))
+		if len(cas) != 3 || find(cas, "S-1-5-18") == nil || find(cas, "S-1-5-32-544") == nil || find(cas, me) == nil {
+			t.Errorf("%s aces = %+v, want exactly SY, BA, me", p, cas)
+		}
+		for _, a := range cas {
+			if a.flags&0x10 == 0 { // INHERITED_ACE
+				t.Errorf("%s: explicit ace %+v", p, a)
+			}
 		}
 	}
-	if find(as, "S-1-5-32-545") != nil || find(as, "S-1-1-0") != nil {
-		t.Errorf("folder grants Users/Everyone: %+v", as)
-	}
-
-	// Existing child inherited the folder's ACEs.
-	cas, _ := aces(t, readSD(t, key))
-	for _, sid := range []string{"S-1-5-18", "S-1-5-32-544"} {
-		if a := find(cas, sid); a == nil || a.flags&0x10 == 0 { // INHERITED_ACE
-			t.Errorf("child %s ace = %+v (not inherited)", sid, a)
+	for _, p := range []string{dir, key, sub, deep, cfg} {
+		if o := ownerOf(t, p); o != me {
+			t.Errorf("owner of %s = %s, want %s", p, o, me)
 		}
 	}
 
-	// config.json has its own protected DACL granting Users read.
-	fas, fprot := aces(t, readSD(t, cfg))
-	if !fprot {
+	// config.json: its own protected DACL granting Users read only.
+	cas, cprot := aces(t, readSD(t, cfg))
+	if !cprot {
 		t.Error("config.json DACL not protected")
 	}
-	if a := find(fas, "S-1-5-32-545"); a == nil || a.mask&windows.FILE_GENERIC_READ != windows.FILE_GENERIC_READ || a.mask&windows.FILE_GENERIC_WRITE == windows.FILE_GENERIC_WRITE {
+	if a := find(cas, "S-1-5-32-545"); a == nil || a.mask != windows.FILE_GENERIC_READ {
 		t.Errorf("config BU ace = %+v", a)
 	}
+	if find(cas, "S-1-1-0") != nil {
+		t.Errorf("config grants Everyone: %+v", cas)
+	}
 
-	// Idempotent.
-	if err := applyDataDirSDDL(dir, DataDirSDDL+me, ConfigSDDL+meCfg); err != nil {
+	// Idempotent: a second run leaves the DACLs unchanged.
+	before := [][]ace{sorted(fas), sorted(cas)}
+	apply()
+	fas2, _ := aces(t, readSD(t, dir))
+	cas2, _ := aces(t, readSD(t, cfg))
+	if !reflect.DeepEqual(before, [][]ace{sorted(fas2), sorted(cas2)}) {
+		t.Errorf("second run changed DACLs:\n%+v\n%+v", before, [][]ace{fas2, cas2})
+	}
+}
+
+func mustSD(t *testing.T, sddl string) *windows.SECURITY_DESCRIPTOR {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
 		t.Fatal(err)
+	}
+	return sd
+}
+
+// mklinkJunction makes a junction (no privilege needed) without a window.
+func mklinkJunction(t *testing.T, link, target string) {
+	t.Helper()
+	c := exec.Command("cmd", "/c", "mklink", "/J", link, target)
+	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+}
+
+func TestSecureDataDir_RefusesLinks(t *testing.T) {
+	me := userSID(t)
+	apply := func(dir string) error {
+		return applyDataDirSDDL(dir, DataDirSDDL+"(A;OICI;FA;;;"+me+")", ConfigSDDL+"(A;;FA;;;"+me+")", me)
+	}
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.Mkdir(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := aces(t, readSD(t, victim))
+
+	// The data dir itself is a junction.
+	root := t.TempDir()
+	link := filepath.Join(root, "data")
+	mklinkJunction(t, link, victim)
+	if err := apply(link); err == nil || !strings.Contains(err.Error(), link) {
+		t.Errorf("junction data dir: err = %v", err)
+	}
+
+	// config.json is a junction.
+	d1 := filepath.Join(root, "d1")
+	os.Mkdir(d1, 0o700)
+	mklinkJunction(t, filepath.Join(d1, "config.json"), victim)
+	if err := apply(d1); err == nil || !strings.Contains(err.Error(), "config.json") {
+		t.Errorf("junction config.json: err = %v", err)
+	}
+
+	// A nested child is a junction.
+	d2 := filepath.Join(root, "d2")
+	os.MkdirAll(filepath.Join(d2, "a"), 0o700)
+	mklinkJunction(t, filepath.Join(d2, "a", "j"), victim)
+	if err := apply(d2); err == nil || !strings.Contains(err.Error(), "j") {
+		t.Errorf("nested junction: err = %v", err)
+	}
+
+	// A hard-linked file.
+	d3 := filepath.Join(root, "d3")
+	os.Mkdir(d3, 0o700)
+	orig := filepath.Join(root, "orig.txt")
+	os.WriteFile(orig, []byte("x"), 0o600)
+	if err := os.Link(orig, filepath.Join(d3, "hl.key")); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	if err := apply(d3); err == nil || !strings.Contains(err.Error(), "hl.key") {
+		t.Errorf("hard link: err = %v", err)
+	}
+
+	// Nothing was changed on the victim, and the refused trees were left alone.
+	after, _ := aces(t, readSD(t, victim))
+	if !reflect.DeepEqual(before, after) {
+		t.Errorf("victim DACL changed: %+v -> %+v", before, after)
+	}
+	if o := ownerOf(t, d2); o != me {
+		t.Errorf("owner changed on refused tree: %s", o)
 	}
 }
