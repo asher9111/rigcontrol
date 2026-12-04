@@ -24,7 +24,12 @@ type Node struct {
 	URL    string // https://127.0.0.1:port
 	Addr   string // 127.0.0.1:port
 	t      *testing.T
+	srv    *httptest.Server
 }
+
+// Close stops n's server and drops its connections, so the node becomes
+// unreachable. It is also run automatically at the end of the test.
+func (n *Node) Close() { n.srv.CloseClientConnections(); n.srv.Close() }
 
 // Client returns a client from n to "to" using n's identity.
 func (n *Node) Client(to *Node) *peerapi.Client {
@@ -55,9 +60,16 @@ func (n *Node) RawClient(to *Node) *peerapi.Client {
 // join through its CA holder, exactly as pairing will.
 func NewGroup(t *testing.T, names ...string) []*Node {
 	t.Helper()
+	return NewGroupWith(t, nil, names...)
+}
+
+// NewGroupWith is NewGroup with every node's handler passed through wrap
+// (when non-nil), so tests can inject faults into the peer API.
+func NewGroupWith(t *testing.T, wrap func(name string, h http.Handler) http.Handler, names ...string) []*Node {
+	t.Helper()
 	nodes := make([]*Node, len(names))
 	for i, name := range names {
-		nodes[i] = newNode(t, name)
+		nodes[i] = newNode(t, name, wrap)
 	}
 	if len(nodes) == 0 {
 		return nodes
@@ -80,9 +92,9 @@ func NewGroup(t *testing.T, names ...string) []*Node {
 }
 
 // Outsider returns a running node with a valid identity that is in no group.
-func Outsider(t *testing.T, name string) *Node { t.Helper(); return newNode(t, name) }
+func Outsider(t *testing.T, name string) *Node { t.Helper(); return newNode(t, name, nil) }
 
-func newNode(t *testing.T, name string) *Node {
+func newNode(t *testing.T, name string, wrap func(string, http.Handler) http.Handler) *Node {
 	t.Helper()
 	st, err := trust.Load(t.TempDir(), name)
 	if err != nil {
@@ -91,7 +103,11 @@ func newNode(t *testing.T, name string) *Node {
 	n := &Node{Name: name, Trust: st, t: t}
 	n.Server = peerapi.NewServer(st, peerapi.Info{Name: name, Fingerprint: st.Fingerprint()})
 
-	srv := httptest.NewUnstartedServer(n.Server.Mux)
+	var h http.Handler = n.Server.Mux
+	if wrap != nil {
+		h = wrap(name, h)
+	}
+	srv := httptest.NewUnstartedServer(h)
 	srv.EnableHTTP2 = true
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // handshake rejections are expected
 	srv.Listener = netguard.WrapListener(srv.Listener, nil)
@@ -106,6 +122,7 @@ func newNode(t *testing.T, name string) *Node {
 	srv.TLS.Certificates = nil
 	t.Cleanup(srv.Close)
 
+	n.srv = srv
 	n.URL = srv.URL
 	n.Addr = strings.TrimPrefix(srv.URL, "https://")
 	return n
