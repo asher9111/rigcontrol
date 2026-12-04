@@ -207,6 +207,14 @@ func runAsService(opts *Options, withFirewall bool) error {
 	if dir == "" {
 		dir = config.Default().DataDir
 	}
+	// Lock the folder down before the log is created or rotated in it. This
+	// is idempotent and keeps the keys private even if the folder was made or
+	// loosened by something else. A failure must not stop the node; it is
+	// logged once the log is open.
+	lockErr := os.MkdirAll(dir, 0o700)
+	if lockErr == nil {
+		lockErr = secureDataDir(dir)
+	}
 	lw, err := openServiceLog(dir, serviceLogMax, serviceLogKeep)
 	if err != nil {
 		return err
@@ -214,6 +222,9 @@ func runAsService(opts *Options, withFirewall bool) error {
 	defer lw.Close()
 	log.SetOutput(lw)
 	log.SetFlags(log.LstdFlags)
+	if lockErr != nil {
+		log.Printf("rc: warning: could not lock down %s: %v", dir, lockErr)
+	}
 
 	err = serveUnderSCM(opts, withFirewall, lw)
 	if err != nil {
@@ -226,11 +237,6 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 	cfg, err := loadConfig(opts)
 	if err != nil {
 		return err
-	}
-	// Idempotent: keeps the keys private even if the folder was created or
-	// loosened by something else. A failure must not stop the node.
-	if err := secureDataDir(cfg.DataDir); err != nil {
-		log.Printf("rc: warning: could not lock down %s: %v", cfg.DataDir, err)
 	}
 	exe, err := os.Executable()
 	if err != nil {

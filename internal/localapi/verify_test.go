@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,7 +100,6 @@ func TestCallerNameCached(t *testing.T) {
 	}
 }
 
-
 func TestBuildPipeSDDL(t *testing.T) {
 	got, err := buildPipeSDDL([]string{"S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"}, "S-1-5-21-1-2-3-1002")
 	if err != nil {
@@ -111,6 +111,11 @@ func TestBuildPipeSDDL(t *testing.T) {
 	}
 	if _, err := windows.SecurityDescriptorFromString(got); err != nil {
 		t.Fatal(err)
+	}
+	// The running account always gets full access, even if not allowed.
+	got, err = buildPipeSDDL([]string{"S-1-5-21-1-2-3-1001"}, "S-1-5-21-1-2-3-1002")
+	if err != nil || !strings.HasSuffix(got, "(A;;0x12019b;;;S-1-5-21-1-2-3-1001)(A;;GA;;;S-1-5-21-1-2-3-1002)") {
+		t.Fatalf("self omitted: %s %v", got, err)
 	}
 	if _, err := buildPipeSDDL([]string{"nonsense"}, "x"); err == nil {
 		t.Fatal("invalid SID accepted")

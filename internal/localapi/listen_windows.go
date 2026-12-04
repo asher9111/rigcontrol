@@ -37,13 +37,12 @@ func buildPipeSDDL(sids []string, self string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("invalid allowed SID %q: %w", s, err)
 		}
-		if sid.String() == self {
-			sd += "(A;;GA;;;" + s + ")"
-		} else {
+		if sid.String() != self {
 			sd += "(A;;" + pipeClientMask + ";;;" + s + ")"
 		}
 	}
-	return sd, nil
+	// Always the running account, even if allowed_sids omits it.
+	return sd + "(A;;GA;;;" + self + ")", nil
 }
 
 // Listen opens the control pipe cfg.Pipe. Access is limited to SYSTEM,

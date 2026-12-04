@@ -31,12 +31,17 @@ const (
 
 // SecureDataDir takes ownership of dir and everything under it for
 // Administrators, resets every child to inherit only, applies DataDirSDDL to
-// dir and ConfigSDDL to dir\config.json if present. It is idempotent, and it
-// runs as SYSTEM or an elevated admin, so it refuses (naming the path) a
-// folder, config.json or any child that is a reparse point (junction,
-// symlink) or a file with several hard links: a user who pre-created the
-// folder could otherwise aim those at something else and get its DACL
-// rewritten with SYSTEM's rights. Unreadable trees are refused the same way.
+// dir and ConfigSDDL to dir\config.json if present. It is idempotent.
+//
+// It runs as SYSTEM or an elevated admin, so before changing anything it
+// refuses (naming the path) a folder, config.json or any child that is a
+// reparse point (junction, symlink) or a file with several hard links: the
+// DACL rewrite must not reach something outside the folder. The same check
+// runs again after the change; a link that appeared meanwhile is an error
+// (the folder stays locked). Accepted residual risk: the checks are by name,
+// and a hostile local user who pre-created the folder could race them or hold
+// a pre-opened WRITE_DAC handle. This is defence in depth against other
+// accounts on a single-owner PC, not against a hostile pre-creator.
 func SecureDataDir(dir string) error {
 	return applyDataDirSDDL(dir, DataDirSDDL, ConfigSDDL, ownerSID)
 }
@@ -45,41 +50,38 @@ func SecureDataDir(dir string) error {
 // injectable, so a non-elevated test can use its own SID and ACE and not lock
 // itself out of a temp dir.
 func applyDataDirSDDL(dir, dirSDDL, cfgSDDL, owner string) error {
-	// Order matters, so a non-admin pre-creator cannot swap a child for a
-	// link between the check and the change: (a) the folder itself must not
-	// be a link; (b) lock the folder (owner, protected DACL) - from then on
-	// the pre-creator has no access to it; (c) only then check and reset the
-	// children. A link found in (c) is an error and the folder stays locked,
-	// the safe state.
-	if err := checkNode(dir, true); err != nil {
-		return err
-	}
-	if err := setSecurity(dir, dirSDDL, owner); err != nil {
-		return fmt.Errorf("secure %s: %w", dir, err)
-	}
+	// (a) check everything before any change.
 	var paths []string // every child, parents before children
 	if err := checkTree(dir, true, &paths); err != nil {
 		return err
 	}
+	// (b) lock the folder, (c) reset the children, (d) config.json below.
+	if err := setSecurityFn(dir, dirSDDL, owner); err != nil {
+		return fmt.Errorf("secure %s: %w", dir, err)
+	}
 	for _, p := range paths {
-		if err := setSecurity(p, "", owner); err != nil {
+		if err := setSecurityFn(p, "", owner); err != nil {
 			return fmt.Errorf("secure %s: %w", p, err)
 		}
 	}
 	cfg := filepath.Join(dir, configFile)
 	if _, err := os.Lstat(cfg); err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return checkTree(dir, true, new([]string))
 		}
 		return fmt.Errorf("secure %s: %w", cfg, err)
 	}
 	// Last, so nothing above overwrites it; it is protected, so it is not
 	// re-inherited later.
-	if err := setSecurity(cfg, cfgSDDL, owner); err != nil {
+	if err := setSecurityFn(cfg, cfgSDDL, owner); err != nil {
 		return fmt.Errorf("secure %s: %w", cfg, err)
 	}
-	return nil
+	// (e) nothing may have turned into a link meanwhile.
+	return checkTree(dir, true, new([]string))
 }
+
+// setSecurityFn is a seam for tests.
+var setSecurityFn = setSecurity
 
 // checkNode refuses a link, a multiply-linked file, or (for the root) a
 // non-directory.

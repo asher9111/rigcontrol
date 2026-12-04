@@ -138,7 +138,7 @@ func sorted(as []ace) []ace {
 // setRaw applies an SDDL DACL (unprotected unless it says P) to a test path.
 func setRaw(t *testing.T, path, sddl string) {
 	t.Helper()
-	if err := setSecurity(path, sddl, userSID(t)); err != nil {
+	if err := setSecurityFn(path, sddl, userSID(t)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -271,7 +271,7 @@ func TestSecureDataDir_RefusesLinks(t *testing.T) {
 	d1 := filepath.Join(root, "d1")
 	os.Mkdir(d1, 0o700)
 	mklinkJunction(t, filepath.Join(d1, "config.json"), victim)
-	if err := apply(d1); err == nil || !strings.Contains(err.Error(), "config.json") {
+	if err := apply(d1); err == nil || !strings.Contains(err.Error(), filepath.Join(d1, "config.json")) {
 		t.Errorf("junction config.json: err = %v", err)
 	}
 
@@ -279,7 +279,7 @@ func TestSecureDataDir_RefusesLinks(t *testing.T) {
 	d2 := filepath.Join(root, "d2")
 	os.MkdirAll(filepath.Join(d2, "a"), 0o700)
 	mklinkJunction(t, filepath.Join(d2, "a", "j"), victim)
-	if err := apply(d2); err == nil || !strings.Contains(err.Error(), "j") {
+	if err := apply(d2); err == nil || !strings.Contains(err.Error(), filepath.Join(d2, "a", "j")) {
 		t.Errorf("nested junction: err = %v", err)
 	}
 
@@ -288,10 +288,12 @@ func TestSecureDataDir_RefusesLinks(t *testing.T) {
 	os.Mkdir(d3, 0o700)
 	orig := filepath.Join(root, "orig.txt")
 	os.WriteFile(orig, []byte("x"), 0o600)
+	origBefore, _ := aces(t, readSD(t, orig))
+	origOwner := ownerOf(t, orig)
 	if err := os.Link(orig, filepath.Join(d3, "hl.key")); err != nil {
 		t.Skipf("hard links unavailable: %v", err)
 	}
-	if err := apply(d3); err == nil || !strings.Contains(err.Error(), "hl.key") {
+	if err := apply(d3); err == nil || !strings.Contains(err.Error(), filepath.Join(d3, "hl.key")) {
 		t.Errorf("hard link: err = %v", err)
 	}
 
@@ -300,17 +302,47 @@ func TestSecureDataDir_RefusesLinks(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Errorf("victim DACL changed: %+v -> %+v", before, after)
 	}
-	// A refused tree (junction or hard link below the folder) ends up with
-	// the folder already locked: protected DACL of exactly the SDDL's ACEs.
-	want, _ := aces(t, mustSD(t, DataDirSDDL+"(A;OICI;FA;;;"+me+")"))
+	// Checks run before any change, so a refused tree is left untouched.
 	for _, d := range []string{d2, d3} {
-		got, prot := aces(t, readSD(t, d))
-		if !prot || !reflect.DeepEqual(sorted(got), sorted(want)) {
-			t.Errorf("%s not locked after refusal: protected=%v aces=%+v", d, prot, got)
+		if _, prot := aces(t, readSD(t, d)); prot {
+			t.Errorf("%s was locked although refused", d)
 		}
+	}
+	// The hard link's target (outside the folder) was not rewritten.
+	if got, _ := aces(t, readSD(t, orig)); !reflect.DeepEqual(origBefore, got) || ownerOf(t, orig) != origOwner {
+		t.Errorf("hard link target changed: %+v -> %+v", origBefore, got)
 	}
 	// The refused root (a junction) was not touched at all.
 	if got, _ := aces(t, readSD(t, victim)); !reflect.DeepEqual(before, got) {
 		t.Errorf("victim changed")
+	}
+}
+
+// Setting an owner needs privileges a test lacks, so the owner is asserted at
+// the seam: SecureDataDir must ask for Administrators on every path, with the
+// SDDLs of the brief.
+func TestSecureDataDir_RequestsAdministratorsOwner(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o700)
+	os.WriteFile(filepath.Join(dir, "sub", "k"), []byte("x"), 0o600)
+	os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}"), 0o600)
+	type call struct{ path, sddl, owner string }
+	var calls []call
+	old := setSecurityFn
+	setSecurityFn = func(path, sddl, owner string) error { calls = append(calls, call{path, sddl, owner}); return nil }
+	t.Cleanup(func() { setSecurityFn = old })
+	if err := SecureDataDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]call{}
+	for _, c := range calls {
+		got[c.path] = c
+		if c.owner != "S-1-5-32-544" {
+			t.Errorf("%s: owner %s, want Administrators", c.path, c.owner)
+		}
+	}
+	if len(got) != 4 || got[dir].sddl != DataDirSDDL || got[filepath.Join(dir, "config.json")].sddl != ConfigSDDL ||
+		got[filepath.Join(dir, "sub")].sddl != "" || got[filepath.Join(dir, "sub", "k")].sddl != "" {
+		t.Errorf("calls = %+v", calls)
 	}
 }
