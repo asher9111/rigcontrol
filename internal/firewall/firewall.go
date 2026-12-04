@@ -35,17 +35,13 @@ func Ensure(port, discoveryPort int, out, errw io.Writer) {
 	if !supported || run == nil || port == 0 {
 		return
 	}
-	rules := []rule{{fmt.Sprintf("RigControl TCP %d", port), "TCP", port}}
-	if discoveryPort != 0 {
-		rules = append(rules, rule{fmt.Sprintf("RigControl UDP %d", discoveryPort), "UDP", discoveryPort})
-	}
-	for _, r := range rules {
-		_, code, err := run("netsh", "advfirewall", "firewall", "show", "rule", "name="+r.name)
+	for _, r := range rules(port, discoveryPort) {
+		exists, err := ruleExists(r.name)
 		if err != nil {
 			fmt.Fprintf(errw, "firewall: cannot check rule %s: %v\n", r.name, err)
 			return
 		}
-		if code == 0 {
+		if exists {
 			continue
 		}
 		if elevated != nil && !elevated() {
@@ -66,6 +62,63 @@ func Ensure(port, discoveryPort int, out, errw io.Writer) {
 			fmt.Fprintf(out, "firewall: added rule %s (Private, local subnet)\n", r.name)
 		}
 	}
+}
+
+// rules returns RigControl's rules for the peer API (TCP port) and discovery
+// (UDP discoveryPort, none when 0).
+func rules(port, discoveryPort int) []rule {
+	rs := []rule{{fmt.Sprintf("RigControl TCP %d", port), "TCP", port}}
+	if discoveryPort != 0 {
+		rs = append(rs, rule{fmt.Sprintf("RigControl UDP %d", discoveryPort), "UDP", discoveryPort})
+	}
+	return rs
+}
+
+// ruleExists reports whether a rule with exactly this name exists.
+func ruleExists(name string) (bool, error) {
+	_, code, err := run("netsh", "advfirewall", "firewall", "show", "rule", "name="+name)
+	return err == nil && code == 0, err
+}
+
+// Present reports whether all of RigControl's rules for these ports exist.
+// Checking needs no administrator rights. It is false where there is no
+// Windows Firewall.
+func Present(port, discoveryPort int) bool {
+	if !supported || run == nil || port == 0 {
+		return false
+	}
+	for _, r := range rules(port, discoveryPort) {
+		if ok, _ := ruleExists(r.name); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Remove deletes RigControl's rules for these ports by their exact names
+// ("RigControl TCP <port>", "RigControl UDP <discoveryPort>"). No other rule
+// is touched, and a rule that is already gone is not an error.
+func Remove(port, discoveryPort int) error {
+	if !supported || run == nil || port == 0 {
+		return nil
+	}
+	for _, r := range rules(port, discoveryPort) {
+		exists, err := ruleExists(r.name)
+		if err != nil {
+			return fmt.Errorf("firewall: cannot check rule %s: %w", r.name, err)
+		}
+		if !exists {
+			continue
+		}
+		out, code, err := run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+r.name)
+		if err != nil {
+			return fmt.Errorf("firewall: cannot delete rule %s: %w", r.name, err)
+		}
+		if code != 0 {
+			return fmt.Errorf("firewall: cannot delete rule %s: netsh exited %d: %s", r.name, code, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
 }
 
 func denied(output []byte) bool {

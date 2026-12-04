@@ -21,6 +21,7 @@ import (
 
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
+	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/discovery"
 	"rigcontrol/internal/jobs"
 	"rigcontrol/internal/localapi"
@@ -28,10 +29,15 @@ import (
 	"rigcontrol/internal/pairing"
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/peers"
+	"rigcontrol/internal/power"
 	"rigcontrol/internal/rpath"
 	"rigcontrol/internal/runners"
+	"rigcontrol/internal/session"
+	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/transfer"
 	"rigcontrol/internal/trust"
+	"rigcontrol/internal/update"
+	"rigcontrol/internal/winsvc"
 )
 
 const (
@@ -73,10 +79,65 @@ type Service struct {
 	stopErr  error
 }
 
+// deps are the node's replaceable collaborators (tests inject fakes).
+type deps struct {
+	system   sysinfo.System
+	desktop  desktop.Desktop
+	launcher session.Launcher
+	power    power.Power
+	updater  peerapi.Updater // nil: the real one, built in Start
+	exeSHA   func() string   // nil: update.OwnSHA
+}
+
+// Option customises Start.
+type Option func(*deps)
+
+// WithSystem replaces the host-inspection backend (default sysinfo.New()).
+func WithSystem(s sysinfo.System) Option { return func(d *deps) { d.system = s } }
+
+// WithDesktop replaces the desktop backend (default desktop.NewLocal()).
+func WithDesktop(dk desktop.Desktop) Option { return func(d *deps) { d.desktop = dk } }
+
+// WithLauncher sets how programs are started as the logged-in user (service
+// mode). Without it exec and start run as the node's own account.
+func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher = l } }
+
+// WithPower replaces the reboot/shutdown/logoff backend (default power.New()).
+// Tests must always inject a fake.
+func WithPower(p power.Power) Option { return func(d *deps) { d.power = p } }
+
+// WithUpdater replaces what stages pushed updates (default: an
+// update.Stager on this exe's folder, which refuses unless the node runs as
+// the installed service). Tests inject a fake.
+func WithUpdater(u peerapi.Updater) Option { return func(d *deps) { d.updater = u } }
+
+// WithExeSHA replaces the running exe's SHA-256 that the node reports
+// (GET /v1/version, /local/self). Tests use it to fake an update's outcome.
+func WithExeSHA(f func() string) Option { return func(d *deps) { d.exeSHA = f } }
+
+// newDeps applies options over the foreground defaults: sysinfo.New(),
+// desktop.NewLocal() and no Launcher.
+func newDeps(options []Option) deps {
+	d := deps{system: sysinfo.New(), desktop: desktop.NewLocal(), power: power.New()}
+	for _, o := range options {
+		o(&d)
+	}
+	return d
+}
+
+// buildRunners is the job manager's runner table.
+func buildRunners(d deps, machine string, dial func(machine, fp string) (transfer.Source, func(), error)) map[string]jobs.Runner {
+	return map[string]jobs.Runner{
+		jobs.KindPull: &runners.PullRunner{Dial: dial},
+		jobs.KindExec: runners.ExecRunner{Launcher: d.launcher, Machine: machine, Logf: logf},
+	}
+}
+
 // Start brings a node up. It fails without side effects on the network when
 // the control pipe, the peer port or the discovery port is already in use.
 // ctx bounds background work; call Stop to shut the node down.
-func Start(ctx context.Context, cfg config.Config) (svc *Service, err error) {
+func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Service, err error) {
+	d := newDeps(options)
 	if cfg.DataDir == "" {
 		return nil, errors.New("service: no data directory")
 	}
@@ -134,13 +195,20 @@ func Start(ctx context.Context, cfg config.Config) (svc *Service, err error) {
 	s.server.Audit = s.audit
 	s.server.Pairing = pairing.NewWindow(time.Now)
 	s.server.Peers = s.peers
+	s.server.System = d.system
+	s.server.Desktop = d.desktop
+	s.server.Launcher = d.launcher
+	s.server.Power = d.power
+	s.server.Update = d.updater
+	if s.server.Update == nil {
+		s.server.Update = update.New(update.Options{DataDir: cfg.DataDir, Service: winsvc.ServiceName, IsService: winsvc.IsService})
+	}
+	s.server.ExeSHA = d.exeSHA
+	s.server.Logf = logf
 	s.pool = localapi.NewPool(s.trust)
 	undo = append(undo, s.pool.Close)
 
-	s.jobs, err = jobs.NewManager(filepath.Join(cfg.DataDir, "jobs"), s.name, map[string]jobs.Runner{
-		jobs.KindPull: &runners.PullRunner{Dial: s.dial},
-		jobs.KindExec: runners.ExecRunner{},
-	}, nil)
+	s.jobs, err = jobs.NewManager(filepath.Join(cfg.DataDir, "jobs"), s.name, buildRunners(d, s.name, s.dial), nil)
 	if err != nil {
 		return nil, fmt.Errorf("service: jobs: %w", err)
 	}

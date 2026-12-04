@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -16,7 +17,9 @@ import (
 	"rigcontrol/internal/peerapi"
 )
 
-const nodeDownMsg = "the RigControl node isn't running on this PC — start it with `rc service run`"
+const accessDeniedMsg = "this Windows account isn't allowed to use RigControl on this PC — use the account that installed it or an elevated (admin) console"
+
+const nodeDownMsg = "RigControl isn't running on this PC — check `rc service status`; if it isn't installed, run `rc service install` in an admin console (or `rc service run` to try it without installing)"
 
 // apiError is a failure with a stable machine-readable code, shown as
 // {"error":{"code","message"}} under --json.
@@ -51,7 +54,7 @@ func dialNode(opts *Options) (*node, error) {
 		dial := tr.DialContext
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := dial(ctx, network, addr)
-			if err != nil && ctx.Err() == nil {
+			if err != nil && ctx.Err() == nil && !errors.Is(err, localapi.ErrUntrustedServer) {
 				return nil, &pipeDialError{err}
 			}
 			return c, err
@@ -123,10 +126,16 @@ func mapErr(err error, target string) error {
 	if errors.As(err, &ce) {
 		return err
 	}
+	if errors.Is(err, localapi.ErrUntrustedServer) {
+		return fail(ExitError, "untrusted_pipe", localapi.ErrUntrustedServer.Error())
+	}
 	var pe *peerapi.Error
 	if !errors.As(err, &pe) {
 		var pd *pipeDialError
 		if errors.As(err, &pd) {
+			if errors.Is(err, os.ErrPermission) { // ERROR_ACCESS_DENIED on Windows
+				return fail(ExitError, "access_denied", accessDeniedMsg)
+			}
 			return fail(ExitError, "node_down", nodeDownMsg)
 		}
 		// The request reached the node (or was cut short): a deadline or

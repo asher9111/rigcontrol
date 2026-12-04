@@ -51,11 +51,16 @@ func requireAbs(w http.ResponseWriter, paths ...string) bool {
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+	if err := decodeLimited(w, r, 1<<20, v); err != nil {
 		WriteError(w, http.StatusBadRequest, CodeBadRequest, "invalid JSON body: "+err.Error())
 		return false
 	}
 	return true
+}
+
+// decodeLimited decodes a JSON body of at most max bytes into v.
+func decodeLimited(w http.ResponseWriter, r *http.Request, max int64, v any) error {
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, max)).Decode(v)
 }
 
 func (s *Server) handleDisks(w http.ResponseWriter, r *http.Request) {

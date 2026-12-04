@@ -36,6 +36,12 @@ func defaultDataDir() string {
 	if d := os.Getenv("RC_DATA_DIR"); d != "" {
 		return d
 	}
+	return BuiltinDataDir()
+}
+
+// BuiltinDataDir is the data directory used when neither --data-dir nor
+// RC_DATA_DIR says otherwise (the Windows service sees no RC_DATA_DIR).
+func BuiltinDataDir() string {
 	if runtime.GOOS == "windows" {
 		return `C:\ProgramData\RigControl`
 	}

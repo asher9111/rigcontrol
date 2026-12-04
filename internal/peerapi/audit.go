@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"rigcontrol/internal/audit"
 )
@@ -22,11 +23,11 @@ const maxAuditBody = 64 << 10
 // secretKeys are argument names whose values are never logged.
 var secretKeys = map[string]bool{
 	"code": true, "proof": true, "ca_key": true, "key": true,
-	"msg_a": true, "msg_b": true, "joiner_confirm": true,
+	"text": true, "msg_a": true, "msg_b": true, "joiner_confirm": true,
 }
 
 // noBodyRoutes never have their request body logged.
-var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true}
+var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true, "POST /v1/update": true}
 
 // statusWriter records the status and byte count. It delegates Header (so
 // trailers work) and exposes Unwrap for http.ResponseController.
@@ -97,11 +98,34 @@ func auditArgs(r *http.Request) map[string]any {
 			}
 		}
 	}
+	if r.Pattern == "POST /v1/input" {
+		scrubInput(args)
+	}
 	redact(args)
 	if len(args) == 0 {
 		return nil
 	}
 	return args
+}
+
+// scrubInput replaces typed text by its length and drops any non-object body,
+// so what was typed never reaches the log (it may be a password).
+func scrubInput(args map[string]any) {
+	// Go's JSON decoding matches keys case-insensitively ("Text" is text).
+	for k, v := range args {
+		if !strings.EqualFold(k, "text") {
+			continue
+		}
+		if t, ok := v.(string); ok {
+			if n := utf8.RuneCountInString(t); n > 0 || args["text_len"] == nil {
+				args["text_len"] = n
+			}
+		}
+		delete(args, k)
+	}
+	if b, ok := args["body"].(string); !ok || !strings.HasPrefix(b, "[not captured") {
+		delete(args, "body")
+	}
 }
 
 func redact(v any) {

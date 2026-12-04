@@ -402,7 +402,7 @@ func TestCLI_JSONErrorShape(t *testing.T) {
 
 func TestCLI_TimeoutIsUnreachableNotNodeDown(t *testing.T) {
 	ns := testenv.Group(t, "rig", "work")
-	defer cli.SetDisksTimeout(time.Nanosecond)()
+	defer cli.SetDisksTimeout(-time.Nanosecond)() // already expired: a +1ns deadline races the clock tick
 	_, errs, code := ns[0].RC("--json", "disks", "work")
 	var e struct {
 		Error struct{ Code, Message string } `json:"error"`
@@ -421,7 +421,7 @@ func TestCLI_TimeoutIsUnreachableNotNodeDown(t *testing.T) {
 func TestCLI_JSONStderrAlwaysJSON(t *testing.T) {
 	ns := testenv.Group(t, "rig", "work")
 	// Every machine times out: each failure is a warning line, exit 3.
-	defer cli.SetDisksTimeout(time.Nanosecond)()
+	defer cli.SetDisksTimeout(-time.Nanosecond)() // already expired: a +1ns deadline races the clock tick
 	out, errs, code := ns[0].RC("--json", "disks")
 	if code != 3 || strings.TrimSpace(out) != "" {
 		t.Fatalf("code %d out %q %s", code, out, errs)

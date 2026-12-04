@@ -28,6 +28,24 @@ func goBinary(t *testing.T) string {
 	return p
 }
 
+func TestLinuxVet(t *testing.T) {
+	if testing.Short() {
+		t.Skip("cross-vet skipped with -short")
+	}
+	goBin := goBinary(t)
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// vet compiles the test files too, which build does not.
+	cmd := exec.Command(goBin, "vet", "./...")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("GOOS=linux go vet ./... failed: %v\n%s", err, out)
+	}
+}
+
 func TestLinuxBuild(t *testing.T) {
 	if testing.Short() {
 		t.Skip("cross-compile skipped with -short")

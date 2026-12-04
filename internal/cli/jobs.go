@@ -221,6 +221,9 @@ func jobExit(ref jobRef, j *jobs.Job) error {
 	if j.State == jobs.StateDone || (j.Spec.Kind == jobs.KindPull && code == ExitPartial) {
 		return ExitWith(code) // the command's own code, or a summary already shown
 	}
+	if strings.HasPrefix(j.Error, "no_user_session:") {
+		return fail(ExitError, "no_user_session", "nobody is logged in on "+ref.machine+" — log in there, or use --as system for console programs")
+	}
 	msg := j.Error
 	if msg == "" {
 		msg = "job " + ref.String() + " failed"

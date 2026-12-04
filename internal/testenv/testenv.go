@@ -27,6 +27,7 @@ type Node struct {
 	Svc  *service.Service // nil while stopped
 
 	t    *testing.T
+	opts []service.Option
 	addr string // peer API address, 127.0.0.1:port
 	hc   *http.Client
 }
@@ -41,7 +42,7 @@ func UniquePipe() string {
 // StartNode starts a node named name on loopback: temp DataDir, Port 0,
 // DiscoveryPort 0 (discovery off) and a unique pipe. It is stopped at the end
 // of the test.
-func StartNode(t *testing.T, name string) *Node {
+func StartNode(t *testing.T, name string, opts ...service.Option) *Node {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Name = name
@@ -53,10 +54,17 @@ func StartNode(t *testing.T, name string) *Node {
 	if err := cfg.Save(); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{Name: name, Cfg: cfg, t: t}
+	n := &Node{Name: name, Cfg: cfg, t: t, opts: withSafeDefaults(opts)}
 	n.Start()
 	t.Cleanup(n.Stop)
 	return n
+}
+
+// withSafeDefaults puts options first that keep a test node away from the real
+// machine: no power backend (the route answers 503) and no desktop (503).
+// Options the test passes come later and override them.
+func withSafeDefaults(opts []service.Option) []service.Option {
+	return append([]service.Option{service.WithPower(nil), service.WithDesktop(nil)}, opts...)
 }
 
 // Start (re)starts a stopped node with the same data dir and pipe. After the
@@ -66,7 +74,7 @@ func (n *Node) Start() {
 	if n.Svc != nil {
 		return
 	}
-	svc, err := service.Start(context.Background(), n.Cfg)
+	svc, err := service.Start(context.Background(), n.Cfg, n.opts...)
 	if err != nil {
 		n.t.Fatalf("start %s: %v", n.Name, err)
 	}
@@ -127,9 +135,20 @@ func (n *Node) RC(args ...string) (stdout, stderr string, code int) {
 // is off in tests).
 func Group(t *testing.T, names ...string) []*Node {
 	t.Helper()
+	return GroupWith(t, nil, names...)
+}
+
+// GroupWith is Group with each node started with opts(name) (when opts is
+// non-nil), e.g. to give each node its own fakes.
+func GroupWith(t *testing.T, opts func(name string) []service.Option, names ...string) []*Node {
+	t.Helper()
 	nodes := make([]*Node, len(names))
 	for i, name := range names {
-		nodes[i] = StartNode(t, name)
+		var o []service.Option
+		if opts != nil {
+			o = opts(name)
+		}
+		nodes[i] = StartNode(t, name, o...)
 	}
 	if len(nodes) == 0 {
 		return nodes

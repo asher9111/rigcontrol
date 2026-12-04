@@ -49,3 +49,26 @@ func TestSelf_ReportsReachableAddrs(t *testing.T) {
 		t.Fatalf("machines = %+v", ms)
 	}
 }
+
+// /local/self reports the running exe's SHA-256 (the update helper's health
+// check compares it with the pushed exe).
+func TestSelf_ReportsExeSHA(t *testing.T) {
+	g := peertest.NewGroup(t, "rig")
+	reg, err := peers.Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := NewPool(g[0].Trust)
+	g[0].Server.ExeSHA = func() string { return "abc123" }
+	a := New(Options{Name: "rig", Trust: g[0].Trust, Peers: reg, Server: g[0].Server, Pool: pool})
+	t.Cleanup(func() { a.Close(); pool.Close() })
+	rec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/local/self", nil))
+	var self struct {
+		Version   string `json:"version"`
+		ExeSHA256 string `json:"exe_sha256"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &self); err != nil || self.ExeSHA256 != "abc123" || self.Version == "" {
+		t.Fatalf("self = %+v, %v (%s)", self, err, rec.Body)
+	}
+}

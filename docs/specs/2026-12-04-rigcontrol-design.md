@@ -240,6 +240,11 @@ left (name, status line such as "NINA running", online dot). The right panel sho
 live screen thumbnail, action buttons (Full control, View only, Files, Terminal, Info, Power), every
 disk with a free-space bar, and running transfers with progress. Mockups are kept in
 `.superpowers/brainstorm/` (viewer-main-window.html, viewer-session-and-files.html).
+**Themes (owner request 2026-12-04, "I often use it at night"):** every viewer window (main, session,
+file manager, terminal) supports **Light** and **Dark**, switched from the title bar and remembered.
+The default follows Windows' app light/dark setting. No red night mode (owner decision). All colours
+come from theme tokens (CSS variables), never hard-coded per element. Mockup: `.superpowers/brainstorm/themes/viewer-themes.html`.
+The CLI prints no colours, so it follows the console's own dark theme.
 **GUI toolkit (my call):** Wails v2 (Go back end and HTML/CSS front end in WebView2, which ships with
 Windows 10/11). The chosen look is a modern flat UI, easy in HTML and hard in classic Win32. The
 remote screen is drawn on a canvas.

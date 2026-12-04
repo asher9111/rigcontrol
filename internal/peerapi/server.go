@@ -8,13 +8,18 @@ import (
 	"net/http"
 	"runtime"
 	"sync"
+	"time"
 
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
+	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/identity"
 	"rigcontrol/internal/jobs"
 	"rigcontrol/internal/pairing"
 	"rigcontrol/internal/peers"
+	"rigcontrol/internal/power"
+	"rigcontrol/internal/session"
+	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/trust"
 )
 
@@ -58,6 +63,31 @@ type Server struct {
 	Audit *audit.Log
 	// Jobs runs submitted jobs; nil makes the job routes answer 503.
 	Jobs *jobs.Manager
+	// System answers sysinfo, ps and kill; nil makes those routes answer 503.
+	System sysinfo.System
+	// Desktop answers screenshot and input; nil makes those routes answer 503.
+	Desktop desktop.Desktop
+	// Launcher starts programs as the logged-in user (service mode); nil
+	// starts them detached as the node's own account.
+	Launcher session.Launcher
+	// Power reboots, shuts down and logs off; nil makes POST /v1/power
+	// answer 503. Tests inject a fake: nothing else may call the real one.
+	Power power.Power
+	// HasUserSession reports whether anybody is logged in at the console
+	// (logoff is refused when not); nil asks the session package.
+	HasUserSession func() bool
+	// LogoffDelay is the wait before a requested log off runs; 0 means
+	// power.Delay. Reboot and shutdown pass power.Delay to the OS instead.
+	LogoffDelay time.Duration
+	// Update stages a pushed rc.exe (POST /v1/update); nil makes the route
+	// answer 503. Tests inject a fake or a Stager that never launches.
+	Update Updater
+	// ExeSHA, when non-nil, replaces update.OwnSHA as the hex SHA-256 of the
+	// running exe reported by GET /v1/version (tests).
+	ExeSHA func() string
+	// Logf receives background failures that no client can see; nil uses
+	// the standard logger.
+	Logf func(format string, args ...any)
 	// Pairing is the one-time pairing window (codes are made with
 	// Pairing.Open); nil means no code can be open. Set it before serving.
 	Pairing *pairing.Window
@@ -89,6 +119,11 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.registerFS()
 	s.registerFile()
 	s.registerJobs()
+	s.registerSystem()
+	s.registerPower()
+	s.registerUpdate()
+	s.registerDesktop()
+	s.registerStart()
 	s.registerTrust()
 	return s
 }
