@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestInfo_Sane(t *testing.T) {
@@ -91,5 +94,40 @@ func TestKill_RefusesSelfAndSystem(t *testing.T) {
 		if err := New().Kill(context.Background(), pid); !errors.Is(err, ErrProtected) {
 			t.Fatalf("pid %d: want ErrProtected, got %v", pid, err)
 		}
+	}
+}
+
+func TestKill_RejectsBadPIDs(t *testing.T) {
+	for _, pid := range []int{-1, math.MaxUint32 + 1} {
+		err := New().Kill(context.Background(), pid)
+		if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrProtected) {
+			t.Fatalf("pid %d: want plain invalid-pid error, got %v", pid, err)
+		}
+	}
+	if err := checkKillPID(os.Getpid() + 100000); err != nil {
+		t.Fatalf("ordinary pid rejected: %v", err)
+	}
+}
+
+func TestKill_NeverKillsCriticalProcess(t *testing.T) {
+	found := 0
+	for _, name := range []string{"csrss.exe", "wininit.exe"} {
+		ps, err := New().Processes(context.Background(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range ps {
+			found++
+			err := New().Kill(context.Background(), p.PID)
+			if err == nil {
+				t.Fatalf("Kill(%s pid %d) succeeded", p.Name, p.PID)
+			}
+			if !errors.Is(err, ErrProtected) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				t.Fatalf("Kill(%s pid %d): unexpected error %v", p.Name, p.PID, err)
+			}
+		}
+	}
+	if found == 0 {
+		t.Skip("no critical process visible")
 	}
 }

@@ -5,6 +5,7 @@ package sysinfo
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ var (
 	procGlobalMemoryStatusEx = modKernel32.NewProc("GlobalMemoryStatusEx")
 	procK32GetProcessMemInfo = modKernel32.NewProc("K32GetProcessMemoryInfo")
 	procWTSQuerySessionInfoW = modWtsapi32.NewProc("WTSQuerySessionInformationW")
+	procIsProcessCritical    = modKernel32.NewProc("IsProcessCritical")
 	procWTSFreeMemory        = modWtsapi32.NewProc("WTSFreeMemory")
 )
 
@@ -161,6 +163,9 @@ func (system) Processes(ctx context.Context, nameFilter string) ([]Process, erro
 		fillDetails(&p)
 		out = append(out, p)
 	}
+	if err != windows.ERROR_NO_MORE_FILES {
+		return nil, fmt.Errorf("process enumeration: %w", err)
+	}
 	return out, nil
 }
 
@@ -195,9 +200,20 @@ func fillDetails(p *Process) {
 	}
 }
 
-func (system) Kill(ctx context.Context, pid int) error {
+// checkKillPID rejects out-of-range and protected PIDs before any handle is opened.
+func checkKillPID(pid int) error {
+	if pid < 0 || int64(pid) > math.MaxUint32 {
+		return fmt.Errorf("invalid pid %d", pid)
+	}
 	if pid == pidIdle || pid == pidSystem || pid == os.Getpid() {
 		return fmt.Errorf("%w: pid %d", ErrProtected, pid)
+	}
+	return nil
+}
+
+func (system) Kill(ctx context.Context, pid int) error {
+	if err := checkKillPID(pid); err != nil {
+		return err
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
@@ -207,6 +223,11 @@ func (system) Kill(ctx context.Context, pid int) error {
 		return fmt.Errorf("open process %d: %w", pid, err)
 	}
 	defer windows.CloseHandle(h)
+	// Terminating a critical process (csrss, wininit, ...) bug-checks the machine.
+	var critical int32
+	if r, _, _ := procIsProcessCritical.Call(uintptr(h), uintptr(unsafe.Pointer(&critical))); r == 0 || critical != 0 {
+		return fmt.Errorf("%w: pid %d is critical or could not be verified", ErrProtected, pid)
+	}
 	if err := windows.TerminateProcess(h, 1); err != nil {
 		// A process that already exited (handle still open elsewhere) reports access denied.
 		var code uint32
