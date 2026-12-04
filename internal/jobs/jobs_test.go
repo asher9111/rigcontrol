@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -428,5 +429,154 @@ func TestConcurrentSubmit(t *testing.T) {
 		seen[id] = true
 		wait(t, m, id)
 		m.List()
+	}
+}
+
+func TestCancelAndCloseIgnoreRunnerResult(t *testing.T) {
+	// Runner returns (1, nil, nil) once killed, as an exec runner might.
+	mk := func() *fakeRunner {
+		return newFake(func(ctx context.Context, j *Job, out *Output) (int, any, error) {
+			<-ctx.Done()
+			return 1, nil, nil
+		})
+	}
+	r := mk()
+	m := newMgr(t, t.TempDir(), map[string]Runner{"exec": r})
+	j, _ := m.Submit(execSpec(), "x")
+	<-r.started
+	m.Cancel(j.ID)
+	if got := wait(t, m, j.ID); got.State != "cancelled" {
+		t.Fatalf("cancel => %q", got.State)
+	}
+
+	dir := t.TempDir()
+	r2 := mk()
+	m2, _ := NewManager(dir, "desk", map[string]Runner{"exec": r2}, time.Now)
+	j2, _ := m2.Submit(execSpec(), "x")
+	<-r2.started
+	m2.Close()
+	b, _ := os.ReadFile(filepath.Join(dir, j2.ID, "job.json"))
+	if !strings.Contains(string(b), `"state": "running"`) {
+		t.Fatalf("after Close: %s", b)
+	}
+}
+
+func TestRunningWriteFailureDoesNotRunRunner(t *testing.T) {
+	r := newFake(func(ctx context.Context, j *Job, out *Output) (int, any, error) { return 0, nil, nil })
+	m := newMgr(t, t.TempDir(), map[string]Runner{"exec": r})
+	m.persistHook = func(j *Job) error {
+		if j.State == StateRunning {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	j, _ := m.Submit(execSpec(), "x")
+	got := wait(t, m, j.ID)
+	if got.State != "failed" || !strings.Contains(got.Error, "disk full") {
+		t.Fatalf("%+v", got)
+	}
+	if r.count() != 0 {
+		t.Fatal("runner ran although running state was not recorded")
+	}
+}
+
+func TestFinishWriteFailureReported(t *testing.T) {
+	var logged []string
+	old := logf
+	logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+	defer func() { logf = old }()
+	r := newFake(func(ctx context.Context, j *Job, out *Output) (int, any, error) { return 0, nil, nil })
+	m := newMgr(t, t.TempDir(), map[string]Runner{"exec": r})
+	calls := 0
+	m.persistHook = func(j *Job) error {
+		if j.State == StateDone {
+			calls++
+			return errors.New("io error")
+		}
+		return nil
+	}
+	j, _ := m.Submit(execSpec(), "x")
+	got := wait(t, m, j.ID)
+	if got.State != "done" || !strings.Contains(got.Error, "state not persisted") {
+		t.Fatalf("%+v", got)
+	}
+	if calls != 2 {
+		t.Fatalf("persist attempts = %d, want 2 (one retry)", calls)
+	}
+	if len(logged) == 0 {
+		t.Fatal("nothing logged")
+	}
+}
+
+func TestLoadRecovery(t *testing.T) {
+	var logged []string
+	old := logf
+	logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+	defer func() { logf = old }()
+	dir := t.TempDir()
+	good := func(id string) []byte {
+		b, _ := json.Marshal(Job{ID: id, Machine: "desk", Spec: pullSpec(), State: "done", Finished: time.Now()})
+		return b
+	}
+	mk := func(id string, files map[string][]byte) {
+		os.MkdirAll(filepath.Join(dir, id), 0o755)
+		for n, b := range files {
+			os.WriteFile(filepath.Join(dir, id, n), b, 0o644)
+		}
+	}
+	mk("trunc000", map[string][]byte{"job.json": []byte(`{"id":"trunc`), "job.json.tmp": good("trunc000")})
+	mk("corrupt0", map[string][]byte{"job.json": []byte(`{"id":`)})
+	mk("empty000", nil)
+	mk("stale000", map[string][]byte{"job.json": good("stale000"), "job.json.tmp": []byte("junk")})
+	mk("oldbad00", map[string][]byte{"job.json": []byte(`x`)})
+	old8 := time.Now().Add(-8 * 24 * time.Hour)
+	os.Chtimes(filepath.Join(dir, "oldbad00"), old8, old8)
+
+	m := newMgr(t, dir, map[string]Runner{"pull": newFake(nil)})
+	if j, err := m.Get("trunc000"); err != nil || j.State != "done" {
+		t.Fatalf("tmp fallback failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "trunc000", "job.json.tmp")); !os.IsNotExist(err) {
+		t.Fatal("tmp not promoted")
+	}
+	if _, err := m.Get("stale000"); err != nil {
+		t.Fatal("good job lost")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "stale000", "job.json.tmp")); !os.IsNotExist(err) {
+		t.Fatal("stale tmp not removed")
+	}
+	for _, id := range []string{"corrupt0", "empty000", "oldbad00"} {
+		if _, err := m.Get(id); err == nil {
+			t.Fatalf("%s loaded", id)
+		}
+	}
+	// recent unusable folders are left (and logged); old ones removed.
+	if _, err := os.Stat(filepath.Join(dir, "corrupt0")); err != nil {
+		t.Fatal("recent corrupt folder removed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "oldbad00")); !os.IsNotExist(err) {
+		t.Fatal("old corrupt folder kept")
+	}
+	if len(logged) < 3 {
+		t.Fatalf("logged %v", logged)
+	}
+}
+
+func TestJobJSONFieldNames(t *testing.T) {
+	b, _ := json.Marshal(Job{ID: "a", Spec: pullSpec(), State: "queued", Created: time.Now()})
+	s := string(b)
+	for _, k := range []string{`"id"`, `"machine"`, `"requested_by"`, `"source_machine"`, `"dest_path"`, `"limit_bps"`, `"kind"`} {
+		if !strings.Contains(s, k) {
+			t.Fatalf("missing %s in %s", k, s)
+		}
+	}
+	for _, k := range []string{`"started"`, `"finished"`, `"exit_code"`, `"error"`, `"summary"`} {
+		if strings.Contains(s, k) {
+			t.Fatalf("unset %s present in %s", k, s)
+		}
+	}
+	e, _ := json.Marshal(ExecSpec{Argv: []string{"a"}})
+	if !strings.Contains(string(e), `"argv"`) || !strings.Contains(string(e), `"cwd"`) {
+		t.Fatal(string(e))
 	}
 }

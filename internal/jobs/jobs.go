@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,34 +43,59 @@ const retention = 7 * 24 * time.Hour
 var ErrNotFound = errors.New("jobs: no such job")
 
 type PullSpec struct {
-	SourceMachine, SourcePath, DestPath, Glob, Newer string
-	Recursive, Checksum                              bool
-	LimitBps                                         int64
-	Parallel                                         int
+	SourceMachine string `json:"source_machine"`
+	SourcePath    string `json:"source_path"`
+	DestPath      string `json:"dest_path"`
+	Glob          string `json:"glob"`
+	Newer         string `json:"newer"`
+	Recursive     bool   `json:"recursive"`
+	Checksum      bool   `json:"checksum"`
+	LimitBps      int64  `json:"limit_bps"`
+	Parallel      int    `json:"parallel"`
 }
 
 type ExecSpec struct {
-	Argv             []string
-	Cwd, Timeout, As string
+	Argv    []string `json:"argv"`
+	Cwd     string   `json:"cwd"`
+	Timeout string   `json:"timeout"`
+	As      string   `json:"as"`
 }
 
 type Spec struct {
-	Kind string // pull|exec
-	Pull *PullSpec
-	Exec *ExecSpec
+	Kind string    `json:"kind"` // pull|exec
+	Pull *PullSpec `json:"pull"`
+	Exec *ExecSpec `json:"exec"`
 }
 
 type Job struct {
-	ID, Machine string
-	Spec        Spec
-	State       string // queued|running|done|failed|cancelled|interrupted
-	RequestedBy string
-	Created     time.Time
-	Started     time.Time
-	Finished    time.Time
-	ExitCode    *int
-	Error       string
-	Summary     json.RawMessage
+	ID          string          `json:"id"`
+	Machine     string          `json:"machine"`
+	Spec        Spec            `json:"spec"`
+	State       string          `json:"state"` // queued|running|done|failed|cancelled|interrupted
+	RequestedBy string          `json:"requested_by"`
+	Created     time.Time       `json:"created"`
+	Started     time.Time       `json:"started"`
+	Finished    time.Time       `json:"finished"`
+	ExitCode    *int            `json:"exit_code,omitempty"`
+	Error       string          `json:"error,omitempty"`
+	Summary     json.RawMessage `json:"summary,omitempty"`
+}
+
+// MarshalJSON omits Started/Finished while unset instead of printing year 0001.
+func (j Job) MarshalJSON() ([]byte, error) {
+	type plain Job
+	aux := struct {
+		plain
+		Started  *time.Time `json:"started,omitempty"`
+		Finished *time.Time `json:"finished,omitempty"`
+	}{plain: plain(j)}
+	if !j.Started.IsZero() {
+		aux.Started = &j.Started
+	}
+	if !j.Finished.IsZero() {
+		aux.Finished = &j.Finished
+	}
+	return json.Marshal(aux)
 }
 
 func (j *Job) clone() *Job {
@@ -93,6 +119,10 @@ func terminal(state string) bool {
 }
 
 // Runner executes one job. It must return promptly once ctx is cancelled.
+// The manager decides the terminal state from its own context first: after
+// Cancel the job is "cancelled", and during node shutdown it stays "running"
+// for Resume, whatever the runner returns (even (code, nil, nil) from a killed
+// process). Only otherwise does a non-nil error mean "failed".
 type Runner interface {
 	Run(ctx context.Context, j *Job, out *Output) (exitCode int, summary any, err error)
 }
@@ -136,6 +166,8 @@ type Manager struct {
 	mu     sync.Mutex
 	jobs   map[string]*entry
 	closed bool
+
+	persistHook func(*Job) error // test hook: fail a persist
 }
 
 // NewManager loads any persisted jobs from dir (unreadable job.json files are
@@ -157,17 +189,58 @@ func NewManager(dir, machine string, runners map[string]Runner, now func() time.
 		if !de.IsDir() {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(dir, de.Name(), "job.json"))
-		if err != nil {
-			continue
-		}
-		var j Job
-		if json.Unmarshal(b, &j) != nil || j.ID != de.Name() {
-			continue
-		}
-		m.jobs[j.ID] = newEntry(&j)
+		m.load(de.Name())
 	}
 	return m, nil
+}
+
+// logf reports recovery problems (stderr by default; tests override it).
+var logf = log.Printf
+
+func readJob(path, id string) (*Job, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var j Job
+	if err := json.Unmarshal(b, &j); err != nil {
+		return nil, err
+	}
+	if j.ID != id {
+		return nil, fmt.Errorf("id %q does not match folder %q", j.ID, id)
+	}
+	return &j, nil
+}
+
+// load recovers one job folder. job.json is the source of truth; if it is
+// missing or corrupt (e.g. power loss mid-write) job.json.tmp, the last fully
+// synced write, is used instead. A folder with neither is logged and, when
+// older than the retention period, removed; a recent one is left alone (it
+// may be a Submit that crashed before its first write) but is not listed.
+func (m *Manager) load(id string) {
+	d := m.jobDir(id)
+	p := filepath.Join(d, "job.json")
+	j, err := readJob(p, id)
+	if err != nil {
+		var terr error
+		if j, terr = readJob(p+".tmp", id); terr == nil {
+			logf("jobs: %s: job.json unusable (%v); recovered from job.json.tmp", id, err)
+			if rerr := os.Rename(p+".tmp", p); rerr != nil {
+				logf("jobs: %s: restoring job.json: %v", id, rerr)
+			}
+		}
+	} else {
+		os.Remove(p + ".tmp") // stale leftover from an interrupted write
+	}
+	if j == nil {
+		logf("jobs: %s: no usable job.json (%v); not loaded", id, err)
+		if fi, serr := os.Stat(d); serr == nil && m.now().Sub(fi.ModTime()) > retention {
+			logf("jobs: %s: older than retention, removing folder", id)
+			os.RemoveAll(d)
+		}
+		return
+	}
+	m.jobs[id] = newEntry(j)
 }
 
 func newEntry(j *Job) *entry {
@@ -188,22 +261,37 @@ func newID() (string, error) {
 
 func (m *Manager) jobDir(id string) string { return filepath.Join(m.dir, id) }
 
-// persist writes job.json atomically. Caller holds m.mu.
+// persist writes job.json atomically: temp file, fsync, rename. Caller holds m.mu.
 func (m *Manager) persist(j *Job) error {
+	if m.persistHook != nil {
+		if err := m.persistHook(j); err != nil {
+			return err
+		}
+	}
 	b, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
 		return err
 	}
 	p := filepath.Join(m.jobDir(j.ID), "job.json")
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, p); err != nil {
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, p)
+	}
+	if err != nil {
 		os.Remove(tmp)
-		return err
 	}
-	return nil
+	return err
 }
 
 func (m *Manager) validate(spec Spec) error {
@@ -287,7 +375,13 @@ func (m *Manager) run(ctx context.Context, e *entry) {
 	}
 	e.job.State = StateRunning
 	e.job.Started = m.now()
-	m.persist(e.job)
+	if perr := m.persist(e.job); perr != nil {
+		// Disk would still say queued, and Resume re-runs queued jobs: never
+		// start work whose state we could not record.
+		m.finish(e, StateFailed, nil, nil, "could not record running state: "+perr.Error())
+		m.mu.Unlock()
+		return
+	}
 	snap := e.job.clone()
 	m.mu.Unlock()
 
@@ -305,19 +399,20 @@ func (m *Manager) run(ctx context.Context, e *entry) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Classify by context first: a runner may return (code, nil, nil) when
+	// its killed process exits, which must not look like success.
 	switch {
-	case e.cancelRequested && runErr != nil:
+	case e.cancelRequested:
 		m.finish(e, StateCancelled, nil, nil, "")
-	case runErr == nil:
-		m.finish(e, StateDone, &code, summary, "")
 	case m.ctx.Err() != nil:
 		// Manager shutting down: leave the job "running" on disk so Resume
 		// re-runs (pull) or marks it interrupted (exec) next start.
 		e.running = false
 		e.notify() // wake followers; they also watch m.ctx
-		return
-	default:
+	case runErr != nil:
 		m.finish(e, StateFailed, &code, summary, runErr.Error())
+	default:
+		m.finish(e, StateDone, &code, summary, "")
 	}
 }
 
@@ -346,7 +441,18 @@ func (m *Manager) finish(e *entry, state string, code *int, summary any, errMsg 
 			j.Summary = b
 		}
 	}
-	m.persist(j)
+	perr := m.persist(j)
+	if perr != nil {
+		perr = m.persist(j) // one retry
+	}
+	if perr != nil {
+		logf("jobs: %s: recording state %s failed: %v", j.ID, state, perr)
+		msg := "state not persisted: " + perr.Error()
+		if j.Error != "" {
+			msg = j.Error + "; " + msg
+		}
+		j.Error = msg
+	}
 	e.running = false
 	close(e.done)
 	e.notify()
