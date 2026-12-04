@@ -230,6 +230,21 @@ func (r *Registry) Rename(name, alias string) error {
 	return r.commit(next)
 }
 
+// ByFingerprint finds the peer with key fingerprint fp.
+func (r *Registry) ByFingerprint(fp string) (Peer, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if fp == "" {
+		return Peer{}, false
+	}
+	for _, p := range r.peers {
+		if p.Fingerprint == fp {
+			return p, true
+		}
+	}
+	return Peer{}, false
+}
+
 // All returns a copy of the peers.
 func (r *Registry) All() []Peer {
 	r.mu.Lock()

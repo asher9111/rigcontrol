@@ -27,9 +27,10 @@ const (
 
 // PullRunner runs pull jobs on this node.
 type PullRunner struct {
-	// Dial connects to the named machine. The returned func releases the
+	// Dial connects to the source machine, identified by fingerprint when
+	// fp is non-empty, else by name. The returned func releases the
 	// connection and is called when the job ends.
-	Dial func(machine string) (transfer.Source, func(), error)
+	Dial func(machine, fp string) (transfer.Source, func(), error)
 	// RetryWindow and Backoff are passed to the Puller (zero = its defaults).
 	RetryWindow time.Duration
 	Backoff     func(attempt int) time.Duration
@@ -48,7 +49,7 @@ func (r *PullRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (in
 		}
 		newer = d
 	}
-	src, closeSrc, err := r.Dial(spec.SourceMachine)
+	src, closeSrc, err := r.Dial(spec.SourceMachine, spec.SourceFingerprint)
 	if err != nil {
 		return dialCode(err), nil, err
 	}

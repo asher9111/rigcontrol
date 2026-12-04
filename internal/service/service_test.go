@@ -440,3 +440,52 @@ func TestTrustChange_ClosesPairingWindow(t *testing.T) {
 		}
 	}
 }
+
+// A pull job's source fingerprint decides which machine is read from; the
+// name is only a label (it may be an alias the destination does not know).
+func TestPullJob_SourceByFingerprint(t *testing.T) {
+	ns := testenv.Group(t, "rig", "work")
+	rig, work := ns[0], ns[1]
+	src := filepath.Join(work.Cfg.DataDir, "f.fits")
+	if err := os.WriteFile(src, []byte("frame"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	run := func(machine, fp string) *jobs.Job {
+		t.Helper()
+		j, err := rig.Peer("rig").SubmitJob(ctx, jobs.Spec{Kind: jobs.KindPull, Pull: &jobs.PullSpec{
+			SourceMachine: machine, SourceFingerprint: fp, SourcePath: src, DestPath: filepath.Join(t.TempDir(), "f.fits"),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j, err = rig.Peer("rig").WaitJob(ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	workFP := work.Svc.Trust().Fingerprint()
+	if j := run("an-alias-rig-never-heard-of", workFP); j.State != jobs.StateDone {
+		t.Fatalf("by fingerprint: %s %s", j.State, j.Error)
+	}
+	if j := run("work", ""); j.State != jobs.StateDone {
+		t.Fatalf("by name (no fingerprint): %s %s", j.State, j.Error)
+	}
+	// A fingerprint nobody has never falls back to the name.
+	if j := run("work", strings.Repeat("ab", 16)); j.State != jobs.StateFailed || !strings.Contains(j.Error, "unknown machine") {
+		t.Fatalf("unknown fingerprint: %s %s", j.State, j.Error)
+	}
+	// This node's own fingerprint reads locally.
+	local := filepath.Join(t.TempDir(), "local.fits")
+	os.WriteFile(local, []byte("x"), 0o644)
+	j, err := rig.Peer("rig").SubmitJob(ctx, jobs.Spec{Kind: jobs.KindPull, Pull: &jobs.PullSpec{
+		SourceMachine: "whatever", SourceFingerprint: rig.Svc.Trust().Fingerprint(), SourcePath: local, DestPath: filepath.Join(t.TempDir(), "copy.fits"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, err = rig.Peer("rig").WaitJob(ctx, j.ID); err != nil || j.State != jobs.StateDone {
+		t.Fatalf("self by fingerprint: %+v %v", j, err)
+	}
+}

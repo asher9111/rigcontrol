@@ -110,8 +110,19 @@ func runTransfer(cmd *cobra.Command, opts *Options, n *node, srcArg, dstArg stri
 	if err != nil {
 		return err
 	}
+	// The job runs on the destination, which may not know this PC's aliases:
+	// send canonical names, and the source's fingerprint.
+	src, err := n.resolveMachine(ctx, srcM)
+	if err != nil {
+		return err
+	}
+	dst, err := n.resolveMachine(ctx, dstM)
+	if err != nil {
+		return err
+	}
+	dstM = dst.Name
 	spec := jobs.Spec{Kind: jobs.KindPull, Pull: &jobs.PullSpec{
-		SourceMachine: srcM, SourcePath: srcP, DestPath: dstP,
+		SourceMachine: src.Name, SourceFingerprint: src.Fingerprint, SourcePath: srcP, DestPath: dstP,
 		Glob: f.glob, Checksum: f.checksum, LimitBps: limit, Parallel: f.parallel,
 		// The runner stats the source: a folder is copied with everything
 		// below it, a file ignores the flag. So -r only matters for what it

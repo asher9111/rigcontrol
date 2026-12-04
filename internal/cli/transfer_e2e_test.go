@@ -436,3 +436,49 @@ func TestE2E_ExecNonUTF8OutputByteExact(t *testing.T) {
 		t.Fatalf("output --follow: %d out=%q want %q err=%q", code, out, raw, errs)
 	}
 }
+
+// Aliases are names only the issuing PC knows: they are resolved there, and
+// the source machine travels to the destination by fingerprint.
+func TestE2E_TransfersWithAliases(t *testing.T) {
+	ns := testenv.Group(t, "rig", "work", "nas")
+	rig, work := ns[0], ns[1]
+	for _, a := range [][2]string{{"rig", "obs"}, {"nas", "store"}} {
+		if _, errs, code := work.RC("rename", a[0], a[1]); code != 0 {
+			t.Fatalf("rename %v: %d %s", a, code, errs)
+		}
+	}
+	src := makeTree(t)
+
+	// cp between two aliases from a third machine: the job runs on nas,
+	// which has never heard of "obs".
+	dst := filepath.Join(t.TempDir(), "cp")
+	out, errs, code := work.RC("cp", "obs:"+src, "store:"+dst)
+	if code != 0 {
+		t.Fatalf("cp: %d\n%s\n%s", code, out, errs)
+	}
+	if !regexp.MustCompile(`(?m)^job: nas/[0-9a-f]+$`).MatchString(errs) {
+		t.Errorf("job should live on nas: %q", errs)
+	}
+	sameTree(t, src, dst)
+	out, _, code = work.RC("jobs", "store", "--json")
+	if code != 0 || !strings.Contains(out, `"source_machine": "rig"`) || !strings.Contains(out, `"source_fingerprint": "`+rig.Svc.Trust().Fingerprint()+`"`) {
+		t.Fatalf("job spec should name rig by name and fingerprint: %d\n%s", code, out)
+	}
+
+	// push to an alias, pull from an alias
+	dst = filepath.Join(t.TempDir(), "push")
+	if out, errs, code := work.RC("push", src, "store:"+dst); code != 0 {
+		t.Fatalf("push: %d\n%s\n%s", code, out, errs)
+	}
+	sameTree(t, src, dst)
+	dst = filepath.Join(t.TempDir(), "pull")
+	if out, errs, code := work.RC("pull", "obs:"+src, dst); code != 0 {
+		t.Fatalf("pull: %d\n%s\n%s", code, out, errs)
+	}
+	sameTree(t, src, dst)
+
+	// an unknown machine is refused before anything is submitted
+	if _, errs, code := work.RC("cp", "nowhere:"+src, "store:"+dst); code != 1 || !strings.Contains(errs, "unknown machine nowhere") {
+		t.Fatalf("unknown source: %d %s", code, errs)
+	}
+}

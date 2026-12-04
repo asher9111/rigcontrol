@@ -46,14 +46,18 @@ var ErrNotFound = errors.New("jobs: no such job")
 
 type PullSpec struct {
 	SourceMachine string `json:"source_machine"`
-	SourcePath    string `json:"source_path"`
-	DestPath      string `json:"dest_path"`
-	Glob          string `json:"glob"`
-	Newer         string `json:"newer"`
-	Recursive     bool   `json:"recursive"`
-	Checksum      bool   `json:"checksum"`
-	LimitBps      int64  `json:"limit_bps"`
-	Parallel      int    `json:"parallel"`
+	// SourceFingerprint, when set, identifies the source machine; the
+	// destination finds it by key, so a name or alias only the submitting PC
+	// knows still works. Empty: SourceMachine is resolved by name.
+	SourceFingerprint string `json:"source_fingerprint,omitempty"`
+	SourcePath        string `json:"source_path"`
+	DestPath          string `json:"dest_path"`
+	Glob              string `json:"glob"`
+	Newer             string `json:"newer"`
+	Recursive         bool   `json:"recursive"`
+	Checksum          bool   `json:"checksum"`
+	LimitBps          int64  `json:"limit_bps"`
+	Parallel          int    `json:"parallel"`
 }
 
 type ExecSpec struct {

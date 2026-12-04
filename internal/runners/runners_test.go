@@ -171,7 +171,7 @@ func pullSpec(dst string) jobs.Spec {
 func TestPullRunner_WaitsForSourceToComeUp(t *testing.T) {
 	src := &flakySource{failN: 3}
 	pr := &runners.PullRunner{
-		Dial:        func(string) (transfer.Source, func(), error) { return src, func() {}, nil },
+		Dial:        func(string, string) (transfer.Source, func(), error) { return src, func() {}, nil },
 		RetryWindow: 5 * time.Second,
 		Backoff:     func(int) time.Duration { return time.Millisecond },
 	}
@@ -186,7 +186,7 @@ func TestPullRunner_WaitsForSourceToComeUp(t *testing.T) {
 func TestPullRunner_UnreachableAfterWindowIsExit3(t *testing.T) {
 	src := &flakySource{failN: -1}
 	pr := &runners.PullRunner{
-		Dial:        func(string) (transfer.Source, func(), error) { return src, func() {}, nil },
+		Dial:        func(string, string) (transfer.Source, func(), error) { return src, func() {}, nil },
 		RetryWindow: 150 * time.Millisecond,
 		Backoff:     func(int) time.Duration { return 10 * time.Millisecond },
 	}

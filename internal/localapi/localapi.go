@@ -84,6 +84,7 @@ func New(o Options) *API {
 	}
 	a.mux.HandleFunc("GET /local/self", a.handleSelf)
 	a.mux.HandleFunc("GET /local/machines", a.handleMachines)
+	a.mux.HandleFunc("GET /local/resolve", a.handleResolve)
 	a.mux.Handle("POST /local/peers/add", a.audited(a.handlePeersAdd))
 	a.mux.Handle("POST /local/peers/rename", a.audited(a.handlePeersRename))
 	a.registerGroup()
@@ -227,6 +228,30 @@ func (a *API) self() selfResp {
 
 func (a *API) handleSelf(w http.ResponseWriter, r *http.Request) {
 	peerapi.WriteJSON(w, http.StatusOK, a.self())
+}
+
+// Resolved is a machine name or alias resolved by /local/resolve.
+type Resolved struct {
+	Name        string `json:"name"`        // the canonical (registry) name
+	Fingerprint string `json:"fingerprint"` // "" when none is known
+	Self        bool   `json:"self"`
+}
+
+// handleResolve resolves ?machine= (a name or alias) to the machine's
+// canonical name and fingerprint, so a request that runs on another machine
+// can name it unambiguously.
+func (a *API) handleResolve(w http.ResponseWriter, r *http.Request) {
+	machine := r.URL.Query().Get("machine")
+	if a.isSelf(machine) {
+		peerapi.WriteJSON(w, http.StatusOK, Resolved{Name: a.o.Name, Fingerprint: a.o.Trust.Fingerprint(), Self: true})
+		return
+	}
+	p, err := a.o.Peers.Resolve(machine)
+	if err != nil {
+		peerapi.WriteError(w, http.StatusNotFound, CodeUnknownMachine, "unknown machine: "+machine)
+		return
+	}
+	peerapi.WriteJSON(w, http.StatusOK, Resolved{Name: p.Name, Fingerprint: p.Fingerprint})
 }
 
 // isSelf reports whether machine names this node.

@@ -235,17 +235,27 @@ func (s *Service) isSelf(machine string) bool {
 	return cn != "" && strings.EqualFold(machine, cn)
 }
 
-// dial is PullRunner.Dial: it resolves machine through the registry (this
+// dial is PullRunner.Dial: it resolves the machine through the registry (this
 // node itself over loopback) to a pooled client pinned to the machine's
-// fingerprint. It does no network I/O; the Puller owns retries.
-func (s *Service) dial(machine string) (transfer.Source, func(), error) {
-	if machine == "" || s.isSelf(machine) {
+// fingerprint. A fingerprint, when given, decides which machine is meant
+// (the name may be an alias only the submitting PC knows). It does no
+// network I/O; the Puller owns retries.
+func (s *Service) dial(machine, fp string) (transfer.Source, func(), error) {
+	if fp == s.trust.Fingerprint() || (fp == "" && (machine == "" || s.isSelf(machine))) {
 		c, err := s.pool.Client(s.trust.Fingerprint(), s.selfDial)
 		return c, nil, err
 	}
-	p, err := s.peers.Resolve(machine)
-	if err != nil {
-		return nil, nil, err
+	var p peers.Peer
+	if fp != "" {
+		var ok bool
+		if p, ok = s.peers.ByFingerprint(fp); !ok {
+			return nil, nil, fmt.Errorf("%w: %s (no machine with fingerprint %s is known here; run rc machines or rc add on %s)", peers.ErrUnknownMachine, machine, fp, s.name)
+		}
+	} else {
+		var err error
+		if p, err = s.peers.Resolve(machine); err != nil {
+			return nil, nil, err
+		}
 	}
 	if p.Addr == "" || p.Fingerprint == "" {
 		return nil, nil, fmt.Errorf("no known address for %s (use rc add <ip>)", p.Name)

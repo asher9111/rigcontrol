@@ -106,6 +106,13 @@ func (n *node) selfName(ctx context.Context) (string, error) {
 	return n.self, nil
 }
 
+// resolveMachine resolves a machine name or alias through this PC's node.
+func (n *node) resolveMachine(ctx context.Context, machine string) (localapi.Resolved, error) {
+	var r localapi.Resolved
+	err := n.local(ctx, http.MethodGet, "/local/resolve?machine="+url.QueryEscape(machine), nil, &r)
+	return r, mapErr(err, machine)
+}
+
 // mapErr turns an error from the local API into a CLI error with the right
 // exit code. target names the machine (or address) the call was about.
 func mapErr(err error, target string) error {

@@ -25,7 +25,7 @@ import (
 // the given peers.
 func jobNode(t *testing.T, n *peertest.Node, peers ...*peertest.Node) {
 	t.Helper()
-	pull := &runners.PullRunner{Dial: func(machine string) (transfer.Source, func(), error) {
+	pull := &runners.PullRunner{Dial: func(machine, _ string) (transfer.Source, func(), error) {
 		for _, p := range peers {
 			if p.Name == machine {
 				c := peerapi.NewClient(n.Trust, p.Addr)
