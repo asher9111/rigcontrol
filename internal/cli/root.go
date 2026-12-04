@@ -1,0 +1,56 @@
+// Package cli implements the rc command line.
+package cli
+
+import (
+	"io"
+
+	"github.com/spf13/cobra"
+)
+
+// Options holds the persistent flags shared by all subcommands.
+type Options struct {
+	JSON    bool
+	DataDir string
+	Pipe    string
+}
+
+// commandBuilders is the registration list; later files add to it from init().
+var commandBuilders []func(*Options) *cobra.Command
+
+// Register adds a subcommand constructor to the root command.
+func Register(b func(*Options) *cobra.Command) {
+	commandBuilders = append(commandBuilders, b)
+}
+
+// NewRoot builds the root command with all registered subcommands.
+func NewRoot(stdout, stderr io.Writer) *cobra.Command {
+	opts := &Options{}
+	root := &cobra.Command{
+		Use:           "rc",
+		Short:         "RigControl: remote control for PCs on your LAN",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE:          func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+	}
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	pf := root.PersistentFlags()
+	pf.BoolVar(&opts.JSON, "json", false, "output JSON")
+	pf.StringVar(&opts.DataDir, "data-dir", "", "data directory (default from RC_DATA_DIR)")
+	pf.StringVar(&opts.Pipe, "pipe", "", "node control pipe name")
+	for _, b := range commandBuilders {
+		root.AddCommand(b(opts))
+	}
+	return root
+}
+
+// Execute runs rc with args and returns the process exit code.
+func Execute(args []string, stdout, stderr io.Writer) int {
+	root := NewRoot(stdout, stderr)
+	root.SetArgs(args)
+	if err := root.Execute(); err != nil {
+		io.WriteString(stderr, "error: "+err.Error()+"\n")
+		return 1
+	}
+	return 0
+}
