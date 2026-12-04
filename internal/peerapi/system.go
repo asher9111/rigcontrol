@@ -5,8 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"time"
+
+	"log"
 
 	"rigcontrol/internal/desktop"
+	"rigcontrol/internal/power"
+	"rigcontrol/internal/session"
 	"rigcontrol/internal/sysinfo"
 )
 
@@ -20,6 +25,10 @@ func (s *Server) registerSystem() {
 	s.Mux.Handle("GET /v1/sysinfo", s.Member(s.handleSysInfo))
 	s.Mux.Handle("GET /v1/ps", s.Member(s.handlePs))
 	s.Mux.Handle("POST /v1/kill", s.Member(s.handleKill))
+}
+
+func (s *Server) registerPower() {
+	s.Mux.Handle("POST /v1/power", s.Member(s.handlePower))
 }
 
 // systemOrFail returns the System, or answers 503 when the node has none.
@@ -163,4 +172,75 @@ func (c *Client) Processes(ctx context.Context, name string) ([]sysinfo.Process,
 // (no such PID) or sysinfo.ErrProtected via errors.Is, and is also a *Error.
 func (c *Client) Kill(ctx context.Context, pid int) error {
 	return mapKill(c.Do(ctx, http.MethodPost, "/v1/kill", map[string]int{"pid": pid}, nil))
+}
+
+// handlePower accepts a reboot, shutdown or logoff and answers 202 at once;
+// the machine acts power.Delay later, after the reply and the audit entry are
+// out. A failure after the 202 can only be logged.
+func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
+	if s.Power == nil {
+		WriteError(w, http.StatusServiceUnavailable, CodeUnavailable, notAvailable)
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	pw := s.Power
+	reason := "RigControl: " + req.Action + " requested by " + PeerFrom(r.Context()).Name
+	var run func() error
+	switch req.Action {
+	case "reboot":
+		run = func() error { return pw.Reboot(power.Delay, reason) }
+	case "shutdown":
+		run = func() error { return pw.Shutdown(power.Delay, reason) }
+	case "logoff":
+		has := s.HasUserSession
+		if has == nil {
+			has = func() bool { _, ok := session.ActiveSession(); return ok }
+		}
+		if !has() {
+			WriteError(w, http.StatusConflict, CodeNoUserSession, session.ErrNoUserSession.Error())
+			return
+		}
+		run = pw.Logoff
+	default:
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, "action must be reboot, shutdown or logoff")
+		return
+	}
+	logf := s.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	action := req.Action
+	exec := func() {
+		if err := run(); err != nil {
+			logf("power %s failed: %v", action, err)
+		}
+	}
+	if action == "logoff" {
+		// Logoff has no OS countdown: wait here instead.
+		d := s.LogoffDelay
+		if d == 0 {
+			d = power.Delay
+		}
+		time.AfterFunc(d, exec)
+	} else {
+		// The OS counts power.Delay down itself.
+		go exec()
+	}
+	WriteJSON(w, http.StatusAccepted, map[string]any{"action": action, "delay_s": int(power.Delay / time.Second)})
+}
+
+// Power asks the peer to "reboot", "shutdown" or "logoff" in power.Delay. The
+// error matches session.ErrNoUserSession when a logoff finds nobody logged in.
+func (c *Client) Power(ctx context.Context, action string) error {
+	err := c.Do(ctx, http.MethodPost, "/v1/power", map[string]string{"action": action}, nil)
+	var pe *Error
+	if errors.As(err, &pe) && pe.Code == CodeNoUserSession {
+		err = &remoteError{pe, session.ErrNoUserSession}
+	}
+	return err
 }

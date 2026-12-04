@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"rigcontrol/internal/power"
 	"rigcontrol/internal/rpath"
 	"rigcontrol/internal/session"
 	"rigcontrol/internal/sysinfo"
@@ -19,6 +20,7 @@ func init() {
 	Register(newPsCmd)
 	Register(newKillCmd)
 	Register(newStartCmd)
+	Register(newPowerCmd)
 }
 
 // machineArg validates a machine argument.
@@ -245,5 +247,54 @@ own window, and return at once with its PID. Use it for GUI programs; use
 		}),
 	}
 	cmd.Flags().StringVar(&cwd, "cwd", "", "working folder on the machine")
+	return cmd
+}
+
+func newPowerCmd(opts *Options) *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "power <machine> reboot|shutdown|logoff --yes",
+		Short: "Reboot, shut down or log off a machine (after 10 seconds)",
+		Long: `Reboot or shut down a machine, or log off its console user. --yes is required:
+the machine goes away. The action runs 10 seconds after the request is accepted.
+A shut-down machine cannot be started again from here.`,
+		Example: "  rc power rig reboot --yes\n  rc power rig logoff --yes",
+		Args:    UsageArgs(cobra.ExactArgs(2)),
+		RunE: withNode(opts, func(cmd *cobra.Command, n *node, args []string) error {
+			machine, err := machineArg(args[0])
+			if err != nil {
+				return err
+			}
+			action := strings.ToLower(args[1])
+			var done string
+			switch action {
+			case "reboot":
+				done = "will reboot"
+			case "shutdown":
+				done = "will shut down"
+			case "logoff":
+				done = "will log off the current user"
+			default:
+				return usageFail(fmt.Sprintf("unknown action %q: use reboot, shutdown or logoff", args[1]))
+			}
+			if !yes {
+				return usageFail("refusing to " + action + " without --yes")
+			}
+			err = n.client(machine).Power(cmd.Context(), action)
+			if errors.Is(err, session.ErrNoUserSession) {
+				return fail(ExitError, "no_user_session", "nobody is logged in on "+machine)
+			}
+			if err != nil {
+				return mapErr(err, machine)
+			}
+			out := cmd.OutOrStdout()
+			if opts.JSON {
+				return printJSON(out, map[string]any{"machine": machine, "action": action, "delay_s": int(power.Delay / time.Second)})
+			}
+			fmt.Fprintf(out, "%s %s in %d seconds\n", machine, done, int(power.Delay/time.Second))
+			return nil
+		}),
+	}
+	cmd.Flags().BoolVar(&yes, "yes", false, "confirm the power action")
 	return cmd
 }

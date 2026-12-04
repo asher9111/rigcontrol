@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 	"sync"
+	"time"
 
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
@@ -16,6 +17,7 @@ import (
 	"rigcontrol/internal/jobs"
 	"rigcontrol/internal/pairing"
 	"rigcontrol/internal/peers"
+	"rigcontrol/internal/power"
 	"rigcontrol/internal/session"
 	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/trust"
@@ -68,6 +70,18 @@ type Server struct {
 	// Launcher starts programs as the logged-in user (service mode); nil
 	// starts them detached as the node's own account.
 	Launcher session.Launcher
+	// Power reboots, shuts down and logs off; nil makes POST /v1/power
+	// answer 503. Tests inject a fake: nothing else may call the real one.
+	Power power.Power
+	// HasUserSession reports whether anybody is logged in at the console
+	// (logoff is refused when not); nil asks the session package.
+	HasUserSession func() bool
+	// LogoffDelay is the wait before a requested log off runs; 0 means
+	// power.Delay. Reboot and shutdown pass power.Delay to the OS instead.
+	LogoffDelay time.Duration
+	// Logf receives background failures that no client can see; nil uses
+	// the standard logger.
+	Logf func(format string, args ...any)
 	// Pairing is the one-time pairing window (codes are made with
 	// Pairing.Open); nil means no code can be open. Set it before serving.
 	Pairing *pairing.Window
@@ -100,6 +114,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.registerFile()
 	s.registerJobs()
 	s.registerSystem()
+	s.registerPower()
 	s.registerDesktop()
 	s.registerStart()
 	s.registerTrust()

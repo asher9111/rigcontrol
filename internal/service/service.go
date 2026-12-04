@@ -29,6 +29,7 @@ import (
 	"rigcontrol/internal/pairing"
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/peers"
+	"rigcontrol/internal/power"
 	"rigcontrol/internal/rpath"
 	"rigcontrol/internal/runners"
 	"rigcontrol/internal/session"
@@ -78,9 +79,10 @@ type Service struct {
 
 // deps are the node's replaceable collaborators (tests inject fakes).
 type deps struct {
-	system  sysinfo.System
-	desktop desktop.Desktop
+	system   sysinfo.System
+	desktop  desktop.Desktop
 	launcher session.Launcher
+	power    power.Power
 }
 
 // Option customises Start.
@@ -96,10 +98,14 @@ func WithDesktop(dk desktop.Desktop) Option { return func(d *deps) { d.desktop =
 // mode). Without it exec and start run as the node's own account.
 func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher = l } }
 
+// WithPower replaces the reboot/shutdown/logoff backend (default power.New()).
+// Tests must always inject a fake.
+func WithPower(p power.Power) Option { return func(d *deps) { d.power = p } }
+
 // newDeps applies options over the foreground defaults: sysinfo.New(),
 // desktop.NewLocal() and no Launcher.
 func newDeps(options []Option) deps {
-	d := deps{system: sysinfo.New(), desktop: desktop.NewLocal()}
+	d := deps{system: sysinfo.New(), desktop: desktop.NewLocal(), power: power.New()}
 	for _, o := range options {
 		o(&d)
 	}
@@ -179,6 +185,8 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.server.System = d.system
 	s.server.Desktop = d.desktop
 	s.server.Launcher = d.launcher
+	s.server.Power = d.power
+	s.server.Logf = logf
 	s.pool = localapi.NewPool(s.trust)
 	undo = append(undo, s.pool.Close)
 

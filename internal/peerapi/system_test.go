@@ -14,6 +14,7 @@ import (
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/peerapi/peertest"
+	"rigcontrol/internal/session"
 	"rigcontrol/internal/sysinfo"
 )
 
@@ -190,4 +191,130 @@ func TestNilSystem503(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+}
+
+type powerCall struct {
+	kind   string
+	delay  time.Duration
+	reason string
+}
+
+type fakePower struct {
+	calls chan powerCall
+	err   error
+}
+
+func newFakePower() *fakePower { return &fakePower{calls: make(chan powerCall, 4)} }
+
+func (f *fakePower) Reboot(d time.Duration, r string) error {
+	f.calls <- powerCall{"reboot", d, r}
+	return f.err
+}
+func (f *fakePower) Shutdown(d time.Duration, r string) error {
+	f.calls <- powerCall{"shutdown", d, r}
+	return f.err
+}
+func (f *fakePower) Logoff() error { f.calls <- powerCall{kind: "logoff"}; return f.err }
+
+func (f *fakePower) next(t *testing.T) powerCall {
+	t.Helper()
+	select {
+	case c := <-f.calls:
+		return c
+	case <-time.After(5 * time.Second):
+		t.Fatal("power was not called")
+		return powerCall{}
+	}
+}
+
+func (f *fakePower) none(t *testing.T) {
+	t.Helper()
+	select {
+	case c := <-f.calls:
+		t.Fatalf("unexpected power call: %+v", c)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestPowerRoute_CallsFakeWithDelay(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	fp := newFakePower()
+	g[1].Server.Power = fp
+	g[1].Server.LogoffDelay = time.Millisecond
+	g[1].Server.HasUserSession = func() bool { return true }
+	c := g[0].Client(g[1])
+	ctx := context.Background()
+
+	for _, act := range []string{"reboot", "shutdown"} {
+		if err := c.Power(ctx, act); err != nil {
+			t.Fatalf("%s: %v", act, err)
+		}
+		got := fp.next(t)
+		if got.kind != act || got.delay != 10*time.Second || got.reason != "RigControl: "+act+" requested by a" {
+			t.Errorf("%s: %+v", act, got)
+		}
+	}
+	if err := c.Power(ctx, "logoff"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fp.next(t); got.kind != "logoff" {
+		t.Errorf("logoff: %+v", got)
+	}
+
+	// The answer is 202 with the action and delay.
+	var resp struct {
+		Action string `json:"action"`
+		DelayS int    `json:"delay_s"`
+	}
+	if err := c.Do(ctx, http.MethodPost, "/v1/power", map[string]string{"action": "reboot"}, &resp); err != nil || resp.Action != "reboot" || resp.DelayS != 10 {
+		t.Errorf("response: %v %+v", err, resp)
+	}
+	fp.next(t)
+}
+
+func TestPowerRoute_LogoffWaitsBeforeActing(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	fp := newFakePower()
+	g[1].Server.Power = fp
+	g[1].Server.LogoffDelay = time.Hour
+	g[1].Server.HasUserSession = func() bool { return true }
+	if err := g[0].Client(g[1]).Power(context.Background(), "logoff"); err != nil {
+		t.Fatal(err)
+	}
+	fp.none(t)
+}
+
+func TestPowerRoute_UnknownAction400(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	fp := newFakePower()
+	g[1].Server.Power = fp
+	err := g[0].Client(g[1]).Power(context.Background(), "hibernate")
+	var pe *peerapi.Error
+	if !errors.As(err, &pe) || pe.Status != 400 || pe.Code != peerapi.CodeBadRequest {
+		t.Fatalf("err: %v", err)
+	}
+	fp.none(t)
+}
+
+func TestPowerRoute_NoPower503(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	err := g[0].Client(g[1]).Power(context.Background(), "reboot")
+	var pe *peerapi.Error
+	if !errors.As(err, &pe) || pe.Status != 503 || pe.Code != peerapi.CodeUnavailable {
+		t.Fatalf("err: %v", err)
+	}
+}
+
+func TestPowerRoute_LogoffNobodyLoggedIn409(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	fp := newFakePower()
+	g[1].Server.Power = fp
+	g[1].Server.LogoffDelay = time.Millisecond
+	g[1].Server.HasUserSession = func() bool { return false }
+	err := g[0].Client(g[1]).Power(context.Background(), "logoff")
+	var pe *peerapi.Error
+	if !errors.Is(err, session.ErrNoUserSession) || !errors.As(err, &pe) || pe.Status != 409 || pe.Code != peerapi.CodeNoUserSession {
+		t.Fatalf("err: %v", err)
+	}
+	fp.none(t)
 }
