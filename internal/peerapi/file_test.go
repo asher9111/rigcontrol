@@ -8,8 +8,11 @@ import (
 	"errors"
 	"io"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -164,5 +167,91 @@ func TestHash_MatchesSHA256(t *testing.T) {
 	}
 	if sha != sum(data) || size != int64(len(data)) || !mt.Equal(fi.ModTime()) {
 		t.Fatalf("%s %d %v", sha, size, mt)
+	}
+}
+
+func fakeClient(t *testing.T, h http.HandlerFunc) *peerapi.Client {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(h)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return &peerapi.Client{Base: srv.URL, HTTP: srv.Client()}
+}
+
+func fakeFile(w http.ResponseWriter, size int, body string, trailers map[string]string) {
+	w.Header().Set("X-RC-Size", strconv.Itoa(size))
+	w.Header().Set("X-RC-Mtime", time.Now().UTC().Format(time.RFC3339Nano))
+	if len(trailers) > 0 {
+		w.Header().Set("Trailer", "X-RC-SHA256, X-RC-Changed")
+	}
+	io.WriteString(w, body)
+	for k, v := range trailers {
+		w.Header().Set(k, v)
+	}
+}
+
+func TestFile_MissingChangedTrailerIsNotUnchanged(t *testing.T) {
+	c := fakeClient(t, func(w http.ResponseWriter, r *http.Request) { fakeFile(w, 5, "hello", nil) })
+	fs, err := c.OpenFile(context.Background(), "/x", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Body.Close()
+	if _, err := io.ReadAll(fs.Body); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed := fs.Trailer(); !changed {
+		t.Fatal("missing X-RC-Changed trailer treated as unchanged")
+	}
+
+	c = fakeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		fakeFile(w, 5, "hello", map[string]string{"X-RC-Changed": "0"})
+	})
+	fs, _ = c.OpenFile(context.Background(), "/x", 0, 0)
+	defer fs.Body.Close()
+	io.Copy(io.Discard, fs.Body)
+	if _, changed := fs.Trailer(); changed {
+		t.Fatal("explicit 0 must mean unchanged")
+	}
+}
+
+func TestFile_ShortBodyIsUnexpectedEOF(t *testing.T) {
+	c := fakeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		fakeFile(w, 10, "12345", map[string]string{"X-RC-Changed": "0"})
+	})
+	fs, err := c.OpenFile(context.Background(), "/x", 4, 0) // wants 6 bytes, gets 5
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Body.Close()
+	if _, err := io.ReadAll(fs.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("want ErrUnexpectedEOF, got %v", err)
+	}
+}
+
+func TestFile_ShrinkDuringReadIsNeverClean(t *testing.T) {
+	g := peertest.NewGroup(t, "a", "b")
+	c := g[0].Client(g[1])
+	p, _ := writeRand(t, 100000)
+	defer peerapi.SetAfterOpenHook(func(path string) {
+		if err := os.Truncate(path, 1000); err != nil {
+			t.Error(err)
+		}
+	})()
+	for _, off := range []int64{0, 500} {
+		fs, err := c.OpenFile(context.Background(), p, off, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rerr := io.ReadAll(fs.Body)
+		_, changed := fs.Trailer()
+		fs.Body.Close()
+		if rerr == nil && !changed {
+			t.Fatalf("offset %d: shrunk file read as clean", off)
+		}
+		if rerr != nil && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			t.Fatalf("offset %d: %v", off, rerr)
+		}
 	}
 }

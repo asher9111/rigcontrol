@@ -120,7 +120,9 @@ func (s *Server) handleFSFile(w http.ResponseWriter, r *http.Request) {
 	expect := size - offset
 	n, err := copyStream(r.Context(), w, io.LimitReader(f, expect), lim, offset == 0, hasher)
 	if err != nil {
-		return // connection gone; no trailers
+		// Headers are already sent; reset the stream so the client sees a read
+		// error instead of a clean (but short) body.
+		panic(http.ErrAbortHandler)
 	}
 	changed := n != expect || !sameFile(path, fi)
 	if offset == 0 && !changed {
@@ -128,6 +130,8 @@ func (s *Server) handleFSFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if changed {
 		h.Set(trailerChg, "1")
+	} else {
+		h.Set(trailerChg, "0")
 	}
 }
 
@@ -156,9 +160,7 @@ func copyStream(ctx context.Context, w io.Writer, src io.Reader, lim *rate.Limit
 			return total, nil
 		}
 		if rerr != nil {
-			// A read error mid-file means the file went away or broke; report
-			// it as a truncated body flagged changed rather than a clean end.
-			return total, nil
+			return total, rerr
 		}
 	}
 }
@@ -229,18 +231,26 @@ type FileStream struct {
 	// Trailer returns the whole-file SHA-256 (hex; empty when the stream did
 	// not start at offset 0 or the file changed) and whether the file changed
 	// while it was being read. HTTP trailers arrive only after the body ends,
-	// so before Body has returned io.EOF it returns "", false.
+	// so before Body has returned io.EOF it returns "", false. A missing
+	// X-RC-Changed trailer is reported as changed=true, never as unchanged.
+	// Body returns io.ErrUnexpectedEOF if it ends short of the bytes promised.
 	Trailer func() (sha string, changed bool)
 }
 
 type eofReader struct {
-	rc  io.ReadCloser
-	eof bool
+	rc   io.ReadCloser
+	want int64 // bytes the body must deliver
+	got  int64
+	eof  bool
 }
 
 func (e *eofReader) Read(p []byte) (int, error) {
 	n, err := e.rc.Read(p)
+	e.got += int64(n)
 	if err == io.EOF {
+		if e.got != e.want {
+			return n, io.ErrUnexpectedEOF
+		}
 		e.eof = true
 	}
 	return n, err
@@ -280,7 +290,11 @@ func (c *Client) OpenFile(ctx context.Context, path string, offset, limitBps int
 		resp.Body.Close()
 		return nil, errors.New("peer sent no valid " + hdrMtime + " header")
 	}
-	body := &eofReader{rc: resp.Body}
+	if offset > size {
+		resp.Body.Close()
+		return nil, errors.New("peer sent a size smaller than the requested offset")
+	}
+	body := &eofReader{rc: resp.Body, want: size - offset}
 	return &FileStream{
 		Body:  body,
 		Size:  size,
@@ -289,7 +303,7 @@ func (c *Client) OpenFile(ctx context.Context, path string, offset, limitBps int
 			if !body.eof {
 				return "", false
 			}
-			return resp.Trailer.Get(trailerSHA), resp.Trailer.Get(trailerChg) == "1"
+			return resp.Trailer.Get(trailerSHA), resp.Trailer.Get(trailerChg) != "0"
 		},
 	}, nil
 }
