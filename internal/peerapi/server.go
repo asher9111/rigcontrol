@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 
+	"rigcontrol/internal/audit"
 	"rigcontrol/internal/config"
 	"rigcontrol/internal/identity"
 	"rigcontrol/internal/trust"
@@ -47,6 +48,8 @@ type Server struct {
 	// Transfer tunes file sending; the zero value is unlimited with normal I/O
 	// priority. Set it before serving.
 	Transfer config.TransferConfig
+	// Audit, when non-nil, records every member request.
+	Audit *audit.Log
 }
 
 // NewServer returns a server with the built-in routes registered. Self.OS and
@@ -60,6 +63,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	}
 	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux()}
 	s.Mux.Handle("GET /v1/info", s.Member(s.handleInfo))
+	s.Mux.Handle("GET /v1/audit", s.Member(s.handleAudit))
 	s.registerFS()
 	s.registerFile()
 	return s
@@ -84,7 +88,7 @@ func (s *Server) Member(h http.HandlerFunc) http.Handler {
 		}
 		fp := identity.Fingerprint(cert.PublicKey.(ed25519.PublicKey)) // VerifyPeer guarantees Ed25519
 		p := Peer{Name: cert.Subject.CommonName, FP: fp}
-		h(w, r.WithContext(context.WithValue(r.Context(), peerKey{}, p)))
+		s.audited(p, h, w, r.WithContext(context.WithValue(r.Context(), peerKey{}, p)))
 	})
 }
 
