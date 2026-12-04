@@ -20,3 +20,12 @@ func SetFollowHook(f func(cancel context.CancelFunc)) func() {
 	followHook = f
 	return func() { followHook = old }
 }
+
+// FakeSCM makes `service run` believe it runs under the SCM and replaces
+// winsvc.Run with run. It returns a restore func.
+func FakeSCM(run func(name string, start func(context.Context) (func() error, error), onSession func(uint32, uint32)) error) func() {
+	oi, or := isService, runSCM
+	isService = func() bool { return true }
+	runSCM = run
+	return func() { isService, runSCM = oi, or }
+}

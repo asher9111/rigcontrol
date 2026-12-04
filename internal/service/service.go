@@ -96,14 +96,29 @@ func WithDesktop(dk desktop.Desktop) Option { return func(d *deps) { d.desktop =
 // mode). Without it exec and start run as the node's own account.
 func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher = l } }
 
-// Start brings a node up. It fails without side effects on the network when
-// the control pipe, the peer port or the discovery port is already in use.
-// ctx bounds background work; call Stop to shut the node down.
-func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Service, err error) {
+// newDeps applies options over the foreground defaults: sysinfo.New(),
+// desktop.NewLocal() and no Launcher.
+func newDeps(options []Option) deps {
 	d := deps{system: sysinfo.New(), desktop: desktop.NewLocal()}
 	for _, o := range options {
 		o(&d)
 	}
+	return d
+}
+
+// buildRunners is the job manager's runner table.
+func buildRunners(d deps, machine string, dial func(machine, fp string) (transfer.Source, func(), error)) map[string]jobs.Runner {
+	return map[string]jobs.Runner{
+		jobs.KindPull: &runners.PullRunner{Dial: dial},
+		jobs.KindExec: runners.ExecRunner{Launcher: d.launcher, Machine: machine},
+	}
+}
+
+// Start brings a node up. It fails without side effects on the network when
+// the control pipe, the peer port or the discovery port is already in use.
+// ctx bounds background work; call Stop to shut the node down.
+func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Service, err error) {
+	d := newDeps(options)
 	if cfg.DataDir == "" {
 		return nil, errors.New("service: no data directory")
 	}
@@ -167,10 +182,7 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.pool = localapi.NewPool(s.trust)
 	undo = append(undo, s.pool.Close)
 
-	s.jobs, err = jobs.NewManager(filepath.Join(cfg.DataDir, "jobs"), s.name, map[string]jobs.Runner{
-		jobs.KindPull: &runners.PullRunner{Dial: s.dial},
-		jobs.KindExec: runners.ExecRunner{Launcher: d.launcher, Machine: s.name},
-	}, nil)
+	s.jobs, err = jobs.NewManager(filepath.Join(cfg.DataDir, "jobs"), s.name, buildRunners(d, s.name, s.dial), nil)
 	if err != nil {
 		return nil, fmt.Errorf("service: jobs: %w", err)
 	}
