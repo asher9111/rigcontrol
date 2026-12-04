@@ -228,3 +228,38 @@ func TestExecRunner_CancelKillsGrandchildren(t *testing.T) {
 		t.Fatal("grandchild survived cancel and wrote its marker")
 	}
 }
+
+// A process the command leaves running on purpose (cmd /c start app.exe) must
+// outlive a normally finished job; only cancel/timeout kill the tree.
+func TestExecRunner_DetachedSurvivorOutlivesJob(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "survivor.txt")
+	var argv []string
+	if runtime.GOOS == "windows" {
+		bat := filepath.Join(dir, "child.bat")
+		body := "@echo off\r\nping -n 10 127.0.0.1 >nul\r\necho x>\"" + marker + "\"\r\n"
+		os.WriteFile(bat, []byte(body), 0o644)
+		argv = []string{"cmd", "/c", "start", "", "cmd", "/c", bat}
+	} else {
+		argv = []string{"sh", "-c", "(sleep 7; echo x > " + marker + ") >/dev/null 2>&1 &"}
+	}
+	m := newMgr(t, map[string]jobs.Runner{jobs.KindExec: runners.ExecRunner{}})
+	j, _ := m.Submit(jobs.Spec{Kind: jobs.KindExec, Exec: &jobs.ExecSpec{Argv: argv}}, "t")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	j, err := m.Wait(ctx, j.ID)
+	if err != nil || j.State != jobs.StateDone {
+		t.Fatalf("state=%s err=%v %q", j.State, err, j.Error)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("survivor finished before the job did; test is not measuring anything")
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			return // it ran to completion by itself, so it was not killed
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("detached process was killed when the job finished")
+}
