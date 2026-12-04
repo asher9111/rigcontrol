@@ -7,10 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
+	"sync"
 	"time"
 
 	"rigcontrol/internal/fsops"
@@ -32,6 +30,9 @@ type PullRunner struct {
 	// Dial connects to the named machine. The returned func releases the
 	// connection and is called when the job ends.
 	Dial func(machine string) (transfer.Source, func(), error)
+	// RetryWindow and Backoff are passed to the Puller (zero = its defaults).
+	RetryWindow time.Duration
+	Backoff     func(attempt int) time.Duration
 }
 
 func (r *PullRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (int, any, error) {
@@ -60,36 +61,18 @@ func (r *PullRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (in
 		Parallel: spec.Parallel,
 		Checksum: spec.Checksum,
 		Events:   func(e transfer.Event) { out.Event(e) },
+
+		RetryWindow: r.RetryWindow,
+		Backoff:     r.Backoff,
 	}
 	if p.Parallel <= 0 {
 		p.Parallel = 4
 	}
 
-	ent, err := src.Stat(ctx, spec.SourcePath)
-	if err != nil {
-		return pullCode(err), nil, err
-	}
-	if ent.IsDir {
-		sum, err := p.PullTree(ctx, spec.SourcePath, spec.DestPath, fsops.ListOptions{
-			Glob: spec.Glob, Newer: newer, Recursive: spec.Recursive,
-		})
-		return pullCode(err), sum, err
-	}
-	dst := spec.DestPath
-	if fi, serr := os.Stat(fsops.LongPath(dst)); serr == nil && fi.IsDir() {
-		dst = filepath.Join(dst, baseName(spec.SourcePath))
-	}
-	res, err := p.PullFile(ctx, spec.SourcePath, dst)
-	return pullCode(err), res, err
-}
-
-// baseName is the last element of a remote path, which may use either separator.
-func baseName(p string) string {
-	p = strings.TrimRight(p, `/\`)
-	if i := strings.LastIndexAny(p, `/\`); i >= 0 {
-		return p[i+1:]
-	}
-	return p
+	sum, err := p.Pull(ctx, spec.SourcePath, spec.DestPath, fsops.ListOptions{
+		Glob: spec.Glob, Newer: newer, Recursive: spec.Recursive,
+	})
+	return pullCode(err), sum, err
 }
 
 func dialCode(err error) int {
@@ -133,9 +116,33 @@ func (ExecRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (int, 
 	cmd.Dir = spec.Cwd
 	cmd.Stdout = out.Stdout()
 	cmd.Stderr = out.Stderr()
-	cmd.Cancel = func() error { return cmd.Process.Kill() }
+	var mu sync.Mutex
+	var pt *tree
+	// Cancel (context done or timeout) kills the whole process tree, not just
+	// the direct child.
+	cmd.Cancel = func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if pt != nil {
+			return pt.kill()
+		}
+		return cmd.Process.Kill()
+	}
 	cmd.WaitDelay = 5 * time.Second // don't hang on pipes held by grandchildren
-	err := cmd.Run()
+	prepare(cmd)
+	err := cmd.Start()
+	if err == nil {
+		mu.Lock()
+		pt = attach(cmd)
+		if pt != nil && ctx.Err() != nil {
+			pt.kill() // cancelled before the tree was attached
+		}
+		mu.Unlock()
+		err = cmd.Wait()
+		if pt != nil {
+			pt.release()
+		}
+	}
 	code := -1
 	if cmd.ProcessState != nil {
 		code = cmd.ProcessState.ExitCode()

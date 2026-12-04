@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -32,7 +33,7 @@ func jobNode(t *testing.T, n *peertest.Node, peers ...*peertest.Node) {
 			}
 		}
 		return nil, nil, errors.New("unknown machine " + machine)
-	}}
+	}, RetryWindow: 400 * time.Millisecond, Backoff: func(int) time.Duration { return 20 * time.Millisecond }}
 	m, err := jobs.NewManager(t.TempDir(), n.Name, map[string]jobs.Runner{
 		jobs.KindPull: pull, jobs.KindExec: runners.ExecRunner{},
 	}, nil)
@@ -115,6 +116,19 @@ func TestPullJob_SingleFileIntoExistingDir(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dst, "f.fits")); string(got) != "data" {
 		t.Fatalf("got %q", got)
+	}
+	var sum transfer.Summary
+	if err := json.Unmarshal(j.Summary, &sum); err != nil || sum.Copied != 1 || sum.Bytes != 4 {
+		t.Fatalf("summary %s: %+v %v", j.Summary, sum, err)
+	}
+	// Pulling it again skips: still a Summary.
+	j, _ = c.SubmitJob(context.Background(), jobs.Spec{Kind: jobs.KindPull, Pull: &jobs.PullSpec{
+		SourceMachine: "a", SourcePath: filepath.Join(src, "f.fits"), DestPath: dst,
+	}})
+	j, _ = c.WaitJob(context.Background(), j.ID)
+	sum = transfer.Summary{}
+	if err := json.Unmarshal(j.Summary, &sum); err != nil || sum.Skipped != 1 || sum.Copied != 0 {
+		t.Fatalf("second summary %s: %+v %v", j.Summary, sum, err)
 	}
 }
 

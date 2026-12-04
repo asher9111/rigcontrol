@@ -150,6 +150,47 @@ func (p *Puller) PullFile(ctx context.Context, src, dst string) (FileResult, err
 	return FileResult{}, res.err
 }
 
+// Pull copies src, which may be a file or a directory, to dst. The
+// file-or-directory decision is made inside the retry window, so a source
+// that is not up yet (a node resuming at boot) is waited for. A file is
+// copied to dst, or into dst when that is an existing directory; the result
+// is always a Summary. o applies to directories only.
+func (p *Puller) Pull(ctx context.Context, src, dst string, o fsops.ListOptions) (Summary, error) {
+	r := p.newRun(ctx)
+	var e fsops.Entry
+	err := r.retry(func() (err error) { e, err = p.Src.Stat(r.ctx, src); return err })
+	r.stop()
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return Summary{}, cerr
+		}
+		return Summary{}, err
+	}
+	if e.IsDir {
+		return p.PullTree(ctx, src, dst, o)
+	}
+	if fi, serr := os.Stat(fsops.LongPath(dst)); serr == nil && fi.IsDir() {
+		dst = filepath.Join(dst, remoteBase(src))
+	}
+	res, err := p.PullFile(ctx, src, dst)
+	if err != nil {
+		return Summary{}, err
+	}
+	if res.Status == "skipped" {
+		return Summary{Skipped: 1}, nil
+	}
+	return Summary{Copied: 1, Bytes: res.Bytes}, nil
+}
+
+// remoteBase is the last element of a remote path, which may use either separator.
+func remoteBase(p string) string {
+	p = strings.TrimRight(p, `/\`)
+	if i := strings.LastIndexAny(p, `/\`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
 // PullTree copies the files under the remote directory src into dst,
 // recreating the directory structure. A recursive pull without Glob or Newer
 // also recreates empty folders; a filtered one creates only the folders of
