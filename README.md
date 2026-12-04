@@ -32,6 +32,9 @@ Do these once. You need an administrator console on each PC.
 
    For now it runs in the foreground. If you close the window, the PC drops
    out of the group until you start it again (Plan 2 makes it a Windows service).
+   Stopping it (Ctrl+C or closing the window) also stops commands started with
+   `rc exec` on this PC (they show as "interrupted" once the node is back);
+   transfers resume when it starts again.
 2. On the main PC (the one you will mostly sit at), create the group:
 
        rc group create
@@ -40,11 +43,17 @@ Do these once. You need an administrator console on each PC.
 
        rc group pair
 
-   It prints an 8-character code shown as XXXX-XXXX, valid 10 minutes, 3 tries.
-   Dashes and upper/lower case do not matter when you type it.
+   It prints an 8-character code shown as XXXX-XXXX, valid 10 minutes, 3 tries,
+   and the exact `rc group join` command to run (one line per network address
+   of this PC; use the one on the network both PCs share).
+   Dashes and upper/lower case do not matter when you type the code.
 4. On each other PC, join using the main PC's IP address and that code:
 
        rc group join 192.168.1.20 K7QX-2M4P
+
+   The main PC learns the joining PC's address during the join (after checking
+   its key there), so it can reach it even where discovery broadcasts are
+   blocked, e.g. between Wi-Fi and Ethernet.
 
 5. Check that everything is online (run on any PC):
 
@@ -54,7 +63,19 @@ If a PC does not show up (different subnet, or UDP blocked so automatic
 discovery cannot see it), add it by address: `rc add 192.168.1.31`.
 
 Give machines short names with `rc rename <machine> astrorig`; you can then
-write `astrorig:D:\NINA` anywhere a remote path is expected.
+write `astrorig:D:\NINA` anywhere a remote path is expected. An alias is known
+only on the PC where you set it; `rc cp` still works with it, because the PC
+you type on resolves it before handing the copy to the destination.
+
+A machine's name is its Windows computer name, lower-cased, with anything other
+than letters, digits and `-` replaced by `-`. If two PCs end up with the same
+name that way (e.g. `ASTRO_RIG` and `Astro-Rig`), set a different `"name"` in
+`config.json` in the data folder of one of them before it joins.
+
+If a PC is reinstalled (it gets a new key) and its join is refused because the
+name is taken, run `rc forget <machine> --yes` on the main PC (and on any PC
+that still lists the old one), then join again. `rc forget` only removes the
+entry; if the old installation might still exist, `rc group revoke` it first.
 
 ### Windows Firewall
 
@@ -115,6 +136,7 @@ More commands:
     rc output <machine/id> --follow  what a job printed
     rc cancel <machine/id>           stop a running job
     rc log [machine]                 audit log: what was done on that PC
+    rc forget <machine> --yes        drop a machine from this PC's list (reinstalled PC)
 
 `rc exec` shows the output live and exits with the remote command's own exit
 code. Ctrl+C leaves the command running on the remote PC.
@@ -128,6 +150,11 @@ print JSON lines, one event per line). Scripts and Claude should always use
     rc machines --json
     rc pull astrorig:D:\NINA\2026-12-03 E:\Astro\2026-12-03 --json
 
+In `rc exec --json` / `rc output --json` lines, command output is in `"data"`
+when it is valid UTF-8 text, otherwise (e.g. `cmd` output in an OEM code page)
+in `"data_b64"` as base64 of the exact bytes. Without `--json` the bytes are
+written as they came.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -140,20 +167,27 @@ print JSON lines, one event per line). Scripts and Claude should always use
 
 `rc exec` and `rc wait` on an exec job exit with the remote command's own code,
 so 3 or 4 can also come from the command itself; use `--json` to tell them apart.
+On Linux a code outside 0..255 (e.g. a Windows crash code) becomes 1; Windows
+keeps the full code.
 
 ## Security model
 
 - Each PC has an Ed25519 identity key. No passwords exist anywhere.
 - The group has its own certificate authority (CA). Only the main PC, and a
   backup you explicitly promote (`rc group promote`), hold the CA key and can
-  add PCs. The CA key is never sent to a joining PC.
+  add PCs. The CA key is never sent to a joining PC; `rc group promote` does
+  copy it to the promoted PC, so only promote a PC you trust as much as the
+  main one.
 - All PC-to-PC traffic is HTTP/2 over mutual TLS 1.3; both sides must present a
   group-signed certificate.
 - Joining uses a one-time 8-character code (CPace key exchange): valid 10
   minutes, 3 attempts, so it cannot be guessed or sniffed from the network.
 - Only LAN addresses are accepted (private, link-local, loopback or your allowlist, `allow_cidrs` in `config.json` in the data folder).
 - `rc group revoke <machine>` removes a PC for good; `rc group rekey` replaces
-  the whole CA. Everything done through the peer API is written to an audit
+  the whole CA. Revoking a promoted PC is not final on its own: it keeps its
+  copy of the CA key and could sign itself a new certificate. `rc group revoke`
+  refuses such a PC unless you add `--rekey-ack`; then run `rc group rekey --yes`
+  and re-pair every other PC. Everything done through the peer API is written to an audit
   log (`rc log`), rotated at 10 MB x 5 files.
 
 ## Known limitations right now
