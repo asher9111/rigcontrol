@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"rigcontrol/internal/rpath"
+	"rigcontrol/internal/session"
 	"rigcontrol/internal/sysinfo"
 )
 
@@ -17,6 +18,7 @@ func init() {
 	Register(newInfoCmd)
 	Register(newPsCmd)
 	Register(newKillCmd)
+	Register(newStartCmd)
 }
 
 // machineArg validates a machine argument.
@@ -205,5 +207,43 @@ System-critical processes and the rc node itself are refused.`,
 	}
 	cmd.Flags().StringVar(&name, "name", "", "kill every process whose name contains this text")
 	cmd.Flags().BoolVar(&yes, "yes", false, "confirm the kill")
+	return cmd
+}
+
+func newStartCmd(opts *Options) *cobra.Command {
+	var cwd string
+	cmd := &cobra.Command{
+		Use:   "start <machine> [--cwd <folder>] -- <program> [args...]",
+		Short: "Start a program on a machine's desktop without waiting for it",
+		Long: `Start a program in the logged-in user's desktop session on a machine, with its
+own window, and return at once with its PID. Use it for GUI programs; use
+` + "`rc exec`" + ` for commands whose output you want to see.`,
+		Example: "  rc start rig -- notepad.exe C:\\notes.txt\n  rc start rig --cwd D:\\NINA -- NINA.exe",
+		Args:    UsageArgs(cobra.MinimumNArgs(1)),
+		RunE: withNode(opts, func(cmd *cobra.Command, n *node, args []string) error {
+			if cmd.ArgsLenAtDash() != 1 || len(args) < 2 {
+				return usageFail("usage: rc start <machine> [--cwd <folder>] -- <program> [args...] (the -- is required)")
+			}
+			machine, err := machineArg(args[0])
+			if err != nil {
+				return err
+			}
+			argv := args[1:]
+			pid, err := n.client(machine).Start(cmd.Context(), argv, cwd)
+			if errors.Is(err, session.ErrNoUserSession) {
+				return fail(ExitError, "no_user_session", "nobody is logged in on "+machine+"; log in first (or use rc exec --as system for console programs)")
+			}
+			if err != nil {
+				return mapErr(err, machine)
+			}
+			out := cmd.OutOrStdout()
+			if opts.JSON {
+				return printJSON(out, map[string]int{"pid": pid})
+			}
+			fmt.Fprintf(out, "started %s on %s (pid %d)\n", argv[0], machine, pid)
+			return nil
+		}),
+	}
+	cmd.Flags().StringVar(&cwd, "cwd", "", "working folder on the machine")
 	return cmd
 }

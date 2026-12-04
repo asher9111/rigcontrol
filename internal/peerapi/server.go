@@ -16,6 +16,7 @@ import (
 	"rigcontrol/internal/jobs"
 	"rigcontrol/internal/pairing"
 	"rigcontrol/internal/peers"
+	"rigcontrol/internal/session"
 	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/trust"
 )
@@ -64,6 +65,9 @@ type Server struct {
 	System sysinfo.System
 	// Desktop answers screenshot and input; nil makes those routes answer 503.
 	Desktop desktop.Desktop
+	// Launcher starts programs as the logged-in user (service mode); nil
+	// starts them detached as the node's own account.
+	Launcher session.Launcher
 	// Pairing is the one-time pairing window (codes are made with
 	// Pairing.Open); nil means no code can be open. Set it before serving.
 	Pairing *pairing.Window
@@ -97,6 +101,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.registerJobs()
 	s.registerSystem()
 	s.registerDesktop()
+	s.registerStart()
 	s.registerTrust()
 	return s
 }

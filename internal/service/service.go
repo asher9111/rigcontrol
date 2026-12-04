@@ -31,6 +31,7 @@ import (
 	"rigcontrol/internal/peers"
 	"rigcontrol/internal/rpath"
 	"rigcontrol/internal/runners"
+	"rigcontrol/internal/session"
 	"rigcontrol/internal/sysinfo"
 	"rigcontrol/internal/transfer"
 	"rigcontrol/internal/trust"
@@ -79,6 +80,7 @@ type Service struct {
 type deps struct {
 	system  sysinfo.System
 	desktop desktop.Desktop
+	launcher session.Launcher
 }
 
 // Option customises Start.
@@ -89,6 +91,10 @@ func WithSystem(s sysinfo.System) Option { return func(d *deps) { d.system = s }
 
 // WithDesktop replaces the desktop backend (default desktop.NewLocal()).
 func WithDesktop(dk desktop.Desktop) Option { return func(d *deps) { d.desktop = dk } }
+
+// WithLauncher sets how programs are started as the logged-in user (service
+// mode). Without it exec and start run as the node's own account.
+func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher = l } }
 
 // Start brings a node up. It fails without side effects on the network when
 // the control pipe, the peer port or the discovery port is already in use.
@@ -157,12 +163,13 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.server.Peers = s.peers
 	s.server.System = d.system
 	s.server.Desktop = d.desktop
+	s.server.Launcher = d.launcher
 	s.pool = localapi.NewPool(s.trust)
 	undo = append(undo, s.pool.Close)
 
 	s.jobs, err = jobs.NewManager(filepath.Join(cfg.DataDir, "jobs"), s.name, map[string]jobs.Runner{
 		jobs.KindPull: &runners.PullRunner{Dial: s.dial},
-		jobs.KindExec: runners.ExecRunner{},
+		jobs.KindExec: runners.ExecRunner{Launcher: d.launcher, Machine: s.name},
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("service: jobs: %w", err)
