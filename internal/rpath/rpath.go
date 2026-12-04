@@ -11,6 +11,11 @@ import (
 
 var machineRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}$`)
 
+// ValidName reports whether s is a legal machine name or alias
+// (case-insensitive): 2-63 characters of letters, digits and '-', not
+// starting with '-'. It is the single source of truth used by Parse.
+func ValidName(s string) bool { return machineRe.MatchString(strings.ToLower(s)) }
+
 // Parse splits arg into a machine name and a path. Machine "" means local.
 //
 //	C:\x, C:, x:foo, \srv\share\x, .\night, night -> local
@@ -30,10 +35,10 @@ func Parse(arg string) (machine, path string, err error) {
 	if i < 0 {
 		return "", arg, nil
 	}
-	name := strings.ToLower(arg[:i])
-	if !machineRe.MatchString(name) {
+	if !ValidName(arg[:i]) {
 		return "", arg, nil
 	}
+	name := strings.ToLower(arg[:i])
 	rest := arg[i+1:]
 	if rest == "" {
 		return "", "", errors.New("missing path after machine name " + name + ":")

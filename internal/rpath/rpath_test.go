@@ -33,3 +33,11 @@ func TestParse(t *testing.T) {
 		}
 	}
 }
+
+func TestValidName(t *testing.T) {
+	for in, want := range map[string]bool{"ab": true, "AstroRig": true, "nas-1": true, "a": false, "my_pc": false, "astro rig": false, "-ab": false, "": false} {
+		if got := ValidName(in); got != want {
+			t.Errorf("ValidName(%q)=%v want %v", in, got, want)
+		}
+	}
+}

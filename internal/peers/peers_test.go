@@ -78,8 +78,8 @@ func TestUpsertByFingerprintKeepsEntryOnNameChange(t *testing.T) {
 
 func TestUpsertByNameWhenNoFingerprint(t *testing.T) {
 	r, _ := load(t)
-	r.Upsert(Peer{Name: "a", Addr: "1"})
-	r.Upsert(Peer{Name: "A", Addr: "2"})
+	r.Upsert(Peer{Name: "aa", Addr: "1"})
+	r.Upsert(Peer{Name: "AA", Addr: "2"})
 	all := r.All()
 	if len(all) != 1 || all[0].Addr != "2" {
 		t.Fatalf("got %+v", all)
@@ -119,5 +119,32 @@ func TestLoadCorrupt(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "peers.json"), []byte("{bad"), 0o600)
 	if _, err := Load(dir); err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func TestInvalidNamesRejected(t *testing.T) {
+	r, _ := load(t)
+	for _, n := range []string{"my_pc", "a", "astro rig", "", "-x"} {
+		if err := r.Upsert(Peer{Name: n, Fingerprint: "f"}); !errors.Is(err, ErrInvalidName) {
+			t.Errorf("Upsert(%q) err=%v, want ErrInvalidName", n, err)
+		}
+	}
+	if err := r.Upsert(Peer{Name: "ok", Alias: "bad_alias", Fingerprint: "f"}); !errors.Is(err, ErrInvalidName) {
+		t.Errorf("Upsert bad alias err=%v", err)
+	}
+	if len(r.All()) != 0 {
+		t.Fatalf("invalid peers stored: %v", r.All())
+	}
+	if err := r.Upsert(Peer{Name: "Astro-Rig", Fingerprint: "f"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Rename("astro-rig", "astro rig"); !errors.Is(err, ErrInvalidName) {
+		t.Errorf("Rename bad alias err=%v", err)
+	}
+	if err := r.Rename("astro-rig", "r2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Rename("astro-rig", ""); err != nil {
+		t.Fatalf("clearing alias: %v", err)
 	}
 }

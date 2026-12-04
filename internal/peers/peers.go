@@ -10,10 +10,23 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"rigcontrol/internal/rpath"
 )
 
 // ErrUnknownMachine is returned when no peer matches a name or alias.
 var ErrUnknownMachine = errors.New("unknown machine")
+
+// ErrInvalidName is returned when a name or alias cannot be addressed as
+// name:path (see rpath.ValidName).
+var ErrInvalidName = errors.New("invalid machine name")
+
+func checkName(kind, s string) error {
+	if !rpath.ValidName(s) {
+		return fmt.Errorf("%w: %s %q must be 2-63 letters, digits or '-', not starting with '-'", ErrInvalidName, kind, s)
+	}
+	return nil
+}
 
 // Peer is a known machine. Name and Alias are stored lower-case.
 type Peer struct {
@@ -115,8 +128,13 @@ func clash(peers []Peer, label string, skip int) bool {
 // machine that changes its name keeps its entry and alias), else by Name.
 func (r *Registry) Upsert(p Peer) error {
 	p.Name, p.Alias = norm(p.Name), norm(p.Alias)
-	if p.Name == "" {
-		return errors.New("peer name required")
+	if err := checkName("name", p.Name); err != nil {
+		return err
+	}
+	if p.Alias != "" {
+		if err := checkName("alias", p.Alias); err != nil {
+			return err
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -190,6 +208,11 @@ func (r *Registry) Resolve(nameOrAlias string) (Peer, error) {
 // The alias must not equal any other peer's name or alias; "" clears it.
 func (r *Registry) Rename(name, alias string) error {
 	alias = norm(alias)
+	if alias != "" {
+		if err := checkName("alias", alias); err != nil {
+			return err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	i := find(r.peers, name)
