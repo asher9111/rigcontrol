@@ -38,6 +38,12 @@ type fake struct {
 	sleeps      int
 	out         bytes.Buffer
 	stdinRd     bool // stdin was read
+	// Console and OpenViewer fakes: whether the console was made quiet and
+	// put back, and the viewers started (exe, then args).
+	consoleOff, consoleBack int
+	consoleDuring           bool // a Run happened while the console was quiet
+	viewers                 [][]string
+	viewerErr               error
 }
 
 type stdin struct {
@@ -88,6 +94,7 @@ func newFake(t *testing.T) (*fake, *System) {
 		Run: func(exe string, args []string) (int, error) {
 			f.runs = append(f.runs, append([]string{exe}, args...))
 			f.locked = f.locks > 0
+			f.consoleDuring = f.consoleOff > f.consoleBack
 			f.events = append(f.events, "run")
 			if f.onRun != nil {
 				f.onRun(exe, args)
@@ -121,6 +128,15 @@ func newFake(t *testing.T) (*fake, *System) {
 			}
 			f.locks++
 			return func() { f.locks-- }, nil
+		},
+		Console: func() func() {
+			f.consoleOff++
+			return func() { f.consoleBack++ }
+		},
+		OpenViewer: func(exe string, args []string) error {
+			f.viewers = append(f.viewers, append([]string{exe}, args...))
+			f.events = append(f.events, "viewer")
+			return f.viewerErr
 		},
 		InstalledVersion: func() string { return f.version },
 		Sleep:            func(time.Duration) { f.sleeps++ },
@@ -734,5 +750,97 @@ func TestWorkFolderChanged(t *testing.T) {
 		if !strings.Contains(f.out.String(), "RigControl Setup's work folder was changed by another program — stopped") {
 			t.Fatalf("%q: output %q", args, f.out.String())
 		}
+	}
+}
+
+func TestInstall_OpensViewerAfterSuccess(t *testing.T) {
+	f, s := newFake(t)
+	if code := Run([]string{"--data-dir", `D:\rc data`, "--force"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	want := []string{filepath.Join(s.InstallDir, "rc-viewer.exe"), "--data-dir", `D:\rc data`}
+	if len(f.viewers) != 1 || !slices.Equal(f.viewers[0], want) {
+		t.Fatalf("viewers %q, want %q", f.viewers, want)
+	}
+	out := f.out.String()
+	if !strings.Contains(out, "RigControl Viewer is open.") || !strings.HasSuffix(out, "Press Enter to close.") {
+		t.Fatalf("output %q", out)
+	}
+	// After the install, before the pause.
+	if i, j := slices.Index(f.events, "run"), slices.Index(f.events, "viewer"); i < 0 || j < i {
+		t.Fatalf("events %q", f.events)
+	}
+}
+
+func TestInstall_ViewerNotOpenedWhenInstallFailsOrQuiet(t *testing.T) {
+	f, s := newFake(t)
+	f.code = 1
+	Run(nil, s)
+	if len(f.viewers) != 0 || strings.Contains(f.out.String(), "Viewer is open") {
+		t.Fatalf("viewer opened after a failed install: %q", f.viewers)
+	}
+	f, s = newFake(t)
+	Run([]string{"--quiet"}, s)
+	if len(f.viewers) != 0 {
+		t.Fatalf("viewer opened under --quiet: %q", f.viewers)
+	}
+}
+
+func TestInstall_ViewerFailureIsAHint(t *testing.T) {
+	f, s := newFake(t)
+	f.viewerErr = errors.New("no desktop is running")
+	if code := Run(nil, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	out := f.out.String()
+	if strings.Contains(out, "Viewer is open") || !strings.Contains(out, "Open RigControl Viewer from the Start menu") || !strings.Contains(out, "no desktop is running") {
+		t.Fatalf("output %q", out)
+	}
+}
+
+func TestViewerArgs(t *testing.T) {
+	for _, c := range []struct{ in, want []string }{
+		{nil, nil},
+		{[]string{"--force"}, nil},
+		{[]string{"--data-dir", `D:\x`, `--pipe=\\.\pipe\p`}, []string{"--data-dir", `D:\x`, "--pipe", `\\.\pipe\p`}},
+		{[]string{`--data-dir=D:\x`}, []string{"--data-dir", `D:\x`}},
+	} {
+		if got := viewerArgs(c.in); !slices.Equal(got, c.want) {
+			t.Errorf("viewerArgs(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestConsoleQuietDuringInstallAndRestored(t *testing.T) {
+	f, s := newFake(t)
+	Run(nil, s)
+	if f.consoleOff != 1 || f.consoleBack != 1 || !f.consoleDuring {
+		t.Fatalf("console off %d back %d during run %v", f.consoleOff, f.consoleBack, f.consoleDuring)
+	}
+}
+
+// The uninstall's first process hands the console to its copy, which makes it quiet itself.
+func TestConsoleUntouchedWhereAnotherProgramTakesOver(t *testing.T) {
+	f, s := newFake(t)
+	Run([]string{"--uninstall"}, s)
+	if f.consoleOff != 0 {
+		t.Fatalf("console changed by the relaunching process")
+	}
+	f, s = newFake(t)
+	Run([]string{"--uninstall-from-temp", s.InstallDir}, s)
+	if f.consoleOff != 1 || f.consoleBack != 1 {
+		t.Fatalf("console off %d back %d", f.consoleOff, f.consoleBack)
+	}
+}
+
+func TestQuietConsoleMode(t *testing.T) {
+	const processed, lineInput, echo, quick, insert, ext = 0x1, 0x2, 0x4, 0x40, 0x20, 0x80
+	in := uint32(processed | lineInput | echo | quick | insert)
+	got := quietConsoleMode(in)
+	if got&quick != 0 || got&insert != 0 || got&ext == 0 {
+		t.Fatalf("mode %#x", got)
+	}
+	if got&(processed|lineInput|echo) != processed|lineInput|echo {
+		t.Fatalf("other bits lost: %#x", got)
 	}
 }

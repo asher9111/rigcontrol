@@ -31,6 +31,8 @@ func NewSystem(payload fs.FS, version string) *System {
 		MkdirTemp:           mkdirTempAdminOnly,
 		Run:                 runAttached,
 		Start:               startAttached,
+		Console:             consoleGuard,
+		OpenViewer:          openViewerAsShellUser,
 		CopyFile:            CopyFile,
 		Remove:              os.Remove,
 		RemoveAll:           os.RemoveAll,

@@ -22,3 +22,7 @@ func moveFileDelayed(string) error { return errors.New("not supported") }
 func lockSetup() (func(), error) { return func() {}, nil }
 
 func installedVersion() string { return "" }
+
+func consoleGuard() func() { return func() {} }
+
+func openViewerAsShellUser(string, []string) error { return errors.New("not supported") }
