@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadUI } from './load.mjs';
 
-const { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, parseRequests, pausedNote, newRequestIDs, endMessage, confirmQuestion } = await loadUI('pairing.js');
+const { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, pausedNote, newRequestIDs, endMessage, confirmQuestion } = await loadUI('pairing.js');
 
 test('formatCode groups six digits', () => {
   assert.equal(formatCode('482913'), '482 913');
@@ -25,7 +25,9 @@ test('splitLines keeps the unfinished tail and skips junk', () => {
 test('nearbyLabel names the group by its main PC', () => {
   assert.equal(nearbyLabel({ name: 'desk', group: '' }), '');
   assert.equal(nearbyLabel({ name: 'lap', group: 'g', main: 'desk' }), 'group of desk');
-  assert.equal(nearbyLabel({ name: 'desk', group: 'g', main: 'desk', ca_holder: true }), 'main PC of its group');
+  // A PC's own claim to hold the key does not count; only the verified `main` does.
+  assert.equal(nearbyLabel({ name: 'desk', group: 'g', main: 'desk', ca_holder: true }), 'in another group');
+  assert.equal(nearbyLabel({ name: 'lap', group: 'g', ca_holder: true }), 'in another group');
   assert.equal(nearbyLabel({ name: 'lap', group: 'g' }), 'in another group');
 });
 
@@ -108,13 +110,6 @@ test('nearbyView: Join buttons only on a PC in no group', () => {
   assert.match(member.notes[0], /^New PC found: a .* open the viewer on a and click Join$/);
 });
 
-test('parseRequests takes a list or an object with paused_until', () => {
-  assert.deepEqual(parseRequests([{ id: 'a' }]), { list: [{ id: 'a' }], pausedUntil: '' });
-  assert.deepEqual(parseRequests({ requests: [{ id: 'a' }], paused_until: 'T' }), { list: [{ id: 'a' }], pausedUntil: 'T' });
-  assert.deepEqual(parseRequests({}), { list: [], pausedUntil: '' });
-  assert.deepEqual(parseRequests(null), { list: [], pausedUntil: '' });
-});
-
 test('pausedNote only while the pause lasts', () => {
   const now = Date.parse('2026-12-05T10:00:00Z');
   const until = '2026-12-05T10:05:00Z';
@@ -144,4 +139,9 @@ test('endMessage tells what happened to the request', () => {
 
 test('confirmQuestion', () => {
   assert.equal(confirmQuestion('desk', '482913'), 'Did you click Allow on desk for code 482 913?');
+});
+
+test('joinResult: a joiner that began managing its own group, and already_in_group', () => {
+  assert.equal(joinResult({ outcome: 'error', error: { code: 'exists', message: 'x' } }, 'desk').text, "This PC now manages its own group, so it can't join another one.");
+  assert.equal(joinResult({ outcome: 'error', error: { code: 'already_in_group', message: 'x' } }, 'desk').text, 'This PC is already in a group.');
 });

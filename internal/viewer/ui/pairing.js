@@ -20,11 +20,11 @@ export function splitLines(buffer) {
   return { events, rest };
 }
 
-// nearbyLabel says which group a PC on the network belongs to ('' = none), by its main PC.
+// nearbyLabel says which group a PC on the network belongs to ('' = none), by its main PC. Only `main`
+// (proven by the back end) names it; a PC's own claim to hold the group's key is not trusted.
 export function nearbyLabel(n) {
   if (!n || !n.group) return '';
   if (n.main && n.main !== n.name) return 'group of ' + n.main;
-  if (n.ca_holder) return 'main PC of its group';
   return 'in another group';
 }
 
@@ -39,6 +39,8 @@ export function joinResult(ev, host) {
     case 'replaced': return { kind: 'close', text: '' };
     case 'declined': return { kind: 'no', text: 'Cancelled. This PC was not added.' };
     case 'error':
+      if (ev.error && ev.error.code === 'exists') return { kind: 'error', text: "This PC now manages its own group, so it can't join another one." };
+      if (ev.error && ev.error.code === 'already_in_group') return { kind: 'error', text: 'This PC is already in a group.' };
       if (ev.error && ev.error.code === 'shutting_down') return { kind: 'error', text: 'RigControl on ' + h + ' is restarting ' + String.fromCharCode(8212) + ' try again in a minute.' };
       return { kind: 'error', text: (ev.error && ev.error.message) || 'Joining failed.' };
     default: return { kind: 'error', text: (ev.error && ev.error.message) || 'Joining failed.' };
@@ -96,12 +98,6 @@ export function nearbyDetail(n) {
 export function nearbyView(nearby, isMember) {
   if (!isMember) return { joins: nearby, notes: [] };
   return { joins: [], notes: nearby.filter((n) => !n.group).map((n) => 'New PC found: ' + n.name + ' ' + DASH + ' open the viewer on ' + n.name + ' and click Join') };
-}
-
-// parseRequests reads /api/pair/requests: a plain list, or {requests, paused_until}.
-export function parseRequests(data) {
-  if (Array.isArray(data)) return { list: data, pausedUntil: '' };
-  return { list: (data && data.requests) || [], pausedUntil: (data && data.paused_until) || '' };
 }
 
 const hhmm = (d) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');

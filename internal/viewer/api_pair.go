@@ -52,6 +52,10 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, method, pat
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+	// The pause of join requests after wrong codes rides on the request list.
+	if v := resp.Header.Get("X-Pair-Paused-Until"); v != "" {
+		w.Header().Set("X-Pair-Paused-Until", v)
+	}
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 4096)

@@ -1,5 +1,5 @@
 import { api, apiJSON, el, fmtBytes, fmtDuration, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
-import { formatCode, splitLines, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, parseRequests, pausedNote, newRequestIDs, endMessage, confirmQuestion } from './pairing.js';
+import { formatCode, splitLines, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, pausedNote, newRequestIDs, endMessage, confirmQuestion } from './pairing.js';
 
 const POLL_MS = 5000;
 const LOW_FREE = 0.1; // a disk with less than 10 % free turns amber
@@ -481,7 +481,7 @@ async function startJoin(n) {
     if (!resp.ok) {
       let err = {};
       try { err = (await resp.json()).error || {}; } catch (e) { /* not JSON */ }
-      finish({ kind: 'error', text: err.message || 'Could not ask ' + n.name + ' (' + resp.status + ').' });
+      finish({ kind: 'error', text: err.code === 'already_in_group' ? 'This PC is already in a group.' : err.message || 'Could not ask ' + n.name + ' (' + resp.status + ').' });
       return;
     }
     const rd = resp.body.getReader();
@@ -529,10 +529,13 @@ function pollRequests() {
 
 async function refreshRequests() {
   await once('requests', async () => {
-    let data;
+    let list, pausedUntil;
     st.lastReq = Date.now();
-    try { data = await apiJSON('GET', '/api/pair/requests'); } catch (e) { return; }
-    const { list, pausedUntil } = parseRequests(data);
+    try {
+      const resp = await api('GET', '/api/pair/requests');
+      pausedUntil = resp.headers.get('X-Pair-Paused-Until') || '';
+      list = await resp.json();
+    } catch (e) { return; }
     renderPause(pausedUntil);
     // A new request while the window is minimised: flash its taskbar button.
     if (newRequestIDs(st.seenReq, list).length && document.hidden) api('POST', '/api/attention', {}).catch(() => {});

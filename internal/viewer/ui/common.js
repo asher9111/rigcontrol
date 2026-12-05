@@ -35,7 +35,7 @@ export async function api(method, path, body, signal) {
     const wrap = (name) => async () => {
       try { return await resp[name](); } catch (e) { throw mapErr(e, timeout, signal); }
     };
-    return { json: wrap('json'), blob: wrap('blob'), status: resp.status };
+    return { json: wrap('json'), blob: wrap('blob'), status: resp.status, headers: resp.headers };
   } catch (e) {
     throw mapErr(e, timeout, signal);
   }

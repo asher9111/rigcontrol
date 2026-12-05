@@ -2,6 +2,7 @@ package viewer
 
 import (
 	"bufio"
+	"io"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -348,5 +349,29 @@ func TestSelfGroupMember(t *testing.T) {
 	getJSON(t, base, cookie, "/api/self", &self)
 	if self.Group.Member {
 		t.Fatal("a fresh PC is in a group")
+	}
+}
+
+// roundTripFunc is a node that answers from a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The pause header of the node's request list reaches the page (the node's
+// pause hook is not reachable from here).
+func TestPair_PausedHeaderPassesThrough(t *testing.T) {
+	n := testenv.StartNode(t, "desk")
+	s, u, _, _ := startServer(t, n.Cfg, true)
+	until := "2026-12-05T10:05:00Z"
+	s.node.hc = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		h := http.Header{"Content-Type": {"application/json"}, "X-Pair-Paused-Until": {until}}
+		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[]
+")), Request: r}, nil
+	})}
+	base, cookie := session(t, u)
+	r, body := do(t, "GET", base+"/api/pair/requests", cookie, "", nil)
+	if r.StatusCode != 200 || r.Header.Get("X-Pair-Paused-Until") != until || body != "[]
+" {
+		t.Fatalf("%d %v %q", r.StatusCode, r.Header, body)
 	}
 }
