@@ -69,6 +69,7 @@ type fakeSystem struct {
 	sasValue                                uint32
 	copies                                  []string // "src -> dst"
 	appsEntry                               *winsvc.UninstallEntry
+	pfWarning                               string
 }
 
 func (e *fakeSystem) IsElevated() bool       { return e.elevated }
@@ -432,5 +433,35 @@ func TestServiceUninstall_FromSetup(t *testing.T) {
 	cli.Execute([]string{"service", "uninstall", "--help"}, &out, &errb)
 	if strings.Contains(out.String(), "from-setup") {
 		t.Fatalf("--from-setup shown in help:\n%s", out.String())
+	}
+}
+
+func (e *fakeSystem) ProgramFilesWarning() string { return e.pfWarning }
+
+// `rc service status` shows whether Program Files is protected.
+func TestServiceStatus_ProgramFiles(t *testing.T) {
+	m := &fakeSCM{exists: true, running: true}
+	e := &fakeSystem{pfWarning: `C:\Program Files on this PC is owned by PC\me, not by Windows (TrustedInstaller).`}
+	fakeServiceSystem(t, m, e)
+	dir := t.TempDir()
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--data-dir", dir, "service", "status"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "program files: warning: "+e.pfWarning) {
+		t.Fatalf("output:\n%s", out.String())
+	}
+	out.Reset()
+	if code := cli.Execute([]string{"--json", "--data-dir", dir, "service", "status"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	var st map[string]any
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil || st["program_files_ok"] != false || st["program_files_warning"] != e.pfWarning {
+		t.Fatalf("status %v, %v", st, err)
+	}
+	e.pfWarning = ""
+	out.Reset()
+	if code := cli.Execute([]string{"--data-dir", dir, "service", "status"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "program files: ok") {
+		t.Fatalf("output:\n%s", out.String())
 	}
 }

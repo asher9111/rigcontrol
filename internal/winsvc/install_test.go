@@ -96,6 +96,7 @@ type fakeEnv struct {
 	// WriteUninstallEntry, removeEntryErr RemoveUninstallEntry.
 	entry                    *UninstallEntry
 	entryErr, removeEntryErr error
+	pfWarning                string // ProgramFilesWarning
 }
 
 func (e *fakeEnv) WriteUninstallEntry(u UninstallEntry) error {
@@ -569,13 +570,13 @@ func TestUninstall_NotInstalledStillCleansUp(t *testing.T) {
 
 func TestStatus(t *testing.T) {
 	_, m, e, _ := setup(t)
-	if s := Status(m, e); s != (ServiceStatus{State: "not_installed"}) {
+	if s := Status(m, e); s != (ServiceStatus{State: "not_installed", ProgramFilesOK: true}) {
 		t.Fatalf("not installed: %+v", s)
 	}
 	m.exists, m.state = true, "running"
 	e.version, e.firewallOK = "1.2.3", true
 	e.path = AddPathEntry(e.path, installDir)
-	want := ServiceStatus{Installed: true, State: "running", Version: "1.2.3", PipeOK: true, FirewallOK: true, PathOK: true}
+	want := ServiceStatus{Installed: true, State: "running", Version: "1.2.3", PipeOK: true, FirewallOK: true, PathOK: true, ProgramFilesOK: true}
 	if s := Status(m, e); s != want {
 		t.Fatalf("status = %+v, want %+v", s, want)
 	}
@@ -1005,5 +1006,27 @@ func TestStatus_ViewerOK(t *testing.T) {
 	}
 	if s := Status(m, e); !s.ViewerOK {
 		t.Fatal("viewer_ok = false with exe and shortcut in place")
+	}
+}
+
+func (e *fakeEnv) ProgramFilesWarning() string { return e.pfWarning }
+
+// An unprotected Program Files is a warning in install and in status.
+func TestProgramFilesWarning(t *testing.T) {
+	_, m, e, cfg := setup(t)
+	e.pfWarning = `C:\Program Files on this PC is owned by PC\me, not by Windows (TrustedInstaller).`
+	res, err := Install(m, e, cfg, stageSelf(t, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(res.Warnings, e.pfWarning) {
+		t.Fatalf("warnings %q", res.Warnings)
+	}
+	if s := Status(m, e); s.ProgramFilesOK || s.ProgramFilesWarning != e.pfWarning {
+		t.Fatalf("status %+v", s)
+	}
+	e.pfWarning = ""
+	if s := Status(m, e); !s.ProgramFilesOK || s.ProgramFilesWarning != "" {
+		t.Fatalf("status %+v", s)
 	}
 }

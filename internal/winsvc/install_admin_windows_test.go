@@ -47,6 +47,7 @@ func (e *adminEnv) WriteUninstallEntry(UninstallEntry) error { return nil }
 func (e *adminEnv) RemoveUninstallEntry() error              { return nil }
 func (e *adminEnv) UninstallEntryExists() bool               { return false }
 func (e *adminEnv) SetUninstallDisplayVersion(string) error  { return nil }
+func (e *adminEnv) ProgramFilesWarning() string              { return "" }
 
 func (e *adminEnv) EnsureFirewall(int, int) {}
 func (e *adminEnv) RemoveFirewall() error   { return nil }

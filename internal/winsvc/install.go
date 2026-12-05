@@ -94,6 +94,9 @@ type Env interface {
 	UninstallEntryExists() bool
 	// SetUninstallDisplayVersion changes the entry's DisplayVersion.
 	SetUninstallDisplayVersion(v string) error
+	// ProgramFilesWarning is a warning when Program Files lets someone other
+	// than Windows and Administrators change it ("" when it is protected).
+	ProgramFilesWarning() string
 }
 
 // Result is what Install did, for the CLI to print.
@@ -120,6 +123,9 @@ func InstallFromSetup(m Manager, e Env, cfg config.Config, self, setupExe string
 	res := Result{Exe: filepath.Join(installDir, exeName), DataDir: cfg.DataDir, Steps: []string{}, Warnings: []string{}}
 	if !e.IsElevated() {
 		return res, ErrNeedAdmin
+	}
+	if w := e.ProgramFilesWarning(); w != "" {
+		res.Warnings = append(res.Warnings, w)
 	}
 	// LocalSystem starts in System32: the service needs an absolute folder.
 	dir, err := filepath.Abs(cfg.DataDir)
@@ -447,6 +453,10 @@ type ServiceStatus struct {
 	// AppsEntryOK: RigControl is in Windows' Installed apps and its
 	// uninstaller rc-setup.exe is in place.
 	AppsEntryOK bool `json:"apps_entry_ok"`
+	// ProgramFilesOK: only Windows and Administrators may change Program
+	// Files (where rc.exe lives); otherwise ProgramFilesWarning says why.
+	ProgramFilesOK      bool   `json:"program_files_ok"`
+	ProgramFilesWarning string `json:"program_files_warning,omitempty"`
 }
 
 // Status reports the service and what install set up. It needs no admin
@@ -471,6 +481,8 @@ func Status(m Manager, e Env) ServiceStatus {
 	}
 	s.ViewerOK = isRegular(filepath.Join(installDir, viewerExeName)) && isRegular(shortcutLnk)
 	s.AppsEntryOK = e.UninstallEntryExists() && isRegular(filepath.Join(installDir, setupExeName))
+	s.ProgramFilesWarning = e.ProgramFilesWarning()
+	s.ProgramFilesOK = s.ProgramFilesWarning == ""
 	return s
 }
 

@@ -242,6 +242,7 @@ func newServiceStatusCmd(opts *Options) *cobra.Command {
 			fmt.Fprintf(out, "ctrl+alt+del: %s\n", ok(st.SASOK, "not allowed for the service — run `rc service install` in an admin console"))
 			fmt.Fprintf(out, "viewer:    %s\n", ok(st.ViewerOK, "not installed — put rc-viewer.exe next to rc.exe and run `rc service install` in an admin console"))
 			fmt.Fprintf(out, "installed apps: %s\n", ok(st.AppsEntryOK, "not listed — install with RigControl Setup to uninstall from Windows Settings"))
+			fmt.Fprintf(out, "program files: %s\n", ok(st.ProgramFilesOK, "warning: "+st.ProgramFilesWarning))
 			return nil
 		},
 	}

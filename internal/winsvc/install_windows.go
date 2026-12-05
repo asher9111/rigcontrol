@@ -599,6 +599,8 @@ func (e *sysEnv) SetUninstallDisplayVersion(v string) error {
 	return k.SetStringValue("DisplayVersion", v)
 }
 
+func (e *sysEnv) ProgramFilesWarning() string { return acl.ProgramFilesWarning() }
+
 func (e *sysEnv) UninstallEntryExists() bool {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.QUERY_VALUE)
 	if err != nil {
