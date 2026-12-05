@@ -163,3 +163,21 @@ Rulings made during the Plan 3 build, then reviewer findings judged minor.
 - Hidden-window polling may slow to ~1/min after 5 min (Chromium throttling); main window flash relies on document.hidden only.
 - `nearby()` labels a row "group of <main>" from the row's own unverified Group claim; the verified main PC's own row reads "in another group".
 
+
+## Owner's requests for 2026-12-06
+
+1. **Transfer progress bar shows "random things", not real progress** (viewer
+   main window, Transfers box; seen on `rc push ... --glob masterFlat*`, 25
+   files of ~311 MB, 4 in parallel: the line read "3.2 GB / 7.8 GB · 41%"
+   while more files than that had landed). Code: `renderJobs` in
+   `internal/viewer/ui/main.js` reads `j.progress || j.summary` with
+   `bytes_done ?? bytes` / `bytes_total`. Find where the pull job fills
+   `bytes_done` (with --parallel, partly copied files, retries, skipped
+   files) and make the bar monotonic and true; add a test that replays a
+   parallel job's progress updates.
+2. **Add a 30 fps option** to the session window's FPS list (now 5/10/20).
+   Touches: `internal/screen/stream.go` Options.Validate ("5, 10 or 20"),
+   `internal/viewer/settings.go` (fps whitelist and comment),
+   `internal/viewer/ui/session.html` (#selFPS), `session.js` (saved-setting
+   check `[5, 10, 20]`), plus their tests and the README/spec mentions.
+   Check the N100 rig keeps up at 30 fps (capture + encode time per frame).
