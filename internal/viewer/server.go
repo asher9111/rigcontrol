@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,6 +33,7 @@ type Options struct {
 	Settings    *Settings
 	Launch      Launcher
 	ThemeReader func() (light bool, err error) // nil = SystemThemeLight
+	Clipboard   LocalClipboard                 // nil = this PC's clipboard
 }
 
 // Server serves the viewer pages and API on 127.0.0.1.
@@ -45,6 +47,11 @@ type Server struct {
 	ln     net.Listener
 	srv    *http.Server
 	mux    *http.ServeMux
+
+	liveMu     sync.Mutex
+	live       map[string]*liveSession // machine -> session window state
+	liveCtx    context.Context         // parent of live streams; ends with Close
+	liveCancel context.CancelFunc
 }
 
 // NewServer builds a server; call Start to listen.
@@ -62,6 +69,9 @@ func NewServer(o Options) (*Server, error) {
 	if o.Launch == nil {
 		o.Launch = NewLauncher()
 	}
+	if o.Clipboard == nil {
+		o.Clipboard = systemClipboard{}
+	}
 	tok := make([]byte, 32)
 	if _, err := rand.Read(tok); err != nil {
 		return nil, err
@@ -70,7 +80,8 @@ func NewServer(o Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{o: o, node: NewNode(o.Cfg), token: hex.EncodeToString(tok), mux: http.NewServeMux()}
+	s := &Server{o: o, node: NewNode(o.Cfg), token: hex.EncodeToString(tok), mux: http.NewServeMux(), live: map[string]*liveSession{}}
+	s.liveCtx, s.liveCancel = context.WithCancel(context.Background())
 	s.mux.Handle("/", http.FileServer(http.FS(sub)))
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "unknown API route")
@@ -80,6 +91,7 @@ func NewServer(o Options) (*Server, error) {
 	s.mux.HandleFunc("/api/machines", methods(map[string]http.HandlerFunc{"GET": s.getMachines}))
 	s.mux.HandleFunc("/api/open", methods(map[string]http.HandlerFunc{"POST": s.postOpen}))
 	s.registerMain()
+	s.registerSession()
 	return s, nil
 }
 
@@ -106,8 +118,10 @@ func (s *Server) Start() (string, error) {
 	return "http://" + s.host + "/?t=" + s.token, nil
 }
 
-// Close stops the server and the node client.
+// Close ends the live sessions' input streams (the rigs release held keys),
+// then stops the server and the node client.
 func (s *Server) Close() error {
+	s.closeLive()
 	s.node.Close()
 	if s.srv == nil {
 		return nil

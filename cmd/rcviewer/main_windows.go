@@ -18,6 +18,7 @@ func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
 	fs := flag.NewFlagSet("rc-viewer", flag.ContinueOnError)
 	session := fs.String("session", "", "open a session window for this machine")
+	viewOnly := fs.Bool("view-only", false, "start the session window in View only mode")
 	files := fs.Bool("files", false, "open the files window")
 	dataDir := fs.String("data-dir", "", "RigControl data directory")
 	pipe := fs.String("pipe", "", "control pipe name")
@@ -28,10 +29,18 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "use --session or --files, not both")
 		return 2
 	}
+	if *viewOnly && *session == "" {
+		fmt.Fprintln(os.Stderr, "--view-only needs --session")
+		return 2
+	}
 	kind, title, path, w, h := "main", "RigControl", "/", 1000, 700
 	switch {
 	case *session != "":
-		kind, title, path, w, h = "session", *session+" — RigControl", "/session.html?machine="+urlEscape(*session), 1280, 800
+		mode := "control"
+		if *viewOnly {
+			mode = "view"
+		}
+		kind, title, path, w, h = "session", *session+" — RigControl", "/session.html?m="+urlEscape(*session)+"&mode="+mode, 1280, 800
 	case *files:
 		kind, title, path, w, h = "files", "Files — RigControl", "/files.html", 1000, 700
 	}

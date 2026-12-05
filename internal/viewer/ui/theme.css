@@ -5,7 +5,7 @@
   --sel: #e8f1ff; --accent: #2f6fdf; --accentText: #fff; --btn: #fff; --btnLine: #d6dae0; --track: #e3e6ea;
   --ok: #2fa864; --warn: #d49a1a; --danger: #c93636; --dangerBg: #c93636; --dangerText: #fff; --off: #9aa1ad;
   --shot: linear-gradient(135deg, #0b1020, #1b2a4a); --shotText: #9ab; --frame: #c9ced6; --focus: #1a4fb8;
-  --backdrop: rgba(20, 24, 32, .45);
+  --backdrop: rgba(20, 24, 32, .45); --screen: #0d1117; --screenText: #9aa4b2;
   color-scheme: light;
 }
 :root[data-theme=dark] {
@@ -13,6 +13,6 @@
   --sel: #1f2c44; --accent: #4c8dff; --accentText: #fff; --btn: #222731; --btnLine: #323946; --track: #2c323c;
   --ok: #3fbf75; --warn: #d9a43a; --danger: #e5534b; --dangerBg: #c8372f; --dangerText: #fff; --off: #5d6573;
   --shot: linear-gradient(135deg, #0b1020, #1b2a4a); --shotText: #9ab; --frame: #2a2f38; --focus: #8fb6ff;
-  --backdrop: rgba(0, 0, 0, .6);
+  --backdrop: rgba(0, 0, 0, .6); --screen: #0b0d11; --screenText: #8b93a1;
   color-scheme: dark;
 }

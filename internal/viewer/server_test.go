@@ -30,12 +30,20 @@ func (f *fakeLauncher) Open(args ...string) error {
 // launcher; cfg may be zero when no node is needed.
 func startServer(t *testing.T, cfg config.Config, light bool) (*Server, string, *fakeLauncher, *Settings) {
 	t.Helper()
+	return startServerWith(t, cfg, func(o *Options) { o.ThemeReader = func() (bool, error) { return light, nil } })
+}
+
+// startServerWith is startServer with further options set by mod.
+func startServerWith(t *testing.T, cfg config.Config, mod func(*Options)) (*Server, string, *fakeLauncher, *Settings) {
+	t.Helper()
 	st, err := LoadSettings(filepath.Join(t.TempDir(), "viewer.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	fl := &fakeLauncher{}
-	s, err := NewServer(Options{Cfg: cfg, Settings: st, Launch: fl, ThemeReader: func() (bool, error) { return light, nil }})
+	o := Options{Cfg: cfg, Settings: st, Launch: fl, ThemeReader: func() (bool, error) { return true, nil }}
+	mod(&o)
+	s, err := NewServer(o)
 	if err != nil {
 		t.Fatal(err)
 	}

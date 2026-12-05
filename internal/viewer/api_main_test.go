@@ -164,7 +164,8 @@ func TestAPI_OpenViewMode(t *testing.T) {
 func TestUI_AssetsServed(t *testing.T) {
 	_, u, _, _ := startServer(t, config.Config{}, true)
 	base, cookie := session(t, u)
-	want := map[string]string{"/main.html": "text/html", "/theme.css": "text/css", "/main.js": "javascript", "/common.js": "javascript"}
+	want := map[string]string{"/main.html": "text/html", "/theme.css": "text/css", "/main.js": "javascript", "/common.js": "javascript",
+		"/session.html": "text/html", "/session.js": "javascript", "/frames.js": "javascript", "/keys.js": "javascript", "/input.js": "javascript"}
 	for p, ct := range want {
 		resp, body := do(t, "GET", base+p, cookie, "", nil)
 		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), ct) || body == "" {
