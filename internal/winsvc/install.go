@@ -86,6 +86,17 @@ type Env interface {
 	CreateShortcut(lnk, target string) error
 	// RemoveShortcut deletes the .lnk file; a missing one is not an error.
 	RemoveShortcut(lnk string) error
+	// WriteUninstallEntry creates or replaces RigControl's Installed-apps
+	// entry.
+	WriteUninstallEntry(u UninstallEntry) error
+	// RemoveUninstallEntry deletes it; a missing one is not an error.
+	RemoveUninstallEntry() error
+	UninstallEntryExists() bool
+	// SetUninstallDisplayVersion changes the entry's DisplayVersion.
+	SetUninstallDisplayVersion(v string) error
+	// ProgramFilesWarning is a warning when Program Files lets someone other
+	// than Windows and Administrators change it ("" when it is protected).
+	ProgramFilesWarning() string
 }
 
 // Result is what Install did, for the CLI to print.
@@ -102,9 +113,19 @@ func (r *Result) step(format string, a ...any) { r.Steps = append(r.Steps, fmt.S
 // It needs an elevated process. Nothing in the data folder except config.json
 // (the installing user's SID) changes: keys and group membership stay.
 func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
+	return InstallFromSetup(m, e, cfg, self, "")
+}
+
+// InstallFromSetup is Install started by RigControl Setup (setupExe, "" if
+// none): the setup is copied into the install dir as rc-setup.exe. Whenever
+// rc-setup.exe is there, RigControl is listed in Windows' Installed apps.
+func InstallFromSetup(m Manager, e Env, cfg config.Config, self, setupExe string) (Result, error) {
 	res := Result{Exe: filepath.Join(installDir, exeName), DataDir: cfg.DataDir, Steps: []string{}, Warnings: []string{}}
 	if !e.IsElevated() {
 		return res, ErrNeedAdmin
+	}
+	if w := e.ProgramFilesWarning(); w != "" {
+		res.Warnings = append(res.Warnings, w)
 	}
 	// LocalSystem starts in System32: the service needs an absolute folder.
 	dir, err := filepath.Abs(cfg.DataDir)
@@ -158,6 +179,10 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 	}
 
 	installViewer(e, self, &res)
+	installSetup(e, setupExe, &res)
+	// Listed as soon as the files are in place, so an install that fails
+	// further on can still be uninstalled from Settings.
+	registerApp(e, dir, &res)
 
 	// config.json first, so the lockdown below gives it its Users-readable
 	// DACL.
@@ -369,6 +394,9 @@ func Uninstall(m Manager, e Env, dataDir string, purge bool) (Result, error) {
 	if err := e.RemoveShortcut(shortcutLnk); err != nil {
 		res.Warnings = append(res.Warnings, "could not remove the Start-menu shortcut "+shortcutLnk+": "+err.Error())
 	}
+	if err := e.RemoveUninstallEntry(); err != nil {
+		res.Warnings = append(res.Warnings, "could not remove RigControl from Windows Installed apps: "+err.Error())
+	}
 	restoreSASPolicy(e, dataDir, purge, &res)
 	if purge {
 		if err := e.RemoveAll(dataDir); err != nil {
@@ -422,6 +450,13 @@ type ServiceStatus struct {
 	SASOK bool `json:"sas_ok"`
 	// ViewerOK: rc-viewer.exe is installed and has its Start-menu shortcut.
 	ViewerOK bool `json:"viewer_ok"`
+	// AppsEntryOK: RigControl is in Windows' Installed apps and its
+	// uninstaller rc-setup.exe is in place.
+	AppsEntryOK bool `json:"apps_entry_ok"`
+	// ProgramFilesOK: only Windows and Administrators may change Program
+	// Files (where rc.exe lives); otherwise ProgramFilesWarning says why.
+	ProgramFilesOK      bool   `json:"program_files_ok"`
+	ProgramFilesWarning string `json:"program_files_warning,omitempty"`
 }
 
 // Status reports the service and what install set up. It needs no admin
@@ -445,6 +480,9 @@ func Status(m Manager, e Env) ServiceStatus {
 		s.SASOK = true
 	}
 	s.ViewerOK = isRegular(filepath.Join(installDir, viewerExeName)) && isRegular(shortcutLnk)
+	s.AppsEntryOK = e.UninstallEntryExists() && isRegular(filepath.Join(installDir, setupExeName))
+	s.ProgramFilesWarning = e.ProgramFilesWarning()
+	s.ProgramFilesOK = s.ProgramFilesWarning == ""
 	return s
 }
 

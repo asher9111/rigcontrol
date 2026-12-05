@@ -34,6 +34,9 @@ func (webviewWindow) Run(url, title string, w, h int) error {
 		DataPath: data,
 		WindowOptions: webview2.WindowOptions{
 			Title: title, Width: uint(w), Height: uint(h), Center: true,
+			// Icon resource 1 of rc-viewer.exe (cmd/rcviewer/rcviewer.rc):
+			// the window's and the taskbar's icon.
+			IconId: 1,
 		},
 	})
 	if wv == nil {

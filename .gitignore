@@ -1,2 +1,4 @@
 .superpowers/
 *.exe
+# build.ps1 copies rc.exe and rc-viewer.exe here for the setup to embed
+cmd/rcsetup/payload/*.exe

@@ -57,7 +57,6 @@ func find(as []ace, sid string) *ace {
 }
 
 const oici = 0x3 // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-const fileAllAccess = 0x1f01ff
 
 func TestDataDirSDDL(t *testing.T) {
 	sd, err := windows.SecurityDescriptorFromString(DataDirSDDL)

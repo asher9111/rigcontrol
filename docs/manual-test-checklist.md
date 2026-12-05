@@ -1,4 +1,4 @@
-# RigControl manual test checklist (Plans 2 and 3)
+# RigControl manual test checklist (Plans 2 and 3, and RigControl Setup)
 
 Automated tests cannot cover real hardware. Run this on the rig ("astrorig")
 and the main PC before relying on a new build. Commands are run on the main PC
@@ -186,3 +186,39 @@ PC. "The rig" is astrorig. Task Manager is on the rig unless said otherwise.
     `reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v SoftwareSASGeneration`.
     Expect: the value is back to what it was before install (or missing, if
     it was missing). The Start-menu shortcut is gone.
+
+## 9. RigControl Setup
+
+Build with `powershell -File build.ps1 -Version x.y.z`; use
+`RigControl-Setup-x.y.z.exe` from the project folder.
+
+60. [ ] Copy the setup to a PC that never had RigControl and double-click it.
+    Expect: SmartScreen "Windows protected your PC" on the first run (unsigned):
+    "More info", then "Run anyway"; then one administrator prompt; a console
+    shows "RigControl Setup x.y.z", the install steps (including "copied
+    rc-setup.exe" and "added RigControl to Windows Installed apps") and
+    "Press Enter to close". `rc service status` in a new console: everything
+    `ok`, including `installed apps`.
+61. [ ] Icon: the setup file in Explorer, "RigControl Viewer" in the Start
+    menu, the viewer's window in the taskbar (Alt+Tab too) and RigControl in
+    Settings > Apps > Installed apps all show the blue monitor icon.
+    Installed apps lists RigControl, version x.y.z, publisher RigControl.
+62. [ ] Update: build a newer version, run its setup on the same PC (viewer
+    closed). Expect: steps say the service was stopped and updated;
+    `rc machines` shows the new version; group membership kept; Installed
+    apps shows the new version.
+63. [ ] Run the setup with the viewer open. Expect: the install finishes
+    without an error and the service runs the new version; after the viewer
+    is reopened it is the new one too. (If a warning asks to close the viewer
+    instead, close it and run the setup again.)
+64. [ ] Settings > Apps > Installed apps > RigControl > Uninstall. Expect: an
+    administrator prompt, a console listing the steps, "Your group membership
+    and keys in C:\ProgramData\RigControl were kept", "Press Enter to close".
+    Afterwards `C:\Program Files\RigControl` is gone, `C:\ProgramData\RigControl`
+    is still there, RigControl is no longer in Installed apps, the Start-menu
+    shortcut is gone and `sc query RigControl` says the service does not exist.
+65. [ ] Uninstall with the viewer open. Expect: uninstall finishes with "close
+    RigControl Viewer, then delete C:\Program Files\RigControl"; after closing
+    the viewer that folder can be deleted.
+66. [ ] Install again with the setup after 64. Expect: the PC is back in the
+    group without `rc group join` (`rc machines` from another PC). `[2 PCs]`

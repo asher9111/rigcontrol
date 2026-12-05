@@ -87,6 +87,42 @@ type fakeEnv struct {
 	// viewerCopyErr fails the copy of rc-viewer.exe; shortcutErr fails
 	// CreateShortcut.
 	viewerCopyErr, shortcutErr error
+	// setupCopyErr fails the copy of rc-setup.exe.
+	setupCopyErr error
+	// realCopy makes CopyFile really copy the file (into the temp install
+	// dir the tests use).
+	realCopy bool
+	// entry is the Installed-apps entry as last written; entryErr fails
+	// WriteUninstallEntry, removeEntryErr RemoveUninstallEntry.
+	entry                    *UninstallEntry
+	entryErr, removeEntryErr error
+	pfWarning                string // ProgramFilesWarning
+}
+
+func (e *fakeEnv) WriteUninstallEntry(u UninstallEntry) error {
+	e.log.add("apps entry")
+	if e.entryErr != nil {
+		return e.entryErr
+	}
+	e.entry = &u
+	return nil
+}
+func (e *fakeEnv) RemoveUninstallEntry() error {
+	e.log.add("apps entry remove")
+	if e.removeEntryErr != nil {
+		return e.removeEntryErr
+	}
+	e.entry = nil
+	return nil
+}
+func (e *fakeEnv) UninstallEntryExists() bool { return e.entry != nil }
+func (e *fakeEnv) SetUninstallDisplayVersion(v string) error {
+	e.log.add("apps entry version " + v)
+	if e.entryErr != nil {
+		return e.entryErr
+	}
+	e.entry.DisplayVersion = v
+	return nil
 }
 
 func (e *fakeEnv) CreateShortcut(lnk, target string) error {
@@ -123,7 +159,20 @@ func (e *fakeEnv) CopyFile(src, dst string) error {
 	if filepath.Base(dst) == viewerExeName && e.viewerCopyErr != nil {
 		return e.viewerCopyErr
 	}
-	return e.copyErr
+	if filepath.Base(dst) == setupExeName && e.setupCopyErr != nil {
+		return e.setupCopyErr
+	}
+	if e.copyErr != nil || !e.realCopy {
+		return e.copyErr
+	}
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0o644)
 }
 func (e *fakeEnv) AddToSystemPath(dir string) error {
 	e.log.add("path add " + dir)
@@ -488,6 +537,7 @@ func TestUninstall_KeepsDataUnlessPurge(t *testing.T) {
 			"path remove " + installDir,
 			"firewall remove",
 			"shortcut remove " + shortcutLnk,
+			"apps entry remove",
 			"sas delete",
 		}
 		if purge {
@@ -512,7 +562,7 @@ func TestUninstall_NotInstalledStillCleansUp(t *testing.T) {
 	if _, err := Uninstall(m, e, cfg.DataDir, false); err != nil {
 		t.Fatal(err)
 	}
-	want := calls{"path remove " + installDir, "firewall remove", "shortcut remove " + shortcutLnk}
+	want := calls{"path remove " + installDir, "firewall remove", "shortcut remove " + shortcutLnk, "apps entry remove"}
 	if !slices.Equal(*log, want) {
 		t.Fatalf("calls = %q", *log)
 	}
@@ -520,13 +570,13 @@ func TestUninstall_NotInstalledStillCleansUp(t *testing.T) {
 
 func TestStatus(t *testing.T) {
 	_, m, e, _ := setup(t)
-	if s := Status(m, e); s != (ServiceStatus{State: "not_installed"}) {
+	if s := Status(m, e); s != (ServiceStatus{State: "not_installed", ProgramFilesOK: true}) {
 		t.Fatalf("not installed: %+v", s)
 	}
 	m.exists, m.state = true, "running"
 	e.version, e.firewallOK = "1.2.3", true
 	e.path = AddPathEntry(e.path, installDir)
-	want := ServiceStatus{Installed: true, State: "running", Version: "1.2.3", PipeOK: true, FirewallOK: true, PathOK: true}
+	want := ServiceStatus{Installed: true, State: "running", Version: "1.2.3", PipeOK: true, FirewallOK: true, PathOK: true, ProgramFilesOK: true}
 	if s := Status(m, e); s != want {
 		t.Fatalf("status = %+v, want %+v", s, want)
 	}
@@ -917,7 +967,9 @@ func TestInstall_ShortcutFailureIsAWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "Start-menu shortcut") && strings.Contains(w, "no powershell") }) {
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+		return strings.Contains(w, "Start-menu shortcut") && strings.Contains(w, "no powershell")
+	}) {
 		t.Fatalf("warnings = %q", res.Warnings)
 	}
 }
@@ -954,5 +1006,27 @@ func TestStatus_ViewerOK(t *testing.T) {
 	}
 	if s := Status(m, e); !s.ViewerOK {
 		t.Fatal("viewer_ok = false with exe and shortcut in place")
+	}
+}
+
+func (e *fakeEnv) ProgramFilesWarning() string { return e.pfWarning }
+
+// An unprotected Program Files is a warning in install and in status.
+func TestProgramFilesWarning(t *testing.T) {
+	_, m, e, cfg := setup(t)
+	e.pfWarning = `C:\Program Files on this PC is owned by PC\me, not by Windows (TrustedInstaller).`
+	res, err := Install(m, e, cfg, stageSelf(t, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(res.Warnings, e.pfWarning) {
+		t.Fatalf("warnings %q", res.Warnings)
+	}
+	if s := Status(m, e); s.ProgramFilesOK || s.ProgramFilesWarning != e.pfWarning {
+		t.Fatalf("status %+v", s)
+	}
+	e.pfWarning = ""
+	if s := Status(m, e); !s.ProgramFilesOK || s.ProgramFilesWarning != "" {
+		t.Fatalf("status %+v", s)
 	}
 }

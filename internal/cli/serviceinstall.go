@@ -61,7 +61,8 @@ func serviceErr(cmd string, err error) error {
 }
 
 func newServiceInstallCmd(opts *Options) *cobra.Command {
-	return &cobra.Command{
+	var setupExe string
+	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "Install or upgrade the RigControl service (admin console)",
 		Long: "Copies rc.exe to " + winsvc.InstallDir + " (and rc-viewer.exe too, if it sits next to rc.exe, with a\n" +
@@ -89,7 +90,7 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := winsvc.Install(m, e, cfg, self)
+			res, err := winsvc.InstallFromSetup(m, e, cfg, self, setupExe)
 			for _, l := range strings.Split(fwProblems.String(), "\n") {
 				if l = strings.TrimSpace(l); l != "" {
 					res.Warnings = append(res.Warnings, l)
@@ -129,10 +130,15 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 			return nil
 		},
 	}
+	// RigControl Setup passes its own path: it is kept as rc-setup.exe, the
+	// uninstaller Windows' Installed apps runs.
+	cmd.Flags().StringVar(&setupExe, "setup-exe", "", "the RigControl Setup program that runs this install")
+	_ = cmd.Flags().MarkHidden("setup-exe")
+	return cmd
 }
 
 func newServiceUninstallCmd(opts *Options) *cobra.Command {
-	var purge, yes bool
+	var purge, yes, fromSetup bool
 	cmd := &cobra.Command{
 		Use:   "uninstall",
 		Short: "Remove the RigControl service (admin console); keeps the data folder",
@@ -150,6 +156,7 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 				return err
 			}
 			existed := m.Exists(serviceName)
+			listed := e.UninstallEntryExists()
 			res, err := winsvc.Uninstall(m, e, cfg.DataDir, purge)
 			if err != nil {
 				return serviceErr("uninstall", err)
@@ -172,10 +179,16 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 			fmt.Fprintf(out, "  removed %s from the system PATH\n", winsvc.InstallDir)
 			fmt.Fprintln(out, "  removed RigControl's Windows Firewall rules")
 			fmt.Fprintln(out, "  removed the Start-menu shortcut for the viewer")
+			if listed {
+				fmt.Fprintln(out, "  removed RigControl from Windows Installed apps")
+			}
 			if purge {
 				fmt.Fprintf(out, "  deleted the data folder %s\n", cfg.DataDir)
 			} else {
 				fmt.Fprintf(out, "  kept the data folder %s (this PC's keys and group membership); --purge --yes deletes it\n", cfg.DataDir)
+			}
+			if fromSetup {
+				return nil // RigControl Setup removes the program folder itself
 			}
 			// rc.exe may be the very program running this command, which
 			// Windows cannot delete (rc-viewer.exe may be running too).
@@ -186,6 +199,9 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&purge, "purge", false, "also delete the data folder (keys, group membership)")
 	cmd.Flags().BoolVar(&yes, "yes", false, "confirm --purge")
+	// RigControl Setup's uninstall removes the program folder after this.
+	cmd.Flags().BoolVar(&fromSetup, "from-setup", false, "run by RigControl Setup")
+	_ = cmd.Flags().MarkHidden("from-setup")
 	return cmd
 }
 
@@ -225,6 +241,8 @@ func newServiceStatusCmd(opts *Options) *cobra.Command {
 			fmt.Fprintf(out, "path:      %s\n", ok(st.PathOK, winsvc.InstallDir+" is not on the system PATH"))
 			fmt.Fprintf(out, "ctrl+alt+del: %s\n", ok(st.SASOK, "not allowed for the service — run `rc service install` in an admin console"))
 			fmt.Fprintf(out, "viewer:    %s\n", ok(st.ViewerOK, "not installed — put rc-viewer.exe next to rc.exe and run `rc service install` in an admin console"))
+			fmt.Fprintf(out, "installed apps: %s\n", ok(st.AppsEntryOK, "not listed — install with RigControl Setup to uninstall from Windows Settings"))
+			fmt.Fprintf(out, "program files: %s\n", ok(st.ProgramFilesOK, "warning: "+st.ProgramFilesWarning))
 			return nil
 		},
 	}

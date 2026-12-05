@@ -16,6 +16,10 @@ const exeName = "rc.exe"
 // viewerExeName is the viewer's file name, next to rc.exe in the install dir.
 const viewerExeName = "rc-viewer.exe"
 
+// setupExeName is RigControl Setup's file name in the install dir; Windows'
+// Installed apps runs it to uninstall.
+const setupExeName = "rc-setup.exe"
+
 // shortcutLnk is the all-users Start-menu shortcut to the viewer (a seam for
 // tests).
 var shortcutLnk = filepath.Join(programData(), `Microsoft\Windows\Start Menu\Programs`, "RigControl Viewer.lnk")
