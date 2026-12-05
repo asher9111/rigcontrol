@@ -1,4 +1,5 @@
 import { api, apiJSON, el, fmtBytes, fmtDuration, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
+import { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError } from './pairing.js';
 
 const POLL_MS = 5000;
 const LOW_FREE = 0.1; // a disk with less than 10 % free turns amber
@@ -7,6 +8,8 @@ const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
 
 const SELECT_DEBOUNCE_MS = 250;
+const NEARBY_MS = 10000;   // PCs on the network
+const REQUESTS_MS = 3000;  // join requests from other PCs
 
 const st = {
   machines: [],
@@ -19,6 +22,11 @@ const st = {
   note: '',
   thumbUrl: '',
   busy: false,
+  nearby: [],
+  joining: false,   // the join dialog is open
+  reqQueue: [],     // incoming join requests waiting for an answer, newest last
+  handled: new Set(), // request ids answered or dismissed here
+  reqShown: '',     // id of the request the popup shows
 };
 let selTimer = 0;
 let ui = null; // parts of the detail panel for the selected PC
@@ -376,6 +384,162 @@ function confirmPower(name, action) {
     el('div', { class: 'btns' }, go, el('button', { type: 'button', autofocus: true, onclick: () => dlg.close() }, 'Cancel')));
 }
 
+/* ---------- easy pairing (spec 7.2) ---------- */
+
+const jdlg = $('jdlg');
+const rdlg = $('rdlg');
+
+// PCs on the network that are not in this PC's group, each with a Join button.
+function renderNearby() {
+  const box = $('nearby');
+  box.hidden = st.nearby.length === 0;
+  if (box.hidden) { box.replaceChildren(); return; }
+  box.replaceChildren(
+    el('div', { class: 'lbl' }, 'RigControl PCs on your network'),
+    st.nearby.map((n) => el('div', { class: 'nb' },
+      el('span', { class: 'nm' }, el('b', {}, n.name), el('small', {}, nearbyLabel(n))),
+      el('button', { type: 'button', 'aria-label': 'Join ' + n.name, disabled: st.joining, onclick: () => startJoin(n) }, 'Join'))));
+}
+
+async function refreshNearby() {
+  if (document.hidden) return;
+  await once('nearby', async () => {
+    try {
+      st.nearby = await apiJSON('GET', '/api/nearby');
+    } catch (e) {
+      if (e.code === 'aborted') return;
+      st.nearby = []; // not worth a status-line error: the PC list reports a node that is down
+    }
+    renderNearby();
+  });
+}
+
+// startJoin asks nearby PC n to let this PC in and follows the answer on one stream that may
+// stay open for 10 minutes (so: no timeout, unlike api()).
+async function startJoin(n) {
+  if (st.joining) return;
+  st.joining = true;
+  renderNearby();
+  const ctl = new AbortController();
+  const body = el('div', {}, 'Contacting ' + n.name + '\u2026');
+  const cancel = el('button', { type: 'button', autofocus: true, onclick: () => jdlg.close() }, 'Cancel');
+  const btns = el('div', { class: 'btns' }, cancel);
+  jdlg.replaceChildren(el('h2', { id: 'jdlgTitle' }, 'Join ' + n.name), body, btns);
+  jdlg.addEventListener('close', () => { ctl.abort(); st.joining = false; renderNearby(); }, { once: true });
+  jdlg.showModal();
+
+  let host = n.name, finished = false;
+  const finish = (res) => {
+    finished = true;
+    if (res.kind === 'close') { jdlg.close(); return; }
+    body.replaceChildren(res.text);
+    body.className = res.kind === 'error' ? 'err' : '';
+    btns.replaceChildren(el('button', { type: 'button', class: 'primary', autofocus: true, onclick: () => jdlg.close() }, 'OK'));
+    btns.querySelector('button').focus();
+    if (res.kind === 'done') { refreshMachines(); refreshNearby(); }
+  };
+  try {
+    const resp = await fetch('/api/pair/join', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ machine: n.name }), signal: ctl.signal,
+    });
+    if (!resp.ok) {
+      let err = {};
+      try { err = (await resp.json()).error || {}; } catch (e) { /* not JSON */ }
+      finish({ kind: 'error', text: err.message || 'Could not ask ' + n.name + ' (' + resp.status + ').' });
+      return;
+    }
+    const rd = resp.body.getReader();
+    const dec = new TextDecoder();
+    let rest = '';
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      const got = splitLines(rest + dec.decode(value, { stream: true }));
+      rest = got.rest;
+      for (const ev of got.events) {
+        if (ev.host) host = ev.host;
+        if (ev.outcome) { finish(joinResult(ev, host)); return; }
+        if (ev.code) {
+          body.replaceChildren(
+            'Asking ' + host + ' to let this PC in. Check that ' + host + ' shows the code ',
+            el('b', {}, formatCode(ev.code)), ', then click Allow there.');
+        }
+      }
+    }
+    if (!finished) finish({ kind: 'error', text: 'The answer from ' + host + ' was cut off. Try again.' });
+  } catch (e) {
+    if (ctl.signal.aborted) return;
+    finish({ kind: 'error', text: 'The viewer lost its connection to RigControl.' });
+  }
+}
+
+// Incoming requests: one popup at a time, oldest first.
+async function refreshRequests() {
+  if (document.hidden) return;
+  await once('requests', async () => {
+    let list;
+    try { list = await apiJSON('GET', '/api/pair/requests'); } catch (e) { return; }
+    st.reqQueue = reconcileQueue(st.reqQueue, list, st.handled);
+    showRequest();
+  });
+}
+
+function showRequest() {
+  const cur = st.reqQueue[0];
+  if (!cur) {
+    if (st.reqShown) { st.reqShown = ''; rdlg.close(); }
+    return;
+  }
+  if (st.reqShown === cur.id) return;
+  st.reqShown = cur.id;
+  const msg = el('div', { class: 'err' });
+  const allow = el('button', { type: 'button', class: 'primary', onclick: () => decide(cur, 'allow', msg, allow, deny) }, 'Allow');
+  const deny = el('button', { type: 'button', autofocus: true, onclick: () => decide(cur, 'deny', msg, allow, deny) }, 'Deny');
+  rdlg.replaceChildren(
+    el('h2', { id: 'rdlgTitle' }, 'A PC wants to join'),
+    el('div', {}, el('b', {}, cur.name), ' (' + (cur.ip || 'unknown address') + ') wants to join your PCs.'),
+    el('div', {}, 'Code'),
+    el('div', { class: 'code' }, formatCode(cur.code)),
+    el('div', { class: 'note' }, 'Allow only if ' + cur.name + ' shows the same code.'),
+    msg,
+    el('div', { class: 'btns' }, deny, allow));
+  if (!rdlg.open) rdlg.showModal();
+}
+
+// An open request popup can only be answered, not dismissed with Esc.
+rdlg.addEventListener('cancel', (e) => e.preventDefault());
+
+async function decide(r, action, msg, allow, deny) {
+  allow.disabled = deny.disabled = true;
+  msg.textContent = '';
+  try {
+    await api('POST', '/api/pair/requests/' + enc(r.id) + '/' + action, {}, undefined);
+    if (action === 'allow') { setStatus(r.name + ' is now in your group.', false); refreshMachines(); }
+    next(r);
+  } catch (e) {
+    if (e.status === 404 || e.code === 'not_ca_holder') {
+      // Nothing more to do with this one here.
+      msg.textContent = decideError(e);
+      const ok = el('button', { type: 'button', class: 'primary', autofocus: true, onclick: () => next(r) }, 'OK');
+      allow.replaceWith(ok);
+      deny.remove();
+      ok.focus();
+      return;
+    }
+    allow.disabled = deny.disabled = false;
+    msg.textContent = decideError(e);
+  }
+}
+
+// next drops request r from the queue and moves on to the following one.
+function next(r) {
+  st.handled.add(r.id);
+  st.reqQueue = st.reqQueue.filter((q) => q.id !== r.id);
+  st.reqShown = '';
+  rdlg.close();
+  showRequest();
+}
+
 /* ---------- theme switch ---------- */
 
 async function buildThemeSwitch() {
@@ -400,4 +564,9 @@ buildThemeSwitch();
 buildDetail();
 tick();
 setInterval(tick, POLL_MS);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+refreshNearby();
+refreshRequests();
+setInterval(refreshNearby, NEARBY_MS);
+setInterval(refreshRequests, REQUESTS_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); refreshNearby(); refreshRequests(); } });
+window.addEventListener('focus', refreshRequests);

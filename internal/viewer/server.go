@@ -94,6 +94,7 @@ func NewServer(o Options) (*Server, error) {
 	s.registerMain()
 	s.registerSession()
 	s.registerFiles()
+	s.registerPair()
 	return s, nil
 }
 
