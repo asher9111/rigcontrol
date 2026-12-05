@@ -324,9 +324,11 @@ func runService(ctx context.Context, cmd *cobra.Command, opts *Options, cfg conf
 // the logged-in user, and the desktop is the session agent's (a session-0
 // service cannot see the user's screen itself).
 func serviceOptions(sup *winsvc.Supervisor) []service.Option {
+	agent := desktop.NewAgentClient(sup.Dial)
 	return []service.Option{
 		service.WithLauncher(session.NewWTS()),
-		service.WithDesktop(desktop.NewAgentClient(sup.Dial)),
+		service.WithDesktop(agent),
+		service.WithLive(agent),
 	}
 }
 

@@ -83,6 +83,7 @@ type Service struct {
 type deps struct {
 	system   sysinfo.System
 	desktop  desktop.Desktop
+	live     desktop.Live
 	launcher session.Launcher
 	power    power.Power
 	updater  peerapi.Updater // nil: the real one, built in Start
@@ -97,6 +98,10 @@ func WithSystem(s sysinfo.System) Option { return func(d *deps) { d.system = s }
 
 // WithDesktop replaces the desktop backend (default desktop.NewLocal()).
 func WithDesktop(dk desktop.Desktop) Option { return func(d *deps) { d.desktop = dk } }
+
+// WithLive replaces the live screen, input and clipboard backend (default
+// desktop.NewLocal()); nil turns those routes off (503).
+func WithLive(l desktop.Live) Option { return func(d *deps) { d.live = l } }
 
 // WithLauncher sets how programs are started as the logged-in user (service
 // mode). Without it exec and start run as the node's own account.
@@ -116,9 +121,10 @@ func WithUpdater(u peerapi.Updater) Option { return func(d *deps) { d.updater = 
 func WithExeSHA(f func() string) Option { return func(d *deps) { d.exeSHA = f } }
 
 // newDeps applies options over the foreground defaults: sysinfo.New(),
-// desktop.NewLocal() and no Launcher.
+// desktop.NewLocal() (also the Live) and no Launcher.
 func newDeps(options []Option) deps {
-	d := deps{system: sysinfo.New(), desktop: desktop.NewLocal(), power: power.New()}
+	local := desktop.NewLocal()
+	d := deps{system: sysinfo.New(), desktop: local, live: local, power: power.New()}
 	for _, o := range options {
 		o(&d)
 	}
@@ -197,6 +203,7 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.server.Peers = s.peers
 	s.server.System = d.system
 	s.server.Desktop = d.desktop
+	s.server.Live = d.live
 	s.server.Launcher = d.launcher
 	s.server.Power = d.power
 	s.server.Update = d.updater

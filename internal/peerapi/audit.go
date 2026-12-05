@@ -27,7 +27,11 @@ var secretKeys = map[string]bool{
 }
 
 // noBodyRoutes never have their request body logged.
-var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true, "POST /v1/update": true}
+var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true, "POST /v1/update": true, "POST /v1/input/stream": true}
+
+// unauditedRoutes are served without a per-request audit entry because they
+// are polled (the viewer's thumbnails); rejected callers are still logged.
+var unauditedRoutes = map[string]bool{"GET /v1/thumbnail": true}
 
 // statusWriter records the status and byte count. It delegates Header (so
 // trailers work) and exposes Unwrap for http.ResponseController.
@@ -147,7 +151,7 @@ func redact(v any) {
 
 // audited runs h and records the request in s.Audit.
 func (s *Server) audited(p Peer, h http.HandlerFunc, w http.ResponseWriter, r *http.Request) {
-	if s.Audit == nil {
+	if s.Audit == nil || unauditedRoutes[r.Pattern] {
 		h(w, r)
 		return
 	}

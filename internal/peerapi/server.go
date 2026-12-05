@@ -67,6 +67,9 @@ type Server struct {
 	System sysinfo.System
 	// Desktop answers screenshot and input; nil makes those routes answer 503.
 	Desktop desktop.Desktop
+	// Live answers the live screen, input and clipboard routes; nil makes them
+	// answer 503.
+	Live desktop.Live
 	// Launcher starts programs as the logged-in user (service mode); nil
 	// starts them detached as the node's own account.
 	Launcher session.Launcher
@@ -123,6 +126,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	s.registerPower()
 	s.registerUpdate()
 	s.registerDesktop()
+	s.registerLive()
 	s.registerStart()
 	s.registerTrust()
 	return s
