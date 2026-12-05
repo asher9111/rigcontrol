@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"io"
 	"net/http"
@@ -33,6 +34,8 @@ type fakeLive struct {
 	clipErr error
 	in      *fakeInput
 	inErr   error
+	// streamErr, when set, fails Stream.
+	streamErr error
 }
 
 func newFakeLive() *fakeLive { return &fakeLive{finish: make(chan struct{})} }
@@ -40,7 +43,11 @@ func newFakeLive() *fakeLive { return &fakeLive{finish: make(chan struct{})} }
 func (f *fakeLive) Stream(ctx context.Context, o screen.Options) (io.ReadCloser, error) {
 	f.mu.Lock()
 	f.gotOpts = o
+	err := f.streamErr
 	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	pr, pw := io.Pipe()
 	go func() {
 		w := screen.NewWriter(pw)
@@ -250,6 +257,9 @@ func TestInputStream_OverPeerClosesFarEnd(t *testing.T) {
 	if len(evs) != 2 || evs[0].Action != "input stream start" || evs[1].Action != "POST /v1/input/stream" {
 		t.Fatalf("audit: %+v", evs)
 	}
+	if evs[0].Args["session"] == nil || evs[0].Args["session"] != evs[1].Args["session"] {
+		t.Errorf("session ids: %v vs %v", evs[0].Args["session"], evs[1].Args["session"])
+	}
 	if n, _ := evs[1].Args["events"].(float64); n != 2 {
 		t.Errorf("events = %v, want 2", evs[1].Args["events"])
 	}
@@ -393,5 +403,24 @@ func TestThumbnail_OverPeer(t *testing.T) {
 	}
 	if evs := auditActions(l); len(evs) != 0 {
 		t.Errorf("thumbnail requests were audited: %+v", evs)
+	}
+}
+
+func TestScreenStream_BadMonitorFromLive400(t *testing.T) {
+	a, b, live, _ := liveGroup(t)
+	live.streamErr = fmt.Errorf("monitor 9 does not exist: %w", desktop.ErrBadRequest)
+	_, err := a.Client(b).ScreenStream(context.Background(), screen.Options{Monitor: 9})
+	var pe *peerapi.Error
+	if !errors.As(err, &pe) || pe.Status != http.StatusBadRequest || pe.Code != peerapi.CodeBadRequest {
+		t.Errorf("err = %v, want 400 bad_request", err)
+	}
+}
+
+func TestClipboardGet_TooLarge(t *testing.T) {
+	a, b, live, _ := liveGroup(t)
+	live.clipErr = clipboard.ErrTooLarge
+	_, err := a.Client(b).ClipboardGet(context.Background())
+	if !errors.Is(err, clipboard.ErrTooLarge) {
+		t.Errorf("err = %v", err)
 	}
 }

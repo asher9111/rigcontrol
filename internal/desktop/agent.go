@@ -417,7 +417,7 @@ func transportError(what string, err error) error {
 // agentError is an error answered by the agent.
 type agentError struct {
 	msg      string
-	sentinel error // ErrNoDesktop for no_desktop, else nil
+	sentinel error // ErrNoDesktop, ErrBadRequest, clipboard.ErrTooLarge or nil
 }
 
 func (e *agentError) Error() string { return e.msg }
@@ -508,6 +508,8 @@ func decodeAgentError(resp *http.Response) error {
 		return &agentError{msg, ErrNoDesktop}
 	case agentCodeTooLarge:
 		return &agentError{msg, clipboard.ErrTooLarge}
+	case agentCodeBad:
+		return &agentError{msg, ErrBadRequest}
 	}
 	return &agentError{msg: msg}
 }

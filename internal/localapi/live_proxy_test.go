@@ -6,6 +6,7 @@ import (
 	"image"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 // finish is closed; input written to it is collected.
 type proxyLive struct {
 	finish chan struct{}
+	// flood, when set, replaces Stream.
+	flood func(ctx context.Context) (io.ReadCloser, error)
 
 	mu     sync.Mutex
 	input  bytes.Buffer
@@ -25,6 +28,9 @@ type proxyLive struct {
 }
 
 func (p *proxyLive) Stream(ctx context.Context, o screen.Options) (io.ReadCloser, error) {
+	if p.flood != nil {
+		return p.flood(ctx)
+	}
 	pr, pw := io.Pipe()
 	go func() {
 		w := screen.NewWriter(pw)
@@ -138,5 +144,53 @@ func TestInputStreamThroughLocalProxy(t *testing.T) {
 	case <-live.closed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("far end's writer was never closed")
+	}
+}
+
+// A stream to a reader that does not read pushes back on the sender after a
+// bounded amount of data: the live connection's small HTTP/2 windows keep
+// the rig from buffering seconds of stale frames.
+func TestLiveStream_BackpressureReachesSender(t *testing.T) {
+	a, live := liveNodes(t)
+	var written atomic.Int64
+	live.flood = func(ctx context.Context) (io.ReadCloser, error) {
+		pr, pw := io.Pipe()
+		go func() {
+			chunk := make([]byte, 16<<10)
+			for {
+				n, err := pw.Write(chunk)
+				written.Add(int64(n))
+				if err != nil {
+					return
+				}
+			}
+		}()
+		context.AfterFunc(ctx, func() { pr.Close() })
+		return pr, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rc, err := a.Peer("work").ScreenStream(ctx, screen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	// Never read. Wait for the writer to stall.
+	last, stable := int64(-1), 0
+	for deadline := time.Now().Add(20 * time.Second); stable < 10; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the sender never blocked; %d bytes written", written.Load())
+		}
+		if w := written.Load(); w == last && w > 0 {
+			stable++
+		} else {
+			last, stable = w, 0
+		}
+	}
+	// The receiving window is 256 KiB; the rest is the hops' own buffering.
+	if got := written.Load(); got > 512<<10 {
+		t.Errorf("%d bytes were in flight before the sender blocked; want a bounded backlog (default windows allow over 4 MiB)", got)
+	} else {
+		t.Logf("sender blocked after %d bytes", got)
 	}
 }

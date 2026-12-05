@@ -3,11 +3,14 @@ package peerapi
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"rigcontrol/internal/audit"
@@ -51,6 +54,13 @@ func writeLiveError(w http.ResponseWriter, err error) {
 	writeSystemError(w, err)
 }
 
+// sessionID is a random id tying a stream's start entry to its end entry.
+func sessionID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // auditStart records that a long-lived request began; the end entry is the
 // ordinary one written when the handler returns.
 func (s *Server) auditStart(r *http.Request, action string, args map[string]any) {
@@ -71,7 +81,7 @@ func (s *Server) handleScreenStream(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 		return
 	}
-	args := map[string]any{"monitor": o.Monitor, "fps": o.FPS, "quality": string(o.Quality)}
+	args := map[string]any{"monitor": o.Monitor, "fps": o.FPS, "quality": string(o.Quality), "session": sessionID()}
 	rc, err := live.Stream(r.Context(), o)
 	if err != nil {
 		writeLiveError(w, err)
@@ -138,7 +148,9 @@ func (s *Server) handleInputStream(w http.ResponseWriter, r *http.Request) {
 	// HTTP/1.1 (the control pipe) refuses to read the body once the response
 	// has started unless told otherwise; HTTP/2 needs nothing.
 	_ = http.NewResponseController(w).EnableFullDuplex()
-	s.auditStart(r, "input stream start", nil)
+	session := sessionID()
+	s.auditStart(r, "input stream start", map[string]any{"session": session})
+	noteAudit(r, "session", session)
 	start := time.Now()
 	lc := &lineCounter{w: in}
 	_, copyErr := io.Copy(lc, r.Body)
@@ -207,17 +219,12 @@ func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	if d == nil {
 		return
 	}
-	q := r.URL.Query()
-	monitor, maxw := -1, desktop.ThumbnailDefaultWidth
-	if v := q.Get("monitor"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < -1 {
-			WriteError(w, http.StatusBadRequest, CodeBadRequest, "monitor must be -1 or a monitor index")
-			return
-		}
-		monitor = n
+	monitor, ok := queryMonitor(w, r)
+	if !ok {
+		return
 	}
-	if v := q.Get("maxw"); v != "" {
+	maxw := desktop.ThumbnailDefaultWidth
+	if v := r.URL.Query().Get("maxw"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			WriteError(w, http.StatusBadRequest, CodeBadRequest, "maxw must be a number")
@@ -305,11 +312,32 @@ type inputStream struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	err    error // the request's result; valid after done is closed
+	closed atomic.Bool
+}
+
+// Write sends p. When the request has already ended, it fails with the
+// peer's answer rather than a pipe error.
+func (s *inputStream) Write(p []byte) (int, error) {
+	n, err := s.PipeWriter.Write(p)
+	if err != nil && !s.closed.Load() {
+		// The transport may close the pipe a moment before the result is
+		// recorded; give it a short while.
+		select {
+		case <-s.done:
+			if s.err != nil {
+				return n, s.err
+			}
+			return n, errInputEnded
+		case <-time.After(time.Second):
+		}
+	}
+	return n, err
 }
 
 // Close ends the body, then returns the peer's answer (nil when it accepted
 // the session's end).
 func (s *inputStream) Close() error {
+	s.closed.Store(true)
 	_ = s.PipeWriter.Close()
 	t := time.NewTimer(inputCloseWait)
 	defer t.Stop()
@@ -327,19 +355,23 @@ func (s *inputStream) Close() error {
 func (c *Client) ClipboardGet(ctx context.Context) (string, error) {
 	var b clipboardBody
 	if err := c.Do(ctx, http.MethodGet, "/v1/clipboard", nil, &b); err != nil {
-		return "", mapRemote(err)
+		return "", mapClipboard(err)
 	}
 	return b.Text, nil
 }
 
 // ClipboardSet replaces the peer's clipboard text.
 func (c *Client) ClipboardSet(ctx context.Context, text string) error {
-	err := mapRemote(c.Do(ctx, http.MethodPut, "/v1/clipboard", clipboardBody{text}, nil))
+	return mapClipboard(c.Do(ctx, http.MethodPut, "/v1/clipboard", clipboardBody{text}, nil))
+}
+
+// mapClipboard makes a 413 match clipboard.ErrTooLarge.
+func mapClipboard(err error) error {
 	var pe *Error
 	if errors.As(err, &pe) && pe.Status == http.StatusRequestEntityTooLarge {
 		return &remoteError{pe, clipboard.ErrTooLarge}
 	}
-	return err
+	return mapRemote(err)
 }
 
 // Thumbnail fetches a JPEG of the peer's monitor (-1: the whole desktop)

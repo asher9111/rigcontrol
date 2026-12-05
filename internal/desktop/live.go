@@ -72,6 +72,9 @@ type badRequestError struct{ msg string }
 
 func (e *badRequestError) Error() string { return e.msg }
 
+// Is makes a bad request match ErrBadRequest.
+func (e *badRequestError) Is(target error) bool { return target == ErrBadRequest }
+
 func badRequest(format string, a ...any) error {
 	return &badRequestError{fmt.Sprintf(format, a...)}
 }

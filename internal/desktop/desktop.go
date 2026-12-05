@@ -63,4 +63,7 @@ var (
 	ErrUnsupported = errors.New("desktop: not supported on this platform")
 	// ErrNoDesktop is returned when no interactive desktop is available.
 	ErrNoDesktop = errors.New("desktop: no interactive desktop available")
+	// ErrBadRequest matches a request that can never succeed as asked (a
+	// monitor that does not exist, an option out of range).
+	ErrBadRequest = errors.New("desktop: bad request")
 )

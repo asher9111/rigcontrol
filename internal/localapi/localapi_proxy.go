@@ -13,6 +13,12 @@ import (
 	"rigcontrol/internal/peers"
 )
 
+// isLiveStream reports whether path (a peer API path) is a long-lived stream
+// that gets its own low-buffer connection.
+func isLiveStream(path string) bool {
+	return path == "/v1/screen/stream" || path == "/v1/input/stream"
+}
+
 // handleMachine serves /m/{machine}/v1/...: this node's peer API in-process
 // for its own name, otherwise a reverse proxy to the machine's registered
 // address over mutual TLS pinned to its registered fingerprint.
@@ -56,7 +62,11 @@ func (a *API) handleMachine(w http.ResponseWriter, r *http.Request) {
 			"no known address for "+machine+" (use rc add <ip> where discovery cannot see it)")
 		return
 	}
-	c, err := a.o.Pool.Client(p.Fingerprint, p.Addr)
+	getClient := a.o.Pool.Client
+	if isLiveStream(rest) {
+		getClient = a.o.Pool.LiveClient
+	}
+	c, err := getClient(p.Fingerprint, p.Addr)
 	if err != nil {
 		if errors.Is(err, ErrPoolClosed) {
 			peerapi.WriteError(w, http.StatusServiceUnavailable, peerapi.CodeUnavailable, "node is shutting down")
