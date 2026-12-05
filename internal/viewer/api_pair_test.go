@@ -365,13 +365,11 @@ func TestPair_PausedHeaderPassesThrough(t *testing.T) {
 	until := "2026-12-05T10:05:00Z"
 	s.node.hc = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		h := http.Header{"Content-Type": {"application/json"}, "X-Pair-Paused-Until": {until}}
-		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[]
-")), Request: r}, nil
+		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
 	})}
 	base, cookie := session(t, u)
 	r, body := do(t, "GET", base+"/api/pair/requests", cookie, "", nil)
-	if r.StatusCode != 200 || r.Header.Get("X-Pair-Paused-Until") != until || body != "[]
-" {
+	if r.StatusCode != 200 || r.Header.Get("X-Pair-Paused-Until") != until || body != "[]" {
 		t.Fatalf("%d %v %q", r.StatusCode, r.Header, body)
 	}
 }
