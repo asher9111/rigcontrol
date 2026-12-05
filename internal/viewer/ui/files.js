@@ -2,10 +2,11 @@ import { api, apiJSON, el, applyTheme } from './common.js';
 import {
   fmtSize, fmtSpeed, fmtMtime, sortEntries, nextSort, joinPath, parentPath, isRoot, baseName, validName,
   clickSelect, keepSelection, stepSelect, dragNames, pollDelay, jobKey, jobView, speedTracker, queueRows,
+  safeName, copyErrText,
 } from './filemodel.js';
 
 const MACHINES_MS = 5000;
-const QUEUE_ROWS = 10;
+const MAX_FINISHED = 10; // finished copies kept in the queue; running ones are always all shown
 const RECENT_MS = 10 * 60 * 1000;
 
 const $ = (id) => document.getElementById(id);
@@ -194,7 +195,7 @@ function renderList(p) {
       },
       ondragend: () => { drag = null; clearDrop(other(p)); },
     },
-      el('td', { role: 'gridcell', title: e.name }, icon(e) + e.name),
+      el('td', { role: 'gridcell', title: safeName(e.name) }, icon(e) + safeName(e.name)),
       el('td', { role: 'gridcell', class: 'num' }, e.is_dir ? '' : fmtSize(e.size)),
       el('td', { role: 'gridcell', class: 'when' }, fmtMtime(e.mtime)));
     return tr;
@@ -358,11 +359,11 @@ async function deleteSel(p) {
   if (!items.length) return;
   const machine = p.machine;
   const folders = items.filter((e) => e.is_dir);
-  const names = items.slice(0, 6).map((e) => el('li', {}, icon(e) + e.name));
+  const names = items.slice(0, 6).map((e) => el('li', {}, icon(e) + safeName(e.name)));
   const more = items.length > 6 ? el('div', { class: 'muted' }, 'and ' + (items.length - 6) + ' more') : null;
   const inside = el('div', { role: 'status' }, folders.length ? 'Counting what is inside\u2026' : '');
   const go = el('button', { type: 'button', class: 'btn danger', disabled: folders.length > 0 }, 'Delete');
-  const title = items.length === 1 ? 'Delete ' + items[0].name + '?' : 'Delete ' + items.length + ' items?';
+  const title = items.length === 1 ? 'Delete ' + safeName(items[0].name) + '?' : 'Delete ' + items.length + ' items?';
   let open = true;
   dlg.addEventListener('close', () => { open = false; }, { once: true });
   showDialog(el('h2', { id: 'dlgTitle' }, title),
@@ -390,7 +391,7 @@ async function deleteSel(p) {
     for (const e of items) {
       try {
         await api('POST', '/api/fs/' + enc(machine) + '/delete', { path: e.path, recursive: e.is_dir, confirm: true });
-      } catch (err) { failures.push(e.name + ': ' + errText(err, machine)); }
+      } catch (err) { failures.push(safeName(e.name) + ': ' + errText(err, machine)); }
     }
     dlg.close();
     setNote(failures.length ? 'Could not delete ' + failures.join('; ') : '', failures.length > 0);
@@ -427,6 +428,19 @@ function onKey(p, e) {
 
 /* ---------- copy ---------- */
 
+// confirmMerge asks before a folder is copied into one of the same name; resolves true on Merge.
+function confirmMerge(name, machine) {
+  return new Promise((resolve) => {
+    let ok = false;
+    dlg.addEventListener('close', () => resolve(ok), { once: true });
+    showDialog(el('h2', { id: 'dlgTitle' }, 'Merge into existing folder?'),
+      el('div', {}, safeName(name) + ' already exists on ' + machine + '. Merge into it? Files with the same size and date are skipped; others are overwritten.'),
+      el('div', { class: 'btns' },
+        el('button', { type: 'button', class: 'btn primary', onclick: () => { ok = true; dlg.close(); } }, 'Merge'),
+        el('button', { type: 'button', class: 'btn', autofocus: true, onclick: () => dlg.close() }, 'Cancel')));
+  });
+}
+
 // copyItems starts one copy job per item (each is a pull job on the destination).
 async function copyItems(from, names, to, dstDir) {
   if (!from.machine || !to.machine || !dstDir) return;
@@ -435,17 +449,25 @@ async function copyItems(from, names, to, dstDir) {
   const failures = [];
   let started = 0;
   for (const it of items) {
+    const body = { from: { machine: from.machine, path: it.path }, to: { machine: to.machine, dir: dstDir } };
     try {
-      const resp = await api('POST', '/api/copy', { from: { machine: from.machine, path: it.path }, to: { machine: to.machine, dir: dstDir } });
+      let resp;
+      try {
+        resp = await api('POST', '/api/copy', body);
+      } catch (e) {
+        if (e.code !== 'exists') throw e;
+        if (!(await confirmMerge(it.name, to.machine))) continue;
+        resp = await api('POST', '/api/copy', { ...body, merge: true });
+      }
       const j = await resp.json();
       st.pending.add(jobKey(j));
       started++;
-    } catch (e) { failures.push(it.name + ': ' + errText(e, from.machine)); }
+    } catch (e) { failures.push(safeName(it.name) + ': ' + copyErrText(e, from.machine, to.machine)); }
   }
-  st.extra.add(to.machine);
+  if (started) st.extra.add(to.machine);
   if (failures.length) setNote('Could not start copying ' + failures.join('; '), true);
-  else setNote('Copying ' + started + (started === 1 ? ' item' : ' items') + ' to ' + to.machine + '.', false);
-  pollNow();
+  else setNote(started ? 'Copying ' + started + (started === 1 ? ' item' : ' items') + ' to ' + to.machine + '.' : '', false);
+  if (started) pollNow();
 }
 
 $('copyR').addEventListener('click', () => copyItems(panes.L, [...panes.L.sel.sel], panes.R, panes.R.path));
@@ -469,7 +491,7 @@ function makeQRow(j) {
 
 function renderQueue() {
   const q = $('queue');
-  const rows = queueRows(st.jobs, Date.now(), st.hidden, QUEUE_ROWS, RECENT_MS);
+  const rows = queueRows(st.jobs, Date.now(), st.hidden, MAX_FINISHED, RECENT_MS);
   const keys = new Set(rows.map(jobKey));
   for (const [k, r] of qrows) if (!keys.has(k)) { r.root.remove(); qrows.delete(k); }
   q.querySelector('.muted')?.remove();
@@ -491,8 +513,23 @@ function renderQueue() {
     r.fill.style.width = v.active && !v.known ? '' : v.pct + '%';
     if (q.children[i] !== r.root) q.insertBefore(r.root, q.children[i] || null);
   });
+  const running = rows.filter((j) => jobView(j).active);
+  $('cancelAll').hidden = running.length < 2;
   if (!rows.length) q.append(el('div', { class: 'muted' }, 'No copies yet. Select files and press Copy, or drag them to the other side.'));
 }
+
+$('cancelAll').addEventListener('click', async () => {
+  const btn = $('cancelAll');
+  btn.disabled = true;
+  const failures = [];
+  for (const j of st.jobs) {
+    if (!j.spec || j.spec.kind !== 'pull' || !jobView(j).active) continue;
+    try { await api('POST', '/api/jobs/' + enc(j.machine) + '/' + enc(j.id) + '/cancel'); } catch (e) { failures.push(errText(e, j.machine)); }
+  }
+  btn.disabled = false;
+  if (failures.length) setNote('Could not cancel every copy: ' + failures[0], true);
+  pollNow();
+});
 
 $('clearDone').addEventListener('click', () => {
   for (const j of st.jobs) if (!jobView(j).active) st.hidden.add(jobKey(j));

@@ -96,6 +96,18 @@ export function validName(name) {
   return null;
 }
 
+// safeName makes a file name safe to show: control characters and the bidi overrides/isolates that can make
+// "gpj.exe" read as "exe.jpg" become a visible U+FFFD. Display only; operations keep the real name.
+export function safeName(name) {
+  return String(name).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '\uFFFD');
+}
+
+// copyErrText is the message for a copy that could not start; it names both machines.
+export function copyErrText(e, from, to) {
+  if (e.code === 'timeout') return from + ' or ' + to + ' is not responding.';
+  return e.message + ' (' + from + ' \u2192 ' + to + ')';
+}
+
 /* ---------- selection ---------- */
 // A selection is { sel: Set<name>, anchor: name|null, focus?: name }; order is the list of names as shown.
 
@@ -179,7 +191,7 @@ export function jobView(j) {
   }
   return {
     key: jobKey(j),
-    title: baseName(p.source_path || ''),
+    title: safeName(baseName(p.source_path || '')),
     route: (p.source_machine || '?') + ' \u2192 ' + j.machine,
     active: isActive(j),
     known, pct, detail,
@@ -202,12 +214,13 @@ export function speedTracker() {
   };
 }
 
-// queueRows picks the copy jobs to show: running ones, then ones that ended within recentMs, newest first.
-export function queueRows(jobs, nowMs, hidden, max, recentMs) {
+// queueRows picks the copy jobs to show: every running or queued one (each must stay cancellable), then at
+// most maxFinished that ended within recentMs, newest first.
+export function queueRows(jobs, nowMs, hidden, maxFinished, recentMs) {
   const t = (s) => Date.parse(s) || 0;
   const pulls = jobs.filter((j) => j.spec && j.spec.kind === 'pull' && !hidden.has(jobKey(j)));
   const act = pulls.filter(isActive).sort((a, b) => t(b.created) - t(a.created));
   const fin = pulls.filter((j) => !isActive(j) && nowMs - t(j.finished || j.created) <= recentMs)
     .sort((a, b) => t(b.finished || b.created) - t(a.finished || a.created));
-  return [...act, ...fin].slice(0, max);
+  return [...act, ...fin.slice(0, maxFinished)];
 }

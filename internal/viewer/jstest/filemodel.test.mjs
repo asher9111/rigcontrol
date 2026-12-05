@@ -197,5 +197,38 @@ test('queueRows: active first, then recent finished, capped', () => {
   const rows = m.queueRows(js, now, new Set(), 10, 10 * 60000);
   assert.deepEqual(rows.map((j) => j.id), ['r1', 'x', 'd1', 'f1'], 'running newest first, then finished newest first; exec and old jobs left out');
   assert.deepEqual(m.queueRows(js, now, new Set(['work/d1']), 10, 10 * 60000).map((j) => j.id), ['r1', 'x', 'f1']);
-  assert.deepEqual(m.queueRows(js, now, new Set(), 3, 10 * 60000).map((j) => j.id), ['r1', 'x', 'd1']);
+  assert.deepEqual(m.queueRows(js, now, new Set(), 1, 10 * 60000).map((j) => j.id), ['r1', 'x', 'd1'], 'the cap is for finished jobs');
+});
+
+test('queueRows never hides a running job, however many there are', () => {
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const js = [];
+  for (let i = 0; i < 25; i++) {
+    js.push({ id: 'r' + i, machine: 'work', state: i % 2 ? 'running' : 'queued', spec: { kind: 'pull', pull: {} }, created: new Date(now - i * 1000).toISOString() });
+  }
+  for (let i = 0; i < 15; i++) {
+    js.push({ id: 'f' + i, machine: 'work', state: 'done', spec: { kind: 'pull', pull: {} }, created: new Date(now - 5000).toISOString(), finished: new Date(now - i * 1000).toISOString() });
+  }
+  const rows = m.queueRows(js, now, new Set(), 10, 600000);
+  assert.equal(rows.filter((j) => j.state !== 'done').length, 25);
+  assert.equal(rows.filter((j) => j.state === 'done').length, 10);
+  assert.equal(rows.length, 35);
+  assert.ok(rows.slice(0, 25).every((j) => j.state !== 'done'), 'active rows come first');
+});
+
+test('safeName neutralises bidi overrides and control characters, keeps the rest', () => {
+  assert.equal(m.safeName('M42 \u00e9\u4e2d.fits'), 'M42 \u00e9\u4e2d.fits');
+  assert.equal(m.safeName('photo\u202Egpj.exe'), 'photo\uFFFDgpj.exe');
+  assert.equal(m.safeName('a\u2066b\u2069c\u200Fd\u061Ce'), 'a\uFFFDb\uFFFDc\uFFFDd\uFFFDe');
+  assert.equal(m.safeName('x\ny\u0000z\u007f'), 'x\uFFFDy\uFFFDz\uFFFD');
+});
+
+test('jobView title is safe', () => {
+  const v = m.jobView({ id: 'a', machine: 'w', state: 'running', spec: { kind: 'pull', pull: { source_path: 'D:\\x\\a\u202Eb' } } });
+  assert.equal(v.title, 'a\uFFFDb');
+});
+
+test('copyErrText names both machines', () => {
+  assert.equal(m.copyErrText({ code: 'timeout', message: 'x' }, 'rig', 'work'), 'rig or work is not responding.');
+  assert.equal(m.copyErrText({ code: 'exists', message: 'Disk full.' }, 'rig', 'work'), 'Disk full. (rig \u2192 work)');
 });

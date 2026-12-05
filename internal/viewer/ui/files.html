@@ -65,7 +65,8 @@
   .bar > i.indet { width: 35%; animation: slide 1.4s ease-in-out infinite alternate; }
   @keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
   @media (prefers-reduced-motion: reduce) { .bar > i.indet { animation: none; width: 100%; opacity: .5; } }
-  .muted { color: var(--muted); }
+  .muted, .note { color: var(--muted); }
+  .note { font-size: 12px; margin-top: 8px; }
 
   .status { padding: 4px 12px; border-top: 1px solid var(--line); background: var(--panel); color: var(--muted); min-height: 24px; }
   .status.err { color: var(--danger); }
@@ -92,8 +93,9 @@
     <section class="pane" id="paneR" aria-label="Right folder"></section>
   </div>
   <div class="queue" aria-label="Transfers">
-    <div class="qh"><span class="lbl">Transfers</span><button class="btn sm" type="button" id="clearDone">Clear finished</button></div>
+    <div class="qh"><span class="lbl">Transfers</span><span><button class="btn sm" type="button" id="cancelAll" hidden>Cancel all</button> <button class="btn sm" type="button" id="clearDone">Clear finished</button></span></div>
     <div id="queue"></div>
+    <div class="note">Copying skips files that are already there with the same size and date; changed files are overwritten.</div>
   </div>
   <div class="status" id="status" role="status"></div>
   <dialog id="dlg" aria-labelledby="dlgTitle"></dialog>

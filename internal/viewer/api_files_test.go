@@ -356,3 +356,40 @@ func TestFilesAPI_CancelJob(t *testing.T) {
 		t.Fatalf("job: %+v %v", done, err)
 	}
 }
+
+func TestFilesAPI_CopyFolderOntoExistingNeedsMerge(t *testing.T) {
+	n := testenv.StartNode(t, "astrorig")
+	_, u, _, _ := startServer(t, n.Cfg, true)
+	base, cookie := session(t, u)
+	src, dst := t.TempDir(), t.TempDir()
+	folder := filepath.Join(src, "LIGHT")
+	os.MkdirAll(folder, 0o755)
+	os.WriteFile(filepath.Join(folder, "1.fits"), []byte("new"), 0o644)
+	os.MkdirAll(filepath.Join(dst, "LIGHT"), 0o755)
+	os.WriteFile(filepath.Join(dst, "LIGHT", "1.fits"), []byte("old"), 0o644)
+	post := func(merge bool) (int, string) {
+		resp, out := do(t, "POST", base+"/api/copy", cookie, jsonBody(map[string]any{
+			"from":  map[string]string{"machine": "astrorig", "path": folder},
+			"to":    map[string]string{"machine": "astrorig", "dir": dst},
+			"merge": merge}), fileHdr(base))
+		return resp.StatusCode, out
+	}
+	code, out := post(false)
+	if code != 409 || !strings.Contains(out, `"exists"`) || !strings.Contains(out, "LIGHT already exists on astrorig") {
+		t.Fatalf("without merge: %d %s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "LIGHT", "1.fits")); string(b) != "old" {
+		t.Fatalf("destination touched before confirming: %q", b)
+	}
+	if jobs, _ := n.Peer("astrorig").Jobs(t.Context()); len(jobs) != 0 {
+		t.Fatalf("a job was submitted: %d", len(jobs))
+	}
+	if code, out = post(true); code != 200 {
+		t.Fatalf("with merge: %d %s", code, out)
+	}
+	// A folder whose target does not exist yet needs no confirmation.
+	os.RemoveAll(filepath.Join(dst, "LIGHT"))
+	if code, out = post(false); code != 200 {
+		t.Fatalf("fresh target: %d %s", code, out)
+	}
+}

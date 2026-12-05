@@ -13,6 +13,7 @@ import (
 
 	"rigcontrol/internal/fsops"
 	"rigcontrol/internal/jobs"
+	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/rpath"
 	"rigcontrol/internal/xfer"
 )
@@ -224,6 +225,8 @@ func (s *Server) postCopy(w http.ResponseWriter, r *http.Request) {
 			Machine string `json:"machine"`
 			Dir     string `json:"dir"`
 		} `json:"to"`
+		// Merge confirms copying a folder into one of the same name that exists.
+		Merge bool `json:"merge"`
 	}
 	if !decodeBody(w, r, &in) {
 		return
@@ -250,6 +253,20 @@ func (s *Server) postCopy(w http.ResponseWriter, r *http.Request) {
 		// anyone meant (and a folder into itself would not end).
 		if ent.IsDir && within(dst, in.From.Path) || !ent.IsDir && norm(parentOf(in.From.Path)) == norm(in.To.Dir) {
 			writeErr(w, http.StatusBadRequest, "same_location", "That would copy it onto itself; pick another folder.")
+			return
+		}
+	}
+	if ent.IsDir && !in.Merge {
+		// Copying into an existing folder merges: same size and date is skipped,
+		// anything else is overwritten. The page asks first.
+		_, err := s.node.Client(in.To.Machine).Stat(r.Context(), dst)
+		var pe *peerapi.Error
+		switch {
+		case err == nil:
+			writeErr(w, http.StatusConflict, "exists", baseName(in.From.Path)+" already exists on "+in.To.Machine+".")
+			return
+		case !errors.As(err, &pe) || pe.Code != peerapi.CodeNotFound:
+			WriteNodeErr(w, err)
 			return
 		}
 	}
