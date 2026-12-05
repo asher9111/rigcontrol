@@ -17,31 +17,44 @@ This is Plan 3 of 4 (core, CLI, Windows integration and the viewer). See the end
     set PATH=%PATH%;C:\Program Files\Go\bin
     powershell -File build.ps1
 
-This builds `rc.exe` and `rc-viewer.exe` (the viewer) in the project folder.
-`powershell -File build.ps1 -Version 0.3.0` sets the version text. If you only
-need the command line, `go build -o rc.exe ./cmd/rc` is enough.
+This builds `rc.exe`, `rc-viewer.exe` (the viewer) and
+`RigControl-Setup-<version>.exe` (both of them in one installer) in the
+project folder. `powershell -File build.ps1 -Version 0.3.0` sets the version
+text. If you only need the command line, `go build -o rc.exe ./cmd/rc` is enough.
 
-Copy `rc.exe` to every PC (same folder everywhere is easiest, e.g. `C:\RigControl`).
-Copy `rc-viewer.exe` next to it on the PCs where you want the viewer.
+The setup is the one file to copy to your PCs (see "First-time setup").
 The same code also builds for Linux (`GOOS=linux go build ./...`), for a NAS later.
+
+The icon and the Windows resources (icon, manifest, version information) are
+committed (`assets\rigcontrol.ico`, `cmd\*\rsrc_windows_amd64.syso`), so the
+build needs no C compiler. After changing the design run `go run ./tools/mkicon`,
+then `powershell -File tools\resources.ps1` (needs MinGW's `windres` on the PATH).
 
 Tests: `go test ./...` (`-short` skips the slow Linux cross-compile check).
 
 ## First-time setup
 
-Install is one command. It copies `rc.exe` to `C:\Program Files\RigControl`,
-adds it to the PATH, locks down the data folder, opens the firewall for the
-local network and starts the Windows service. There are no manual steps.
+Install is one double-click. RigControl Setup copies `rc.exe` and the viewer to
+`C:\Program Files\RigControl`, adds it to the PATH, locks down the data
+folder, opens the firewall for the local network, adds the Start-menu
+shortcut "RigControl Viewer" and starts the Windows service. There are no
+manual steps.
 
-1. Get `rc.exe` onto the PC (build it, see above, or copy it over). If you
-   want the viewer there, put `rc-viewer.exe` in the same folder.
-2. Open an administrator console (Start, type `cmd`, right-click, Run as
-   administrator) and run:
+1. Copy `RigControl-Setup-x.y.z.exe` to the PC (USB stick, network share)
+   and double-click it. Windows asks for administrator rights once (say Yes).
+   The first time on each PC, SmartScreen may say "Windows protected your
+   PC", because the setup is not signed: click "More info", then "Run anyway".
+2. A console window lists each step and ends with "Press Enter to close".
+   The service starts with Windows, before anyone logs in. RigControl now
+   also appears in Windows Settings > Apps > Installed apps.
 
-       rc service install
+   To update, run the newer setup the same way; keys and group membership
+   are kept. To uninstall, see "The service" below.
 
-   Run it again any time to upgrade in place; keys and group membership are kept.
-   The service starts with Windows, before anyone logs in.
+   Without the setup: put `rc.exe` (and `rc-viewer.exe`) in one folder and
+   run `install.bat` from that folder (it asks for administrator rights), or
+   run `rc service install` in an administrator console. Both do the same
+   install, but RigControl is then not listed in Installed apps.
 3. On the main PC (the one you will mostly sit at), create the group:
 
        rc group create
@@ -65,7 +78,7 @@ local network and starts the Windows service. There are no manual steps.
 
        rc machines
 
-After install, the account that ran `rc service install` can use `rc` from a
+After install, the account that ran the setup (or `rc service install`) can use `rc` from a
 normal (non-admin) console, and so can elevated (administrator) consoles of
 other admin accounts; a non-elevated console of another admin account cannot.
 Other local accounts cannot either (`rc` answers `access_denied`). Only `rc service install` and `rc service uninstall` need an
@@ -104,10 +117,11 @@ If a rule is ever missing, `rc service status` shows it, and running
 
 Unsigned remote-control tools are often flagged by Windows Defender and
 SmartScreen. That is expected for a program that runs commands and copies
-files remotely. If `rc.exe` is blocked or quarantined, add a Defender
-exclusion for the folder it lives in (Windows Security > Virus & threat
-protection > Manage settings > Exclusions), and choose "Run anyway" on the
-SmartScreen prompt.
+files remotely. On the first run of a new setup SmartScreen shows "Windows
+protected your PC": click "More info", then "Run anyway". If `rc.exe` is
+blocked or quarantined, add a Defender exclusion for
+`C:\Program Files\RigControl` (Windows Security > Virus & threat
+protection > Manage settings > Exclusions) and run the setup again.
 
 ## Everyday commands
 
@@ -212,10 +226,10 @@ same trust as `rc`. Nothing new to set up.
 
 ### Get it
 
-`rc service install` copies `rc-viewer.exe` to `C:\Program Files\RigControl`
-if it sits next to `rc.exe`, and adds a Start-menu shortcut called
-"RigControl Viewer". Run install again after every new build (see
-"Updating" below). Open it from the Start menu.
+RigControl Setup installs it to `C:\Program Files\RigControl` and adds a
+Start-menu shortcut called "RigControl Viewer" (`rc service install` does
+the same if `rc-viewer.exe` sits next to `rc.exe`). Run the setup again after
+every new build (see "Updating" below). Open it from the Start menu.
 
 Only the account that ran `rc service install` can use the viewer, and so can
 elevated (administrator) consoles of other admin accounts. This is the same rule as for `rc`.
@@ -313,8 +327,8 @@ Uninstall also removes the viewer's Start-menu shortcut.
   changed. A busy screen on slow Wi-Fi will be choppy.
 - One monitor at a time in a live session.
 - `rc update` replaces `rc.exe` only. It does not carry the viewer. To update
-  the viewer on a PC, copy the new `rc-viewer.exe` next to `rc.exe` there and
-  run `rc service install` again (close the viewer first).
+  the viewer on a PC, run the newer RigControl Setup there (close the viewer
+  first).
 - Full screen fills the viewer window only, not yet the whole display
   (it does not cover the taskbar).
 - The window size is not remembered when you close it.
@@ -324,8 +338,13 @@ Uninstall also removes the viewer's Start-menu shortcut.
 
 ## Updating
 
-Build the new `rc.exe`, then on the PC where you built it (this does not
-update `rc-viewer.exe`, see "Viewer limits"):
+The simple way: run the newer `RigControl-Setup-x.y.z.exe` on each PC (close
+the viewer there first). It updates `rc.exe` and the viewer, and keeps the
+keys and group membership.
+
+From the command line, without visiting the PCs: build the new `rc.exe`, then
+on the PC where you built it (this does not update `rc-viewer.exe`, see
+"Viewer limits"):
 
     rc update astrorig        one machine
     rc update --all           every online machine in the group, this PC last
@@ -351,6 +370,15 @@ Both need an administrator console (`status` works anywhere). Uninstall keeps
 the data folder unless you add `--purge --yes`. It leaves the program folder
 `C:\Program Files\RigControl` behind, because Windows cannot delete the
 running `rc.exe`; it prints the `rmdir` command to remove it.
+
+The easy way to uninstall: Windows Settings > Apps > Installed apps >
+RigControl > Uninstall. It removes the service, the PATH entry, the firewall
+rules, the Start-menu shortcut and the program folder, and keeps the data
+folder `C:\ProgramData\RigControl` (this PC's keys and group membership), so
+installing again later puts the PC straight back in the group. If the viewer
+is still open, its file stays behind with a note to close it and delete the
+folder. To remove everything, including the keys, run
+`rc service uninstall --purge --yes` in an administrator console instead.
 `rc service run` still runs the node in the foreground for testing; close it before `rc service install`.
 
 ### Scripts and Claude
