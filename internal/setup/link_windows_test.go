@@ -21,3 +21,5 @@ func dirLink(t *testing.T, target, link string) {
 	}
 	t.Cleanup(func() { os.Remove(link) })
 }
+
+func junction(t *testing.T, target, link string) { t.Helper(); dirLink(t, target, link) }

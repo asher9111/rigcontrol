@@ -17,22 +17,24 @@ import (
 // fake records what the setup asked the system to do. Nothing here runs a
 // program, elevates or touches Program Files: the install dir is a temp dir.
 type fake struct {
-	runs    [][]string // exe, then args
-	starts  [][]string
-	code    int   // exit code of every run
-	runErr  error // error of every run
-	onRun   func(exe string, args []string)
-	temps   []string       // dirs MkdirTemp made
-	roots   []string       // the root each was made in
-	reboot  []string       // DeleteAtReboot paths, in order
-	busy    bool           // another setup holds the lock
-	locks   int            // Lock calls that succeeded, minus releases
-	locked  bool           // the lock was held during a Run
-	version string         // InstalledVersion
-	fail    map[string]int // file name -> failures left (-1: always)
-	sleeps  int
-	out     bytes.Buffer
-	stdinRd bool // stdin was read
+	runs       [][]string // exe, then args
+	starts     [][]string
+	code       int   // exit code of every run
+	runErr     error // error of every run
+	onRun      func(exe string, args []string)
+	temps      []string       // dirs MkdirTemp made
+	roots      []string       // the root each was made in
+	reboot     []string       // DeleteAtReboot paths, in order
+	busy       bool           // another setup holds the lock
+	locks      int            // Lock calls that succeeded, minus releases
+	locked     bool           // the lock was held during a Run
+	version    string         // InstalledVersion
+	prepared   []string       // PrepareTempRoot calls
+	prepareErr error          // PrepareTempRoot's result
+	fail       map[string]int // file name -> failures left (-1: always)
+	sleeps     int
+	out        bytes.Buffer
+	stdinRd    bool // stdin was read
 }
 
 type stdin struct {
@@ -61,6 +63,10 @@ func newFake(t *testing.T) (*fake, *System) {
 		InstallDir: filepath.Join(t.TempDir(), "RigControl"),
 		DataDir:    `C:\ProgramData\RigControl`,
 		TempRoot:   base,
+		PrepareTempRoot: func(root string) error {
+			f.prepared = append(f.prepared, root)
+			return f.prepareErr
+		},
 		MkdirTemp: func(root, pattern string) (string, error) {
 			d, err := os.MkdirTemp(root, pattern)
 			f.temps = append(f.temps, d)
@@ -548,7 +554,7 @@ func TestUninstallFromTemp_CopyDeletedAtReboot(t *testing.T) {
 	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	if want := []string{s.Self, dir}; !slices.Equal(f.reboot, want) {
+	if want := []string{s.Self, dir, s.TempRoot}; !slices.Equal(f.reboot, want) {
 		t.Fatalf("delete at reboot %q, want %q", f.reboot, want)
 	}
 
@@ -570,5 +576,69 @@ func TestUninstallFromTemp_LockedFileNamed(t *testing.T) {
 	want := "warning: rc.exe is still in use: close the program using it, then delete " + s.InstallDir
 	if out := f.out.String(); !strings.Contains(out, want) || strings.Contains(out, "Viewer") {
 		t.Fatalf("output %q", out)
+	}
+}
+
+// The protected temp root is prepared before any temp folder is made in it.
+func TestPrepareTempRoot(t *testing.T) {
+	for _, args := range [][]string{{"--quiet"}, {"--uninstall", "--quiet"}} {
+		f, s := newFake(t)
+		if code := Run(args, s); code != 0 || !slices.Equal(f.prepared, []string{s.TempRoot}) {
+			t.Fatalf("%q: exit %d prepared %q", args, code, f.prepared)
+		}
+		f, s = newFake(t)
+		f.prepareErr = errors.New(`C:\Program Files is not protected: it is owned by PC\me`)
+		if code := Run(args, s); code != 1 || len(f.temps)+len(f.runs)+len(f.starts) != 0 {
+			t.Fatalf("%q: exit %d temps %q runs %q starts %q", args, code, f.temps, f.runs, f.starts)
+		}
+		if !strings.Contains(f.out.String(), "is not protected") {
+			t.Fatalf("%q: output %q", args, f.out.String())
+		}
+	}
+}
+
+// A relaunch that fails does not leave its temp folder behind.
+func TestUninstall_RelaunchFailureRemovesTemp(t *testing.T) {
+	f, s := newFake(t)
+	s.Start = func(string, []string) error { return errors.New("blocked") }
+	if code := Run([]string{"--uninstall", "--quiet"}, s); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if len(f.temps) != 1 || exists(f.temps[0]) || !strings.Contains(f.out.String(), "blocked") {
+		t.Fatalf("temps %q kept %v output %q", f.temps, len(f.temps) == 1 && exists(f.temps[0]), f.out.String())
+	}
+
+	f, s = newFake(t)
+	s.CopyFile = func(string, string) error { return errors.New("disk full") }
+	if code := Run([]string{"--uninstall", "--quiet"}, s); code != 1 || exists(f.temps[0]) || len(f.starts) != 0 {
+		t.Fatalf("exit %d starts %q", code, f.starts)
+	}
+}
+
+// A refused uninstall still has its temp copy deleted at the next restart.
+func TestUninstallFromTemp_RefusedStillCleansUp(t *testing.T) {
+	for name, prep := range map[string]func(f *fake, s *System) []string{
+		"wrong folder": func(f *fake, s *System) []string { return []string{"--uninstall-from-temp", t.TempDir(), "--quiet"} },
+		"busy": func(f *fake, s *System) []string {
+			f.busy = true
+			return []string{"--uninstall-from-temp", s.InstallDir, "--quiet"}
+		},
+	} {
+		f, s := newFake(t)
+		stageInstall(t, s, "rc.exe")
+		dir := filepath.Join(s.TempRoot, "rigcontrol-uninstall-abc")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s.Self = filepath.Join(dir, "rc-setup.exe")
+		if err := os.WriteFile(s.Self, []byte("SETUP"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code := Run(prep(f, s), s); code != 1 {
+			t.Fatalf("%s: exit %d", name, code)
+		}
+		if want := []string{s.Self, dir, s.TempRoot}; !slices.Equal(f.reboot, want) {
+			t.Fatalf("%s: delete at reboot %q, want %q", name, f.reboot, want)
+		}
 	}
 }

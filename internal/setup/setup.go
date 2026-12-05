@@ -68,9 +68,12 @@ type System struct {
 	Self       string // this program
 	InstallDir string
 	DataDir    string // the built-in data folder, for the uninstall message
-	// TempRoot is the folder the setup makes its temp folders in, one that
-	// non-elevated programs cannot rename entries of (%SystemRoot%\Temp).
+	// TempRoot is the admin-only folder the setup makes its temp folders in
+	// (<Program Files>\RigControl.tmp); PrepareTempRoot creates or checks it.
 	TempRoot string
+	// PrepareTempRoot makes sure root exists and only SYSTEM and
+	// Administrators can change it or its parent's entries.
+	PrepareTempRoot func(root string) error
 	// MkdirTemp makes a new folder in root, readable and writable by
 	// SYSTEM and Administrators only.
 	MkdirTemp func(root, pattern string) (string, error)
@@ -176,6 +179,10 @@ func errorf(s *System, format string, a ...any) {
 // the copy so the install keeps it as the uninstaller.
 func install(o options, s *System) int {
 	header(s, "Installing RigControl (an update keeps this PC's keys and group membership).")
+	if err := s.PrepareTempRoot(s.TempRoot); err != nil {
+		errorf(s, "%v", err)
+		return 1
+	}
 	dir, err := s.MkdirTemp(s.TempRoot, installTempPrefix+"*")
 	if err != nil {
 		errorf(s, "could not make a temporary folder: %v", err)
@@ -301,21 +308,30 @@ func extract(payload fs.FS, dir string) error {
 // copy with --uninstall-from-temp, so nothing runs from the program folder
 // while it is deleted. The copy has itself deleted at the next restart.
 func relaunchForUninstall(o options, s *System) int {
-	dir, err := s.MkdirTemp(s.TempRoot, uninstallTempPrefix+"*")
-	if err == nil {
-		cp := filepath.Join(dir, setupExe)
-		if err = s.CopyFile(s.Self, cp); err == nil {
-			args := append([]string{"--uninstall-from-temp", s.InstallDir}, o.pass...)
-			if o.quiet {
-				args = append(args, "--quiet")
-			}
-			err = s.Start(cp, args)
-		}
-	}
-	if err != nil {
+	fail := func(err error) int {
 		header(s, "Removing RigControl.")
 		errorf(s, "could not start the uninstall: %v", err)
 		return 1
+	}
+	if err := s.PrepareTempRoot(s.TempRoot); err != nil {
+		return fail(err)
+	}
+	dir, err := s.MkdirTemp(s.TempRoot, uninstallTempPrefix+"*")
+	if err != nil {
+		return fail(err)
+	}
+	cp := filepath.Join(dir, setupExe)
+	if err = s.CopyFile(s.Self, cp); err == nil {
+		args := append([]string{"--uninstall-from-temp", s.InstallDir}, o.pass...)
+		if o.quiet {
+			args = append(args, "--quiet")
+		}
+		err = s.Start(cp, args)
+	}
+	if err != nil {
+		code := fail(err)
+		removeTemp(s, dir)
+		return code
 	}
 	return 0
 }
@@ -326,6 +342,8 @@ func relaunchForUninstall(o options, s *System) int {
 func uninstallFromTemp(o options, s *System) int {
 	dir := o.fromTemp
 	header(s, "Removing RigControl.")
+	// This copy goes at the next restart, whatever happens below.
+	defer cleanUpSelf(s)
 	// Only ever the program folder, and not through a link.
 	if !strings.EqualFold(filepath.Clean(dir), filepath.Clean(s.InstallDir)) {
 		errorf(s, "%s is not RigControl's program folder %s; nothing was removed", dir, s.InstallDir)
@@ -341,7 +359,6 @@ func uninstallFromTemp(o options, s *System) int {
 		return 1
 	}
 	defer release()
-	defer cleanUpSelf(s)
 	rc := filepath.Join(dir, rcExe)
 	if fi, err := os.Stat(rc); err != nil || !fi.Mode().IsRegular() {
 		errorf(s, "%s is missing, so RigControl cannot be removed cleanly. Run RigControl Setup (or %s) to repair it, then uninstall again.",
@@ -365,9 +382,10 @@ func uninstallFromTemp(o options, s *System) int {
 	return 0
 }
 
-// cleanUpSelf has this program and its folder deleted at the next restart
-// when it is the temp copy --uninstall made (it cannot delete itself while
-// running, and other cleanup cannot open the admin-only folder).
+// cleanUpSelf has this program and its folder, then TempRoot if that is
+// empty by then, deleted at the next restart when it is the temp copy
+// --uninstall made (it cannot delete itself while running, and other cleanup
+// cannot open the admin-only folders).
 func cleanUpSelf(s *System) {
 	dir := filepath.Dir(s.Self)
 	if !strings.EqualFold(filepath.Dir(dir), filepath.Clean(s.TempRoot)) ||
@@ -375,6 +393,8 @@ func cleanUpSelf(s *System) {
 		return
 	}
 	deleteAtReboot(s, dir)
+	// Windows skips a folder that is not empty at the restart.
+	_ = s.DeleteAtReboot(s.TempRoot)
 }
 
 // isProgramFile reports whether name is one of the files RigControl's
