@@ -65,21 +65,30 @@ Do this once for each PC after the first, with the mouse only. Both PCs need
 RigControl installed (above) and must be on the same network.
 
 1. On the new PC, open RigControl Viewer. Under the PC list it shows
-   **RigControl PCs on your network**. Click **Join** next to your main PC.
-   (A PC that is already in a group is listed as "group of <its main PC>";
-   Join then asks that main PC.)
+   **RigControl PCs on your network**, each with its address and the start of
+   its key. Click **Join** next to your main PC. (This list only has Join
+   buttons on a PC that is in no group. A PC that is already in a group just
+   tells you "New PC found: <name> - open the viewer on <name> and click
+   Join".) A PC that is in another group is listed as "group of <its main
+   PC>"; the Join button asks exactly the PC you clicked.
 2. The new PC shows "Asking <main PC> to let this PC in. Check that <main PC>
    shows the code **482 913** - click Allow there."
 3. On the main PC a window pops up: "**<new PC>** (192.168.1.23) wants to join
    your PCs. Code **482 913**." Check that the two codes are the same, then
    click **Allow** (or **Deny**). If the main PC's viewer is closed, the
    request waits for up to 10 minutes and pops up as soon as the viewer is
-   opened. If the codes differ, click Deny.
-4. The new PC now says "<main PC> approved. Does it still show the code
-   482 913?" Click **Yes, join** (or **No** to cancel). Then it says "Done -
-   this PC is now in your group." and both PCs list each other within
-   seconds. The main PC shows "Waiting for <new PC> to confirm..." until then.
-   Deny, a No, or no answer within 10 minutes is also reported on the new PC.
+   opened; if its window is minimised, its taskbar button flashes. If the
+   codes differ, click Deny.
+4. The main PC's window now keeps the name, address and code and says
+   "Waiting for <new PC> to confirm..." (with a Cancel button). The new PC
+   asks "Did you click Allow on <main PC> for code 482 913?" Click **Yes,
+   join** (or **No** to cancel). Then the new PC says "Done - this PC is now
+   in your group." and both PCs list each other within seconds; the main PC
+   shows "<new PC> joined" for 5 seconds. If you click No, nothing changes on
+   either PC. Deny, a No, or no answer within 10 minutes is also reported on
+   both PCs ("<new PC> said no", "<new PC> cancelled", "Request expired").
+   After several wrong codes the main PC pauses join requests for a while and
+   says so.
 
 The very first PC needs no set-up step: it becomes the group's main PC
 automatically when it first allows a PC in. Only the main PC (the one that

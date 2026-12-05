@@ -80,3 +80,56 @@ export function requestView(r, waiting) {
 export function joinedAlready(name, machines) {
   return machines.some((m) => m.name === name);
 }
+
+const DASH = String.fromCharCode(8212);
+
+// nearbyDetail is the small line under a PC on the network: which group, where, and the
+// start of its key, so the exact PC that will be asked is visible.
+export function nearbyDetail(n) {
+  const host = String(n.addr || '').replace(/:\d+$/, '');
+  return [nearbyLabel(n), host, n.fingerprint ? 'key ' + String(n.fingerprint).slice(0, 8) : ''].filter(Boolean).join(' · ');
+}
+
+// nearbyView decides what the "on your network" section shows. A PC in no group gets a Join
+// button for every PC found; a PC that is in a group only learns of new (group-less) PCs, which
+// must be joined from their own viewer.
+export function nearbyView(nearby, isMember) {
+  if (!isMember) return { joins: nearby, notes: [] };
+  return { joins: [], notes: nearby.filter((n) => !n.group).map((n) => 'New PC found: ' + n.name + ' ' + DASH + ' open the viewer on ' + n.name + ' and click Join') };
+}
+
+// parseRequests reads /api/pair/requests: a plain list, or {requests, paused_until}.
+export function parseRequests(data) {
+  if (Array.isArray(data)) return { list: data, pausedUntil: '' };
+  return { list: (data && data.requests) || [], pausedUntil: (data && data.paused_until) || '' };
+}
+
+const hhmm = (d) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+
+// pausedNote is shown while the host refuses join requests after wrong codes ('' = not paused).
+export function pausedNote(until, now) {
+  const t = Date.parse(until);
+  if (!Number.isFinite(t) || t <= (now ?? Date.now())) return '';
+  return 'Join requests are paused until ' + hhmm(new Date(t)) + ' ' + DASH + ' something on your network kept trying wrong codes.';
+}
+
+// newRequestIDs are the ids in list that were not seen before (known is a Set that grows).
+export function newRequestIDs(known, list) {
+  const out = [];
+  for (const r of list) if (!known.has(r.id)) { known.add(r.id); out.push(r.id); }
+  return out;
+}
+
+// endMessage says what became of a request the popup was showing that has left the host's
+// list: prev is its last known row, machines the PC list (refreshed), now in ms.
+export function endMessage(prev, machines, now) {
+  if (joinedAlready(prev.name, machines)) return { kind: 'ok', text: prev.name + ' joined', autoClose: 5000 };
+  if (Date.parse(prev.expires) <= now) return { kind: 'info', text: 'Request expired' };
+  if (prev.state === 'approved') return { kind: 'info', text: prev.name + ' said no' };
+  return { kind: 'info', text: prev.name + ' cancelled' };
+}
+
+// confirmQuestion is what the new PC asks once the host has approved.
+export function confirmQuestion(host, code) {
+  return 'Did you click Allow on ' + host + ' for code ' + formatCode(code) + '?';
+}

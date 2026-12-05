@@ -53,6 +53,19 @@ func openViewerAsShellUser(exe string, args []string) error {
 		return fmt.Errorf("open the desktop's token: %w", err)
 	}
 	defer tok.Close()
+	// Only the account that ran the setup may use RigControl: if the desktop is another
+	// account's (an administrator's password was typed into the prompt), do not start it there.
+	shellUser, err := tok.GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("read the desktop's user: %w", err)
+	}
+	selfUser, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("read this account: %w", err)
+	}
+	if err := checkSameUser(selfUser.User.Sid.String(), shellUser.User.Sid.String()); err != nil {
+		return err
+	}
 	var prim windows.Token
 	const access = windows.TOKEN_QUERY | windows.TOKEN_ASSIGN_PRIMARY | windows.TOKEN_DUPLICATE | windows.TOKEN_ADJUST_DEFAULT | windows.TOKEN_ADJUST_SESSIONID
 	if err := windows.DuplicateTokenEx(tok, access, nil, windows.SecurityImpersonation, windows.TokenPrimary, &prim); err != nil {

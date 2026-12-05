@@ -35,6 +35,7 @@ type Options struct {
 	Launch      Launcher
 	ThemeReader func() (light bool, err error) // nil = SystemThemeLight
 	Clipboard   clipboard.Text                 // nil = this PC's clipboard
+	Attention   func() error                   // flashes the taskbar button; nil = the real window's
 }
 
 // Server serves the viewer pages and API on 127.0.0.1.
@@ -70,6 +71,9 @@ func NewServer(o Options) (*Server, error) {
 	if o.Launch == nil {
 		o.Launch = NewLauncher()
 	}
+	if o.Attention == nil {
+		o.Attention = flashTaskbar
+	}
 	if o.Clipboard == nil {
 		o.Clipboard = clipboard.System{}
 	}
@@ -90,6 +94,7 @@ func NewServer(o Options) (*Server, error) {
 	s.mux.HandleFunc("/api/settings", methods(map[string]http.HandlerFunc{"GET": s.getSettings, "PUT": s.putSettings}))
 	s.mux.HandleFunc("/api/theme", methods(map[string]http.HandlerFunc{"GET": s.getTheme}))
 	s.mux.HandleFunc("/api/machines", methods(map[string]http.HandlerFunc{"GET": s.getMachines}))
+	s.mux.HandleFunc("/api/attention", methods(map[string]http.HandlerFunc{"POST": s.postAttention}))
 	s.mux.HandleFunc("/api/open", methods(map[string]http.HandlerFunc{"POST": s.postOpen}))
 	s.registerMain()
 	s.registerSession()
@@ -304,6 +309,16 @@ func (s *Server) postOpen(w http.ResponseWriter, r *http.Request) {
 	args = append(args, "--data-dir", s.o.Cfg.DataDir, "--pipe", s.o.Cfg.Pipe)
 	if err := s.o.Launch.Open(args...); err != nil {
 		writeErr(w, http.StatusInternalServerError, "launch_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// postAttention flashes the window's taskbar button (a join request came in
+// while the window is minimised).
+func (s *Server) postAttention(w http.ResponseWriter, _ *http.Request) {
+	if err := s.o.Attention(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "attention_failed", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

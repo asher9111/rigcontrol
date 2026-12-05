@@ -227,18 +227,35 @@ Build with `powershell -File build.ps1 -Version x.y.z`; use
 
 Two PCs with RigControl installed, neither in a group (or the new one in none).
 
-67. [ ] Join: on the new PC's viewer, "RigControl PCs on your network" lists
-    the other PC with a Join button within ~10 s. Click Join. Expect: a
-    dialog "Asking <host> to let this PC in. Check that <host> shows the code
-    ..."; on the host a popup "<new PC> (<ip>) wants to join your PCs. Code
-    ...", with the same code. Allow. Expect: the host's popup says "Waiting for
-    <new PC> to confirm..."; the new PC asks "<host> approved. Does it still
-    show the code ...?" Click Yes, join. Expect: "Done - this PC is now in
-    your group.", the host's popup closes and both viewers list each other
-    within seconds; the "on your network" section is gone on the new PC.
+67. [ ] Join: on the new PC's viewer (in no group), "RigControl PCs on your
+    network" lists the other PC with its address, key start and a Join button
+    within ~10 s. Click Join. Expect: a dialog "Asking <host> to let this PC
+    in. Check that <host> shows the code ..."; on the host a popup "<new PC>
+    (<ip>) wants to join your PCs. Code ...", with the same code. Allow.
+    Expect: the host's popup keeps the name, address and code, says "Waiting
+    for <new PC> to confirm..." and has a Cancel button; the new PC asks "Did
+    you click Allow on <host> for code ...?" Click Yes, join. Expect: no
+    Cancel button any more, "Joining...", then "Done - this PC is now in your
+    group."; the host's popup says "<new PC> joined" in green and closes after
+    5 s; both viewers list each other within seconds; the "on your network"
+    section is gone on the new PC. `[2 PCs]`
+67a. [ ] No: repeat 67 but click No on the new PC. Expect: "Cancelled. This PC
+    was not added."; the host says "<new PC> said no"; nothing changes on
+    either PC (neither lists the other, and a PC that had no group still has
+    none). `[2 PCs]`
+67b. [ ] Host Cancel: repeat 67, but click Cancel in the host's waiting popup.
+    Expect: the new PC reports the request was declined; nothing changes.
     `[2 PCs]`
-67a. [ ] Decline: repeat 67 but click No on the new PC. Expect: "Cancelled.
-    This PC was not added."; no group change on either PC. `[2 PCs]`
+67c. [ ] A PC that is in a group shows no Join buttons: with the host in its
+    group and a third fresh PC on the network, the host's viewer says "New PC
+    found: <name> - open the viewer on <name> and click Join". `[3 PCs]`
+67d. [ ] Minimised host: minimise the host's viewer, click Join on the new PC.
+    Expect: within ~10 s the host's taskbar button flashes; restoring the
+    window shows the popup. `[2 PCs]`
+67e. [ ] Wrong codes: type wrong codes repeatedly (`rc group allow` with a
+    wrong code, or the CLI join path) until the host pauses. Expect: the host's
+    viewer shows "Join requests are paused until HH:MM - something on your
+    network kept trying wrong codes." `[2 PCs]`
 68. [ ] Deny: repeat 67 on a fresh PC and click Deny. Expect: "<host> said
     no." on the joiner, no group change. `[2 PCs]`
 69. [ ] Expiry: send a request and answer nothing for 10 minutes. Expect: the
@@ -251,12 +268,17 @@ Two PCs with RigControl installed, neither in a group (or the new one in none).
     with the same code. `[2 PCs]`
 72. [ ] Two requests at once (two new PCs): the popups appear one at a time;
     answering one shows the next. `[3 PCs]`
-73. [ ] Allow on a PC that is in a group but is not its main PC (no CA key).
-    Expect: "Approve this on <main PC>, which manages your group." `[3 PCs]`
+73. [ ] Allow's check on a PC that is in a group but is not its main PC (no
+    CA key): the new PC clicks Join next to that member. Expect: an error on
+    the new PC ("Ask on <main PC>", naming the main PC); no popup on the
+    member. `[3 PCs]`
 74. [ ] Setup opens the viewer without admin rights: run the setup on a PC.
     Expect: "RigControl Viewer is open."; in Task Manager > Details (add the
     Elevated column) rc-viewer.exe says Elevated: No while the setup console
-    is still open.
+    is still open. (With UAC turned off Explorer itself is elevated; the
+    viewer is then too, which is expected.) If the administrator prompt was
+    answered with another account's password, the setup prints the Start-menu
+    hint instead of opening the viewer.
 75. [ ] Click inside the setup console window, on the text and on empty
     space, while it installs. Expect: the setup does not freeze; the steps
     keep appearing, and Enter at the end closes it.

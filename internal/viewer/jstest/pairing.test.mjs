@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadUI } from './load.mjs';
 
-const { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError, requestView, joinedAlready } = await loadUI('pairing.js');
+const { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, parseRequests, pausedNote, newRequestIDs, endMessage, confirmQuestion } = await loadUI('pairing.js');
 
 test('formatCode groups six digits', () => {
   assert.equal(formatCode('482913'), '482 913');
@@ -90,4 +90,58 @@ test('joinResult shows stream errors, shutting_down plainly', () => {
   assert.match(e.text, /^RigControl on desk is restarting .* try again in a minute\.$/);
   assert.equal(joinResult({ outcome: 'error', error: { code: 'unreachable', message: 'desk is unreachable' } }, 'desk').text, 'desk is unreachable');
   assert.equal(joinResult({ outcome: 'error' }, 'desk').text, 'Joining failed.');
+});
+
+test('nearbyDetail shows group, address and the start of the key', () => {
+  assert.equal(nearbyDetail({ name: 'desk', addr: '192.168.0.5:47800', fingerprint: 'abcdef0123456789', group: '' }), '192.168.0.5 · key abcdef01');
+  assert.match(nearbyDetail({ name: 'lap', addr: '10.0.0.2:1', fingerprint: 'ff00ff00ff', group: 'g', main: 'desk' }), /^group of desk · 10\.0\.0\.2 · key ff00ff00$/);
+});
+
+test('nearbyView: Join buttons only on a PC in no group', () => {
+  const near = [{ name: 'a', group: '' }, { name: 'b', group: 'g' }];
+  const free = nearbyView(near, false);
+  assert.equal(free.joins.length, 2);
+  assert.equal(free.notes.length, 0);
+  const member = nearbyView(near, true);
+  assert.equal(member.joins.length, 0);
+  assert.equal(member.notes.length, 1);
+  assert.match(member.notes[0], /^New PC found: a .* open the viewer on a and click Join$/);
+});
+
+test('parseRequests takes a list or an object with paused_until', () => {
+  assert.deepEqual(parseRequests([{ id: 'a' }]), { list: [{ id: 'a' }], pausedUntil: '' });
+  assert.deepEqual(parseRequests({ requests: [{ id: 'a' }], paused_until: 'T' }), { list: [{ id: 'a' }], pausedUntil: 'T' });
+  assert.deepEqual(parseRequests({}), { list: [], pausedUntil: '' });
+  assert.deepEqual(parseRequests(null), { list: [], pausedUntil: '' });
+});
+
+test('pausedNote only while the pause lasts', () => {
+  const now = Date.parse('2026-12-05T10:00:00Z');
+  const until = '2026-12-05T10:05:00Z';
+  const d = new Date(until);
+  const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  assert.match(pausedNote(until, now), new RegExp('^Join requests are paused until ' + hm + ' .* wrong codes\.$'));
+  assert.equal(pausedNote(until, Date.parse('2026-12-05T10:06:00Z')), '');
+  assert.equal(pausedNote('', now), '');
+  assert.equal(pausedNote('nonsense', now), '');
+});
+
+test('newRequestIDs reports each id once', () => {
+  const known = new Set();
+  assert.deepEqual(newRequestIDs(known, [{ id: 'a' }, { id: 'b' }]), ['a', 'b']);
+  assert.deepEqual(newRequestIDs(known, [{ id: 'a' }, { id: 'c' }]), ['c']);
+  assert.deepEqual(newRequestIDs(known, []), []);
+});
+
+test('endMessage tells what happened to the request', () => {
+  const now = Date.parse('2026-12-05T10:00:00Z');
+  const base = { name: 'lap', expires: '2026-12-05T10:08:00Z' };
+  assert.deepEqual(endMessage({ ...base, state: 'approved' }, [{ name: 'lap' }], now), { kind: 'ok', text: 'lap joined', autoClose: 5000 });
+  assert.equal(endMessage({ ...base, state: 'approved' }, [], now).text, 'lap said no');
+  assert.equal(endMessage({ ...base, state: 'waiting' }, [], now).text, 'lap cancelled');
+  assert.equal(endMessage({ ...base, expires: '2026-12-05T09:59:00Z', state: 'waiting' }, [], now).text, 'Request expired');
+});
+
+test('confirmQuestion', () => {
+  assert.equal(confirmQuestion('desk', '482913'), 'Did you click Allow on desk for code 482 913?');
 });

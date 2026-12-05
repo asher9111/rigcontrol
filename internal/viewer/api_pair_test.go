@@ -68,7 +68,16 @@ func startPairing(t *testing.T) *pairPCs {
 	p := &pairPCs{t: t, deskNode: desk, laptopNode: lap}
 	p.lbase, p.lcookie = session(t, lu)
 	p.dbase, p.dcookie = session(t, du)
-	req, _ := http.NewRequest("POST", p.lbase+"/api/pair/join", strings.NewReader(`{"machine":"desk"}`))
+	// The page joins by the fingerprint of the row it clicked.
+	var near []struct {
+		Name        string `json:"name"`
+		Fingerprint string `json:"fingerprint"`
+	}
+	getJSON(t, p.lbase, p.lcookie, "/api/nearby", &near)
+	if len(near) != 1 || near[0].Name != "desk" || near[0].Fingerprint == "" {
+		t.Fatalf("nearby: %+v", near)
+	}
+	req, _ := http.NewRequest("POST", p.lbase+"/api/pair/join", strings.NewReader(`{"fingerprint":"`+near[0].Fingerprint+`"}`))
 	req.AddCookie(p.lcookie)
 	req.Header.Set("Origin", p.lbase)
 	resp, err := noRedirect().Do(req)
@@ -267,7 +276,7 @@ func TestPair_Validation(t *testing.T) {
 	_, u, _, _ := startServer(t, n.Cfg, true)
 	base, cookie := session(t, u)
 	hdr := map[string]string{"Origin": base}
-	for _, body := range []string{`{}`, `{"machine":"../x"}`, `nope`} {
+	for _, body := range []string{`{}`, `{"machine":"../x"}`, `nope`, `{"fingerprint":"a b"}`, `{"fingerprint":"../../x00000000"}`, `{"fingerprint":"ab"}`} {
 		if r, _ := do(t, "POST", base+"/api/pair/join", cookie, body, hdr); r.StatusCode != 400 {
 			t.Fatalf("join %s: %d", body, r.StatusCode)
 		}
@@ -305,5 +314,39 @@ func TestPair_NodeDown(t *testing.T) {
 	base, cookie := session(t, u)
 	if r, body := do(t, "GET", base+"/api/nearby", cookie, "", nil); r.StatusCode != 502 || !strings.Contains(body, "node_down") {
 		t.Fatalf("%d %s", r.StatusCode, body)
+	}
+}
+
+func TestAttention(t *testing.T) {
+	n := testenv.StartNode(t, "desk")
+	flashes := 0
+	_, u, _, _ := startServerWith(t, n.Cfg, func(o *Options) { o.Attention = func() error { flashes++; return nil } })
+	base, cookie := session(t, u)
+	if r, _ := do(t, "POST", base+"/api/attention", cookie, "", nil); r.StatusCode != 403 {
+		t.Fatalf("without Origin: %d", r.StatusCode)
+	}
+	if r, _ := do(t, "GET", base+"/api/attention", cookie, "", nil); r.StatusCode != 405 {
+		t.Fatalf("GET: %d", r.StatusCode)
+	}
+	if r, body := do(t, "POST", base+"/api/attention", cookie, "", map[string]string{"Origin": base}); r.StatusCode != 200 {
+		t.Fatalf("%d %s", r.StatusCode, body)
+	}
+	if flashes != 1 {
+		t.Fatalf("flashes %d", flashes)
+	}
+}
+
+func TestSelfGroupMember(t *testing.T) {
+	n := testenv.StartNode(t, "desk")
+	_, u, _, _ := startServer(t, n.Cfg, true)
+	base, cookie := session(t, u)
+	var self struct {
+		Group struct {
+			Member bool `json:"member"`
+		} `json:"group"`
+	}
+	getJSON(t, base, cookie, "/api/self", &self)
+	if self.Group.Member {
+		t.Fatal("a fresh PC is in a group")
 	}
 }

@@ -844,3 +844,31 @@ func TestQuietConsoleMode(t *testing.T) {
 		t.Fatalf("other bits lost: %#x", got)
 	}
 }
+
+func TestCheckSameUser(t *testing.T) {
+	const a, b = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"
+	if err := checkSameUser(a, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSameUser(a, strings.ToLower(a)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{a, b}, {"", a}, {a, ""}} {
+		if err := checkSameUser(c[0], c[1]); !errors.Is(err, ErrOtherUser) {
+			t.Errorf("checkSameUser(%q, %q) = %v", c[0], c[1], err)
+		}
+	}
+}
+
+// A desktop that belongs to another user ends in the Start-menu hint, not in a viewer started there.
+func TestInstall_OtherUsersDesktopGetsTheHint(t *testing.T) {
+	f, s := newFake(t)
+	f.viewerErr = ErrOtherUser
+	if code := Run(nil, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	out := f.out.String()
+	if strings.Contains(out, "Viewer is open") || !strings.Contains(out, "Open RigControl Viewer from the Start menu") {
+		t.Fatalf("output %q", out)
+	}
+}

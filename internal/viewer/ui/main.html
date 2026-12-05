@@ -25,6 +25,9 @@
   .nb { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; }
   .nb .nm { min-width: 0; }
   .nb small { color: var(--muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nbnote { padding: 4px 0; }
+  .pairnote { padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); color: var(--warn); }
+  dialog .okmsg { color: var(--ok); font-weight: 600; }
   .nb button { flex: none; background: var(--accent); color: var(--accentText); border: 1px solid var(--accent); border-radius: 6px; padding: 3px 12px; }
   .nb button:disabled { opacity: .45; cursor: default; }
   .row { width: 100%; text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--line2); border-left: 3px solid transparent;
@@ -88,6 +91,7 @@
     <span>RigControl</span>
     <span class="tm" id="themeSwitch" role="group" aria-label="Theme"></span>
   </div>
+  <div class="pairnote" id="pairnote" role="status" hidden></div>
   <div class="body">
     <div class="side">
       <div class="list" id="list" role="listbox" aria-label="PCs"></div>

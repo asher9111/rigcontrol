@@ -14,6 +14,7 @@ import (
 // registerPair adds the easy-pairing routes (spec 7.2): PCs nearby, joining
 // one of them, and the join requests other PCs have made of this one.
 func (s *Server) registerPair() {
+	s.mux.HandleFunc("/api/self", methods(map[string]http.HandlerFunc{"GET": s.getSelf}))
 	s.mux.HandleFunc("/api/nearby", methods(map[string]http.HandlerFunc{"GET": s.getNearby}))
 	s.mux.HandleFunc("/api/pair/join", methods(map[string]http.HandlerFunc{"POST": s.postPairJoin}))
 	s.mux.HandleFunc("/api/pair/requests", methods(map[string]http.HandlerFunc{"GET": s.getPairRequests}))
@@ -72,26 +73,59 @@ func (s *Server) getNearby(w http.ResponseWriter, r *http.Request) {
 	s.passthrough(w, r, http.MethodGet, "/local/nearby", nil)
 }
 
+// getSelf is this node's info; the page reads group.member from it.
+func (s *Server) getSelf(w http.ResponseWriter, r *http.Request) {
+	s.passthrough(w, r, http.MethodGet, "/local/self", nil)
+}
+
 func (s *Server) getPairRequests(w http.ResponseWriter, r *http.Request) {
 	s.passthrough(w, r, http.MethodGet, "/local/pair/requests", nil)
 }
 
-// postPairJoin asks the named nearby PC to let this PC in. Only the PC's name
-// is passed on, never the node's force flag: the page must not discard a main
-// PC's group key.
+// fingerprintOK reports whether fp looks like a key fingerprint (hex or base64
+// text), as the nearby list gives it.
+func fingerprintOK(fp string) bool {
+	if len(fp) < 8 || len(fp) > 128 {
+		return false
+	}
+	for _, c := range fp {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == ':', c == '+', c == '/', c == '=', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// postPairJoin asks one nearby PC to let this PC in. The page names the PC by
+// the fingerprint of the row that was clicked, so a PC claiming another's name
+// or group cannot take the request; "machine" (a name) is for scripts. Never the
+// node's force flag: the page must not discard a main PC's group key.
 func (s *Server) postPairJoin(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Machine string `json:"machine"`
+		Machine     string `json:"machine"`
+		Fingerprint string `json:"fingerprint"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON")
 		return
 	}
-	if !rpath.ValidName(in.Machine) {
+	var out map[string]string
+	switch {
+	case in.Fingerprint != "":
+		if !fingerprintOK(in.Fingerprint) {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid fingerprint")
+			return
+		}
+		out = map[string]string{"fingerprint": in.Fingerprint}
+	case rpath.ValidName(in.Machine):
+		out = map[string]string{"machine": in.Machine}
+	default:
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid machine name")
 		return
 	}
-	b, _ := json.Marshal(map[string]string{"machine": in.Machine})
+	b, _ := json.Marshal(out)
 	s.passthrough(w, r, http.MethodPost, "/local/pair/join", b)
 }
 

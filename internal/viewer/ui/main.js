@@ -1,5 +1,5 @@
 import { api, apiJSON, el, fmtBytes, fmtDuration, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
-import { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError, requestView, joinedAlready } from './pairing.js';
+import { formatCode, splitLines, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, parseRequests, pausedNote, newRequestIDs, endMessage, confirmQuestion } from './pairing.js';
 
 const POLL_MS = 5000;
 const LOW_FREE = 0.1; // a disk with less than 10 % free turns amber
@@ -23,6 +23,11 @@ const st = {
   thumbUrl: '',
   busy: false,
   nearby: [],
+  member: null,     // this PC is in a group (null = not known yet)
+  lastReq: 0,       // when join requests were last asked for
+  seenReq: new Set(), // request ids already noticed (for the taskbar flash)
+  shownRow: null,   // the request the popup shows, as last polled
+  ending: false,    // the popup shows how a request ended
   joining: false,   // the join dialog is open
   reqQueue: [],     // incoming join requests waiting for an answer, newest last
   handled: new Set(), // request ids answered or dismissed here
@@ -389,22 +394,33 @@ function confirmPower(name, action) {
 
 const jdlg = $('jdlg');
 const rdlg = $('rdlg');
+const HIDDEN_REQUESTS_MS = 10000; // join requests are still looked for while the window is minimised
+const ELLIPSIS = '\u2026';
 
-// PCs on the network that are not in this PC's group, each with a Join button.
+// Is this PC in a group? From /api/self; until that is known, a PC list with other PCs in it says yes.
+const isMember = () => (st.member === null ? st.machines.length > 1 : st.member);
+
+// PCs on the network. A PC in no group gets a Join button per PC found (it names the PC's address and
+// key, so the exact PC that will be asked is visible); a PC in a group only gets a note about new PCs.
 function renderNearby() {
   const box = $('nearby');
-  box.hidden = st.nearby.length === 0;
+  const v = nearbyView(st.nearby, isMember());
+  box.hidden = v.joins.length === 0 && v.notes.length === 0;
   if (box.hidden) { box.replaceChildren(); return; }
   box.replaceChildren(
     el('div', { class: 'lbl' }, 'RigControl PCs on your network'),
-    st.nearby.map((n) => el('div', { class: 'nb' },
-      el('span', { class: 'nm' }, el('b', {}, n.name), el('small', {}, nearbyLabel(n))),
-      el('button', { type: 'button', 'aria-label': 'Join ' + n.name, disabled: st.joining, onclick: () => startJoin(n) }, 'Join'))));
+    v.joins.map((n) => el('div', { class: 'nb' },
+      el('span', { class: 'nm' }, el('b', {}, n.name), el('small', {}, nearbyDetail(n))),
+      el('button', { type: 'button', 'aria-label': 'Join ' + n.name + ' (' + nearbyDetail(n) + ')', disabled: st.joining, onclick: () => startJoin(n) }, 'Join'))),
+    v.notes.map((t) => el('div', { class: 'note nbnote' }, t)));
 }
 
 async function refreshNearby() {
   if (document.hidden) return;
   await once('nearby', async () => {
+    try {
+      st.member = !!(await apiJSON('GET', '/api/self')).group?.member;
+    } catch (e) { /* keep what was known */ }
     try {
       st.nearby = await apiJSON('GET', '/api/nearby');
     } catch (e) {
@@ -415,14 +431,14 @@ async function refreshNearby() {
   });
 }
 
-// startJoin asks nearby PC n to let this PC in and follows the answer on one stream that may
-// stay open for 10 minutes (so: no timeout, unlike api()).
+// startJoin asks nearby PC n (by its key, not its name) to let this PC in and follows the answer on one
+// stream that may stay open for 10 minutes (so: no timeout, unlike api()).
 async function startJoin(n) {
   if (st.joining) return;
   st.joining = true;
   renderNearby();
   const ctl = new AbortController();
-  const body = el('div', {}, 'Contacting ' + n.name + '\u2026');
+  const body = el('div', {}, 'Contacting ' + n.name + ' (' + nearbyDetail(n) + ')' + ELLIPSIS);
   const cancel = el('button', { type: 'button', autofocus: true, onclick: () => jdlg.close() }, 'Cancel');
   const btns = el('div', { class: 'btns' }, cancel);
   jdlg.replaceChildren(el('h2', { id: 'jdlgTitle' }, 'Join ' + n.name), body, btns);
@@ -434,8 +450,9 @@ async function startJoin(n) {
     yes.disabled = no.disabled = true;
     try {
       await api('POST', '/api/pair/join/' + enc(joinID) + '/' + action, {});
-      body.replaceChildren(action === 'confirm' ? 'Joining\u2026' : 'Cancelling\u2026'); // the outcome follows on the stream
-      btns.replaceChildren(cancel);
+      // The outcome follows on the stream. No Cancel from here: the answer is given.
+      body.replaceChildren(action === 'confirm' ? 'Joining' + ELLIPSIS : 'Cancelling' + ELLIPSIS);
+      btns.replaceChildren();
     } catch (e) {
       yes.disabled = no.disabled = false;
       body.replaceChildren(el('div', { class: 'err' }, e.message));
@@ -444,7 +461,7 @@ async function startJoin(n) {
   const askConfirm = () => {
     const yes = el('button', { type: 'button', class: 'primary', onclick: () => answer('confirm', yes, no) }, 'Yes, join');
     const no = el('button', { type: 'button', autofocus: true, onclick: () => answer('decline', yes, no) }, 'No');
-    body.replaceChildren(el('b', {}, host), ' approved. Does it still show the code ', el('b', {}, formatCode(joinCode)), '?');
+    body.replaceChildren(confirmQuestion(host, joinCode));
     btns.replaceChildren(no, yes);
     no.focus();
   };
@@ -459,7 +476,7 @@ async function startJoin(n) {
   };
   try {
     const resp = await fetch('/api/pair/join', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ machine: n.name }), signal: ctl.signal,
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fingerprint: n.fingerprint }), signal: ctl.signal,
     });
     if (!resp.ok) {
       let err = {};
@@ -478,7 +495,7 @@ async function startJoin(n) {
       for (const ev of got.events) {
         if (ev.outcome) { finish(joinResult(ev, host)); return; }
         if (ev.phase === 'code') {
-          // Exactly the PC the code event names, never the one that was clicked.
+          // Exactly the PC the code event names.
           host = ev.host || host;
           joinID = ev.id || joinID;
           joinCode = ev.code;
@@ -498,42 +515,103 @@ async function startJoin(n) {
 }
 
 // Incoming requests: one popup at a time, oldest first.
+function renderPause(until) {
+  const t = pausedNote(until, Date.now());
+  const box = $('pairnote');
+  box.hidden = !t;
+  box.textContent = t;
+}
+
+function pollRequests() {
+  if (document.hidden && Date.now() - st.lastReq < HIDDEN_REQUESTS_MS) return;
+  refreshRequests();
+}
+
 async function refreshRequests() {
-  if (document.hidden) return;
   await once('requests', async () => {
-    let list;
-    try { list = await apiJSON('GET', '/api/pair/requests'); } catch (e) { return; }
+    let data;
+    st.lastReq = Date.now();
+    try { data = await apiJSON('GET', '/api/pair/requests'); } catch (e) { return; }
+    const { list, pausedUntil } = parseRequests(data);
+    renderPause(pausedUntil);
+    // A new request while the window is minimised: flash its taskbar button.
+    if (newRequestIDs(st.seenReq, list).length && document.hidden) api('POST', '/api/attention', {}).catch(() => {});
+    const byID = new Map(list.map((r) => [r.id, r]));
+    const shown = st.shownRow;
+    if (shown && byID.has(shown.id)) st.shownRow = { ...byID.get(shown.id), state: st.waiting.has(shown.id) ? 'approved' : byID.get(shown.id).state };
     st.reqQueue = reconcileQueue(st.reqQueue, list, st.handled);
-    // A request waiting for the new PC's confirmation is done once the PC is in the list.
-    for (const q of st.reqQueue) {
-      if (requestView(q, st.waiting) === 'waiting' && joinedAlready(q.name, st.machines)) {
-        st.handled.add(q.id);
-        st.waiting.delete(q.id);
+    // The request on screen is over once it has left the list (or, waiting, once the PC is listed).
+    if (shown && !st.ending) {
+      const gone = !byID.has(shown.id);
+      if (gone || (requestView(st.shownRow, st.waiting) === 'waiting' && joinedAlready(st.shownRow.name, st.machines))) {
+        if (gone) await refreshMachines(); // the joined PC may have just appeared
+        const row = st.shownRow;
+        st.handled.add(row.id);
+        st.waiting.delete(row.id);
+        st.reqQueue = st.reqQueue.filter((q) => q.id !== row.id);
+        st.shownRow = null;
+        showEnd(endMessage(row, st.machines, Date.now()));
+        return;
       }
     }
-    st.reqQueue = st.reqQueue.filter((q) => !st.handled.has(q.id));
     showRequest();
   });
 }
 
+let endTimer = 0;
+
+// showEnd tells what became of the request on screen: joined (green, closes by itself), said no, cancelled, expired.
+function showEnd(m) {
+  st.ending = true;
+  st.reqShown = 'end';
+  clearTimeout(endTimer);
+  rdlg.replaceChildren(
+    el('h2', { id: 'rdlgTitle' }, 'Join request'),
+    el('div', { class: m.kind === 'ok' ? 'okmsg' : '' }, m.text),
+    el('div', { class: 'btns' }, el('button', { type: 'button', class: 'primary', autofocus: true, onclick: closeEnd }, 'OK')));
+  if (!rdlg.open) rdlg.showModal();
+  if (m.autoClose) endTimer = setTimeout(closeEnd, m.autoClose);
+}
+
+function closeEnd() {
+  clearTimeout(endTimer);
+  st.ending = false;
+  st.reqShown = '';
+  rdlg.close();
+  showRequest();
+}
+
+function who(r) {
+  return el('div', {}, el('b', {}, r.name), ' (' + (r.ip || 'unknown address') + ')');
+}
+
 function showRequest() {
+  if (st.ending) return;
   const cur = st.reqQueue[0];
   if (!cur) {
+    st.shownRow = null;
     if (st.reqShown) { st.reqShown = ''; rdlg.close(); }
     return;
   }
   const view = requestView(cur, st.waiting);
   if (st.reqShown === cur.id + ':' + view) return;
   st.reqShown = cur.id + ':' + view;
+  st.shownRow = { ...cur, state: view === 'waiting' ? 'approved' : cur.state };
+  const msg = el('div', { class: 'err' });
   if (view === 'waiting') {
+    // Allowed here; what is left is the new PC's confirmation. Cancel withdraws the approval.
+    const cancel = el('button', { type: 'button', autofocus: true, onclick: () => decide(cur, 'deny', msg, cancel, cancel) }, 'Cancel');
     rdlg.replaceChildren(
       el('h2', { id: 'rdlgTitle' }, 'Almost there'),
-      el('div', {}, 'Waiting for ', el('b', {}, cur.name), ' to confirm\u2026'),
-      el('div', { class: 'btns' }, el('button', { type: 'button', autofocus: true, onclick: () => next(cur) }, 'Close')));
+      who(cur),
+      el('div', {}, 'Code'),
+      el('div', { class: 'code' }, formatCode(cur.code)),
+      el('div', { class: 'note' }, 'Waiting for ', el('b', {}, cur.name), ' to confirm' + ELLIPSIS),
+      msg,
+      el('div', { class: 'btns' }, cancel));
     if (!rdlg.open) rdlg.showModal();
     return;
   }
-  const msg = el('div', { class: 'err' });
   const allow = el('button', { type: 'button', class: 'primary', onclick: () => decide(cur, 'allow', msg, allow, deny) }, 'Allow');
   const deny = el('button', { type: 'button', autofocus: true, onclick: () => decide(cur, 'deny', msg, allow, deny) }, 'Deny');
   rdlg.replaceChildren(
@@ -561,6 +639,7 @@ async function decide(r, action, msg, allow, deny) {
       showRequest();
       refreshRequests();
     } else {
+      st.waiting.delete(r.id);
       next(r);
     }
   } catch (e) {
@@ -569,7 +648,7 @@ async function decide(r, action, msg, allow, deny) {
       msg.textContent = decideError(e);
       const ok = el('button', { type: 'button', class: 'primary', autofocus: true, onclick: () => next(r) }, 'OK');
       allow.replaceWith(ok);
-      deny.remove();
+      if (deny !== allow) deny.remove();
       ok.focus();
       return;
     }
@@ -583,6 +662,7 @@ function next(r) {
   st.handled.add(r.id);
   st.reqQueue = st.reqQueue.filter((q) => q.id !== r.id);
   st.reqShown = '';
+  st.shownRow = null;
   rdlg.close();
   showRequest();
 }
@@ -614,6 +694,6 @@ setInterval(tick, POLL_MS);
 refreshNearby();
 refreshRequests();
 setInterval(refreshNearby, NEARBY_MS);
-setInterval(refreshRequests, REQUESTS_MS);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); refreshNearby(); refreshRequests(); } });
+setInterval(pollRequests, REQUESTS_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); refreshNearby(); } refreshRequests(); });
 window.addEventListener('focus', refreshRequests);
