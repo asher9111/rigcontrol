@@ -42,6 +42,15 @@ var (
 	listenAgent   = winsvc.ListenAgentPipe
 	agentDesktop  = func() desktop.Desktop { return desktop.NewLocal() }
 	secureDataDir = acl.SecureDataDir
+	// refreshAppsEntry brings the version in Windows' Installed apps up to
+	// date (after `rc update`); it writes the registry.
+	refreshAppsEntry = func(cfg config.Config) error {
+		_, e, err := serviceSystem(cfg, io.Discard, io.Discard)
+		if err != nil {
+			return err
+		}
+		return winsvc.RefreshAppsEntryVersion(e)
+	}
 )
 
 func init() {
@@ -383,6 +392,9 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 		}
 		log.Printf("rc: node %s (fingerprint %s) started; peer API on %s, control pipe %s",
 			svc.Name(), svc.Trust().Fingerprint(), svc.Addr(), cfg.Pipe)
+		if err := refreshAppsEntry(cfg); err != nil {
+			log.Printf("rc: warning: could not update RigControl's version in Windows Installed apps: %v", err)
+		}
 		return func() error {
 			err := svc.Stop()
 			sup.Stop()

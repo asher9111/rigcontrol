@@ -115,6 +115,14 @@ func (e *fakeEnv) RemoveUninstallEntry() error {
 	return nil
 }
 func (e *fakeEnv) UninstallEntryExists() bool { return e.entry != nil }
+func (e *fakeEnv) SetUninstallDisplayVersion(v string) error {
+	e.log.add("apps entry version " + v)
+	if e.entryErr != nil {
+		return e.entryErr
+	}
+	e.entry.DisplayVersion = v
+	return nil
+}
 
 func (e *fakeEnv) CreateShortcut(lnk, target string) error {
 	e.log.add("shortcut " + lnk + " -> " + target)

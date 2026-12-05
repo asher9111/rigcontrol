@@ -290,3 +290,20 @@ func TestQuoteArg(t *testing.T) {
 		}
 	}
 }
+
+// `rc update` replaces rc.exe without the setup: the service brings the
+// entry's version up to date when it starts.
+func TestRefreshAppsEntryVersion(t *testing.T) {
+	log, _, e, _ := setup(t)
+	if err := RefreshAppsEntryVersion(e); err != nil || len(*log) != 0 {
+		t.Fatalf("no entry: err %v calls %q", err, *log)
+	}
+	e.entry = &UninstallEntry{DisplayName: "RigControl", DisplayVersion: "0.0.1"}
+	if err := RefreshAppsEntryVersion(e); err != nil || e.entry.DisplayVersion != peerapi.Version {
+		t.Fatalf("err %v entry %+v", err, e.entry)
+	}
+	e.entryErr = errors.New("access denied")
+	if err := RefreshAppsEntryVersion(e); err == nil {
+		t.Fatal("failure not reported")
+	}
+}

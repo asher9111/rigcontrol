@@ -92,6 +92,8 @@ type Env interface {
 	// RemoveUninstallEntry deletes it; a missing one is not an error.
 	RemoveUninstallEntry() error
 	UninstallEntryExists() bool
+	// SetUninstallDisplayVersion changes the entry's DisplayVersion.
+	SetUninstallDisplayVersion(v string) error
 }
 
 // Result is what Install did, for the CLI to print.

@@ -90,6 +90,16 @@ func uninstallEntry(dataDir string) UninstallEntry {
 	}
 }
 
+// RefreshAppsEntryVersion sets the Installed-apps entry's DisplayVersion to
+// this program's version, if the entry exists: `rc update` replaces rc.exe
+// without the setup, and the service calls this when it starts.
+func RefreshAppsEntryVersion(e Env) error {
+	if !e.UninstallEntryExists() {
+		return nil
+	}
+	return e.SetUninstallDisplayVersion(peerapi.Version)
+}
+
 // quoteArg quotes a path for a Windows command line. A trailing backslash is
 // doubled so it does not escape the closing quote.
 func quoteArg(s string) string {

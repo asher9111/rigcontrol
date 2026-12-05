@@ -587,6 +587,18 @@ func (e *sysEnv) RemoveUninstallEntry() error {
 	return nil
 }
 
+func (e *sysEnv) SetUninstallDisplayVersion(v string) error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if old, _, err := k.GetStringValue("DisplayVersion"); err == nil && old == v {
+		return nil
+	}
+	return k.SetStringValue("DisplayVersion", v)
+}
+
 func (e *sysEnv) UninstallEntryExists() bool {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.QUERY_VALUE)
 	if err != nil {

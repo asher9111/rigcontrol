@@ -156,6 +156,7 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 				return err
 			}
 			existed := m.Exists(serviceName)
+			listed := e.UninstallEntryExists()
 			res, err := winsvc.Uninstall(m, e, cfg.DataDir, purge)
 			if err != nil {
 				return serviceErr("uninstall", err)
@@ -178,7 +179,9 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 			fmt.Fprintf(out, "  removed %s from the system PATH\n", winsvc.InstallDir)
 			fmt.Fprintln(out, "  removed RigControl's Windows Firewall rules")
 			fmt.Fprintln(out, "  removed the Start-menu shortcut for the viewer")
-			fmt.Fprintln(out, "  removed RigControl from Windows Installed apps")
+			if listed {
+				fmt.Fprintln(out, "  removed RigControl from Windows Installed apps")
+			}
 			if purge {
 				fmt.Fprintf(out, "  deleted the data folder %s\n", cfg.DataDir)
 			} else {

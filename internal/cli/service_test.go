@@ -142,6 +142,13 @@ func TestServiceRun_UnderSCMLogsToFile(t *testing.T) {
 		spawns <- spawnCall{exe, args}
 		return 0, 0, errors.New("tests never spawn the desktop helper")
 	})()
+	// The Installed-apps version is refreshed when the node starts; a failure
+	// is only logged.
+	refreshed := false
+	defer cli.FakeAppsEntryRefresh(func(config.Config) error {
+		refreshed = true
+		return errors.New("registry says no")
+	})()
 
 	var stdout, stderr bytes.Buffer
 	root := cli.NewRoot(&stdout, &stderr)
@@ -161,5 +168,8 @@ func TestServiceRun_UnderSCMLogsToFile(t *testing.T) {
 	}
 	if !strings.Contains(string(b), "svc-rig") || !strings.Contains(string(b), "started") || !strings.Contains(string(b), "stopped") {
 		t.Fatalf("service.log = %q", b)
+	}
+	if !refreshed || !strings.Contains(string(b), "registry says no") {
+		t.Fatalf("Installed-apps refresh: called %v, service.log = %q", refreshed, b)
 	}
 }

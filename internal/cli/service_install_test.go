@@ -89,6 +89,10 @@ func (e *fakeSystem) RemoveUninstallEntry() error {
 	return nil
 }
 func (e *fakeSystem) UninstallEntryExists() bool { return e.appsEntry != nil }
+func (e *fakeSystem) SetUninstallDisplayVersion(v string) error {
+	e.appsEntry.DisplayVersion = v
+	return nil
+}
 func (e *fakeSystem) AddToSystemPath(string) error {
 	e.calls = append(e.calls, "path add")
 	e.pathOK = true
@@ -258,8 +262,9 @@ func TestServiceUninstall_KeepsDataFolder(t *testing.T) {
 	if !strings.Contains(out.String(), `rmdir /s /q "C:\Program Files\RigControl"`) {
 		t.Fatalf("no note about the program folder: %q", out.String())
 	}
-	if !strings.Contains(out.String(), "removed RigControl from Windows Installed apps") {
-		t.Fatalf("no note about Installed apps: %q", out.String())
+	// Not listed in Installed apps: nothing to say about it.
+	if strings.Contains(out.String(), "Installed apps") {
+		t.Fatalf("note about Installed apps without an entry: %q", out.String())
 	}
 
 	// --purge --yes deletes it (it is a RigControl data folder).
@@ -410,6 +415,7 @@ func TestServiceInstall_SetupExe(t *testing.T) {
 // program folder to the setup instead of printing the rmdir hint.
 func TestServiceUninstall_FromSetup(t *testing.T) {
 	m, e := &fakeSCM{exists: true, running: true}, &fakeSystem{elevated: true, pathOK: true}
+	e.appsEntry = &winsvc.UninstallEntry{DisplayName: "RigControl"}
 	fakeServiceSystem(t, m, e)
 	dir := t.TempDir()
 	var out, errb bytes.Buffer
@@ -419,7 +425,7 @@ func TestServiceUninstall_FromSetup(t *testing.T) {
 	if strings.Contains(out.String(), "rmdir") || strings.Contains(out.String(), "left the program folder") {
 		t.Fatalf("rmdir hint under --from-setup: %q", out.String())
 	}
-	if !strings.Contains(out.String(), "kept the data folder "+dir) || !strings.Contains(out.String(), "Installed apps") {
+	if !strings.Contains(out.String(), "kept the data folder "+dir) || !strings.Contains(out.String(), "removed RigControl from Windows Installed apps") {
 		t.Fatalf("out %q", out.String())
 	}
 	out.Reset()
