@@ -224,7 +224,10 @@ func TestRun_SurvivesOversizedAndGarbage(t *testing.T) {
 	}
 }
 
-func TestRun_NoReplyToNonMemberOrDisallowedSource(t *testing.T) {
+// Every validly signed query from an allowed source is answered, a querier
+// in no group included (it is looking for a group to join): the reply holds
+// nothing the periodic announcement does not.
+func TestRun_RepliesToAnyQuerierNotToDisallowedSource(t *testing.T) {
 	ca, _ := identity.NewCA("g")
 	b := newNode(t, ca, "beta")
 	out := newNode(t, nil, "stranger")
@@ -240,8 +243,8 @@ func TestRun_NoReplyToNonMemberOrDisallowedSource(t *testing.T) {
 			Self: n.self, Key: n.id.Key, CACert: ca.Cert, Allow: allow}, 400*time.Millisecond)
 		return len(f)
 	}
-	if got := ask(out, nil); got != 0 {
-		t.Fatalf("replied to non-member: %d", got)
+	if got := ask(out, nil); got != 1 {
+		t.Fatalf("non-member query: %d", got)
 	}
 	if got := ask(member, func(net.IP) bool { return false }); got != 0 {
 		t.Fatalf("querier accepted disallowed source: %d", got)
@@ -284,5 +287,79 @@ func TestDefaultTargets(t *testing.T) {
 	ts := DefaultTargets(1234)
 	if len(ts) == 0 || ts[0] != "255.255.255.255:1234" {
 		t.Fatalf("%v", ts)
+	}
+}
+
+// Group and CA are signed: they survive the wire and cannot be altered.
+func TestVerify_GroupRoundTrip(t *testing.T) {
+	ca, _ := identity.NewCA("g")
+	n := newNode(t, ca, "rig")
+	now := time.Now()
+	b := n.beacon(now)
+	b.Group, b.CA = identity.Fingerprint(ca.Cert.PublicKey.(ed25519.PublicKey)), true
+	data, _ := json.Marshal(Sign(b, n.id.Key))
+	if len(data) >= 1400 {
+		t.Fatalf("packet %d bytes", len(data))
+	}
+	var rt Packet
+	if err := json.Unmarshal(data, &rt); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Verify(rt, ca.Cert, nil, now)
+	if err != nil || got.Group != b.Group || !got.CA {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	rt.Beacon.Group = "00"
+	if _, err := Verify(rt, ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
+		t.Fatalf("group tamper: %v", err)
+	}
+	rt.Beacon.Group, rt.Beacon.CA = b.Group, false
+	if _, err := Verify(rt, ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
+		t.Fatalf("CA tamper: %v", err)
+	}
+}
+
+// oldBeacon is the Beacon of nodes from before Group and CA.
+type oldBeacon struct {
+	Kind        string
+	Name        string
+	Fingerprint string
+	Version     string
+	Port        int
+	Time        time.Time
+	Cert        []byte
+	Nonce       string `json:",omitempty"`
+}
+
+// A packet from an older node (no Group or CA) still verifies.
+func TestVerify_OldBeaconWithoutGroup(t *testing.T) {
+	ca, _ := identity.NewCA("g")
+	n := newNode(t, ca, "rig")
+	now := time.Now().UTC()
+	nb := n.beacon(now)
+	ob := oldBeacon{Kind: nb.Kind, Name: nb.Name, Fingerprint: nb.Fingerprint, Version: nb.Version, Port: nb.Port, Time: now, Cert: nb.Cert}
+	signed, _ := json.Marshal(ob)
+	data, _ := json.Marshal(struct {
+		Beacon oldBeacon
+		Sig    []byte
+	}{ob, ed25519.Sign(n.id.Key, signed)})
+	var p Packet
+	if err := json.Unmarshal(data, &p); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Verify(p, ca.Cert, nil, now)
+	if err != nil || b.Name != "rig" || b.Group != "" || b.CA {
+		t.Fatalf("got %+v %v", b, err)
+	}
+}
+
+// A machine in no group verifies beacons too: all are non-members.
+func TestVerify_NoGroupOfOwn(t *testing.T) {
+	ca, _ := identity.NewCA("g")
+	n := newNode(t, ca, "rig")
+	now := time.Now()
+	b, err := Verify(Sign(n.beacon(now), n.id.Key), nil, nil, now)
+	if !errors.Is(err, ErrNotMember) || b.Name != "rig" {
+		t.Fatalf("got %+v %v", b, err)
 	}
 }

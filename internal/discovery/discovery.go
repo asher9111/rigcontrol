@@ -55,6 +55,12 @@ type Beacon struct {
 	Cert        []byte
 	// Nonce is chosen by a querier and echoed in the signed reply.
 	Nonce string `json:",omitempty"`
+	// Group is the fingerprint of the sender's group CA key ("" when it is in
+	// no group) and CA whether the sender holds that CA key. Both are the
+	// sender's own claims, for display ("join this group via its main PC").
+	// Older nodes send neither; omitempty keeps their signed bytes unchanged.
+	Group string `json:",omitempty"`
+	CA    bool   `json:",omitempty"`
 }
 
 // Packet is the datagram: a Beacon and its signature.
@@ -77,7 +83,8 @@ func Sign(b Beacon, key ed25519.PrivateKey) Packet {
 
 // Verify checks a packet. A validly signed, fresh beacon from a cert that does
 // not chain to caCert (or is revoked) returns the Beacon with ErrNotMember so
-// callers can report an unpaired RigControl.
+// callers can report an unpaired RigControl. A nil caCert (this machine is in
+// no group) makes every valid beacon a non-member's.
 func Verify(p Packet, caCert *x509.Certificate, revoked map[string]bool, now time.Time) (Beacon, error) {
 	b := p.Beacon
 	cert, err := x509.ParseCertificate(b.Cert)
@@ -97,6 +104,9 @@ func Verify(p Packet, caCert *x509.Certificate, revoked map[string]bool, now tim
 	if d := now.Sub(b.Time); d > maxSkew || d < -maxSkew {
 		return Beacon{}, ErrStale
 	}
+	if caCert == nil {
+		return b, ErrNotMember
+	}
 	if err := identity.VerifyMember(cert, caCert, revoked); err != nil {
 		return b, ErrNotMember
 	}
@@ -114,7 +124,9 @@ type Options struct {
 	// Self returns this node's signed announce packet (fresh Time).
 	Self func() Packet
 	// Key signs query packets (Self().Beacon with Kind "query").
-	Key     ed25519.PrivateKey
+	Key ed25519.PrivateKey
+	// CACert is this machine's group CA; nil when it is in no group (every
+	// beacon is then a non-member's).
 	CACert  *x509.Certificate
 	Revoked func() map[string]bool // optional
 	// Allow filters packet sources; default netguard.Allowed (private,
@@ -264,7 +276,10 @@ func listenBroadcast(addr string) (*net.UDPConn, error) {
 }
 
 // Run announces every Interval, answers queries by unicast, and reports valid
-// beacons from others until ctx is cancelled.
+// beacons from others until ctx is cancelled. Every validly signed query from
+// an allowed source is answered (rate-limited), from non-members too: a
+// machine in no group looks for one to join, and a reply says no more than
+// the periodic announcement.
 func Run(ctx context.Context, o Options) error {
 	if o.Interval <= 0 {
 		o.Interval = defaultIntv
@@ -321,7 +336,7 @@ func Run(ctx context.Context, o Options) error {
 		if o.OnBeacon != nil {
 			o.OnBeacon(b, from.IP, member)
 		}
-		if b.Kind == KindQuery && member && limiter.take() {
+		if b.Kind == KindQuery && limiter.take() {
 			send(conn, o.replyPacket(b.Nonce), []string{from.String()})
 		}
 	}
