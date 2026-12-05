@@ -2,10 +2,15 @@
 
 const TIMEOUT_MS = 8000;
 
-function mapErr(e, timeout, signal) {
-  if (e && e.code) return e;
+// mapErr turns a fetch/body failure into our Error shape. Our own errors carry a string
+// .code; native DOMExceptions have a numeric legacy .code (TimeoutError 23, AbortError 20)
+// and must not pass through.
+export function mapErr(e, timeout, signal) {
+  if (e && typeof e.code === 'string') return e;
+  const name = e && e.name;
   if (signal && signal.aborted) return Object.assign(new Error('Cancelled.'), { code: 'aborted', status: 0 });
-  if (timeout.aborted) return Object.assign(new Error('The PC is not responding.'), { code: 'timeout', status: 0 });
+  if (timeout.aborted || name === 'TimeoutError') return Object.assign(new Error('The PC is not responding.'), { code: 'timeout', status: 0 });
+  if (name === 'AbortError') return Object.assign(new Error('Cancelled.'), { code: 'aborted', status: 0 });
   return Object.assign(new Error('The viewer lost its connection to RigControl.'), { code: 'network', status: 0 });
 }
 

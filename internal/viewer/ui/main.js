@@ -244,6 +244,8 @@ async function refreshMachines() {
     st.machines = ms;
     if (!selMachine()) {
       const first = ms.find((m) => m.self && m.online) || ms.find((m) => m.online) || ms[0];
+      clearTimeout(selTimer);
+      selTimer = 0;
       changeSelection(first ? first.name : '');
     } else if (wasOnline !== selMachine().online) {
       buildDetail();
@@ -280,7 +282,7 @@ async function refreshSelected() {
       if (!fresh() || e.code === 'aborted') return;
       clearThumb();
       ui.shot.replaceChildren(document.createTextNode(e.code === 'timeout' ? name + ' is not responding' : e.status === 502 ? 'No screen available' : e.message));
-      if (e.code === 'timeout') report('thumb', e, name);
+      report('thumb', e.code === 'timeout' ? e : null, name); // only a timeout is a status-line error
     }
   });
   await Promise.all([
