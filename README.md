@@ -415,8 +415,8 @@ keeps the full code.
   the PC (accepted risk): a local attacker who prepared the folder before
   install could still interfere. Do not use RigControl on a shared PC.
 - Mapped network drives are listed by `rc disks` but cannot be transferred.
-- The `-race` tests have not been run (the build PC has no cgo toolchain).
-  Run `go test -race ./...` somewhere with gcc before relying on it heavily.
+- The race detector needs a C compiler (WinLibs GCC on the build PC):
+  `$env:CGO_ENABLED=1; go test -race ./...` — last run clean on 2026-12-05.
 - Anything that needs real hardware (logon screen, UAC, RDP switching, two
   monitors, power, real service install and update) is covered only by
   `docs/manual-test-checklist.md`, not by automated tests.

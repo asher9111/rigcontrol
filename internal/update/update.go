@@ -254,6 +254,15 @@ func HoldLock(dir string) (release func(), err error) {
 				<-done
 				return
 			case <-t.C:
+				// The limit wins over a tick that is ready at the same time:
+				// select picks randomly among ready cases, and a hung holder's
+				// lock must go stale once lockRefreshFor has passed.
+				select {
+				case <-limit.C:
+					<-done
+					return
+				default:
+				}
 				now := time.Now()
 				_ = os.Chtimes(p, now, now)
 			}
