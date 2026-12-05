@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RigControl</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root[data-theme=light]{--bg:#f6f7f9;--fg:#1b1f24}
+:root[data-theme=dark]{--bg:#16191d;--fg:#e6e8eb}
+body{margin:0;font:16px "Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--fg);padding:24px}
+</style>
+</head>
+<body>
+<h1>RigControl</h1>
+<p>Theme: <span id="theme">…</span></p>
+<script>
+fetch('/api/theme').then(r => r.json()).then(t => {
+  document.documentElement.dataset.theme = t.theme;
+  document.getElementById('theme').textContent = t.theme;
+});
+</script>
+</body>
+</html>
