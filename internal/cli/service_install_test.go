@@ -67,11 +67,28 @@ type fakeSystem struct {
 	errw                                    io.Writer // as given to the system
 	sasExists                               bool
 	sasValue                                uint32
+	copies                                  []string // "src -> dst"
+	appsEntry                               *winsvc.UninstallEntry
 }
 
-func (e *fakeSystem) IsElevated() bool              { return e.elevated }
-func (e *fakeSystem) CurrentUserSID() string        { return "S-1-5-21-1-2-3-1001" }
-func (e *fakeSystem) CopyFile(string, string) error { e.calls = append(e.calls, "copy"); return nil }
+func (e *fakeSystem) IsElevated() bool       { return e.elevated }
+func (e *fakeSystem) CurrentUserSID() string { return "S-1-5-21-1-2-3-1001" }
+func (e *fakeSystem) CopyFile(src, dst string) error {
+	e.calls = append(e.calls, "copy")
+	e.copies = append(e.copies, src+" -> "+dst)
+	return nil
+}
+func (e *fakeSystem) WriteUninstallEntry(u winsvc.UninstallEntry) error {
+	e.calls = append(e.calls, "apps entry")
+	e.appsEntry = &u
+	return nil
+}
+func (e *fakeSystem) RemoveUninstallEntry() error {
+	e.calls = append(e.calls, "apps entry remove")
+	e.appsEntry = nil
+	return nil
+}
+func (e *fakeSystem) UninstallEntryExists() bool { return e.appsEntry != nil }
 func (e *fakeSystem) AddToSystemPath(string) error {
 	e.calls = append(e.calls, "path add")
 	e.pathOK = true
@@ -228,7 +245,7 @@ func TestServiceUninstall_KeepsDataFolder(t *testing.T) {
 	if code := cli.Execute([]string{"--data-dir", dir, "service", "uninstall"}, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
 	}
-	if strings.Join(m.calls, ",") != "stop,delete" || strings.Join(e.calls, ",") != "path remove,firewall remove,shortcut remove" {
+	if strings.Join(m.calls, ",") != "stop,delete" || strings.Join(e.calls, ",") != "path remove,firewall remove,shortcut remove,apps entry remove" {
 		t.Fatalf("calls %q %q", m.calls, e.calls)
 	}
 	if !strings.Contains(out.String(), "kept the data folder "+dir) {
@@ -240,6 +257,9 @@ func TestServiceUninstall_KeepsDataFolder(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `rmdir /s /q "C:\Program Files\RigControl"`) {
 		t.Fatalf("no note about the program folder: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "removed RigControl from Windows Installed apps") {
+		t.Fatalf("no note about Installed apps: %q", out.String())
 	}
 
 	// --purge --yes deletes it (it is a RigControl data folder).
@@ -279,7 +299,7 @@ func TestServiceStatus(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
 		t.Fatalf("stdout %q: %v", out.String(), err)
 	}
-	want := map[string]any{"installed": true, "state": "running", "version": "0.9.1", "pipe_ok": true, "firewall_ok": true, "path_ok": true, "sas_ok": true}
+	want := map[string]any{"installed": true, "state": "running", "version": "0.9.1", "pipe_ok": true, "firewall_ok": true, "path_ok": true, "sas_ok": true, "apps_entry_ok": false}
 	for k, v := range want {
 		if st[k] != v {
 			t.Fatalf("status %v, want %v", st, want)
@@ -291,7 +311,7 @@ func TestServiceStatus(t *testing.T) {
 	if code := cli.Execute([]string{"--data-dir", dir, "service", "status"}, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
 	}
-	for _, s := range []string{"not installed", "rc service install"} {
+	for _, s := range []string{"not installed", "rc service install", "installed apps:"} {
 		if !strings.Contains(out.String(), s) {
 			t.Fatalf("output lacks %q:\n%s", s, out.String())
 		}
@@ -357,5 +377,54 @@ func TestServiceInstall_RelativeDataDir(t *testing.T) {
 	}
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.DataDir != filepath.Join(wd, "rcdata") {
 		t.Fatalf("data_dir %q, %v", doc.DataDir, err)
+	}
+}
+
+// RigControl Setup passes itself with the hidden --setup-exe: install copies it
+// into the program folder as rc-setup.exe.
+func TestServiceInstall_SetupExe(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true}
+	fakeServiceSystem(t, m, e)
+	setupExe := filepath.Join(t.TempDir(), "RigControl-Setup-1.0.0.exe")
+	if err := os.WriteFile(setupExe, []byte("setup"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--data-dir", t.TempDir(), "service", "install", "--setup-exe", setupExe}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	want := setupExe + ` -> C:\Program Files\RigControl\rc-setup.exe`
+	if !strings.Contains(strings.Join(e.copies, "|"), want) {
+		t.Fatalf("copies %q, want %q", e.copies, want)
+	}
+
+	// Hidden: not in the help.
+	out.Reset()
+	cli.Execute([]string{"service", "install", "--help"}, &out, &errb)
+	if strings.Contains(out.String(), "setup-exe") {
+		t.Fatalf("--setup-exe shown in help:\n%s", out.String())
+	}
+}
+
+// Started by RigControl Setup (hidden --from-setup), uninstall leaves the
+// program folder to the setup instead of printing the rmdir hint.
+func TestServiceUninstall_FromSetup(t *testing.T) {
+	m, e := &fakeSCM{exists: true, running: true}, &fakeSystem{elevated: true, pathOK: true}
+	fakeServiceSystem(t, m, e)
+	dir := t.TempDir()
+	var out, errb bytes.Buffer
+	if code := cli.Execute([]string{"--data-dir", dir, "service", "uninstall", "--from-setup"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if strings.Contains(out.String(), "rmdir") || strings.Contains(out.String(), "left the program folder") {
+		t.Fatalf("rmdir hint under --from-setup: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "kept the data folder "+dir) || !strings.Contains(out.String(), "Installed apps") {
+		t.Fatalf("out %q", out.String())
+	}
+	out.Reset()
+	cli.Execute([]string{"service", "uninstall", "--help"}, &out, &errb)
+	if strings.Contains(out.String(), "from-setup") {
+		t.Fatalf("--from-setup shown in help:\n%s", out.String())
 	}
 }

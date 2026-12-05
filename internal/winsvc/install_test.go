@@ -87,7 +87,34 @@ type fakeEnv struct {
 	// viewerCopyErr fails the copy of rc-viewer.exe; shortcutErr fails
 	// CreateShortcut.
 	viewerCopyErr, shortcutErr error
+	// setupCopyErr fails the copy of rc-setup.exe.
+	setupCopyErr error
+	// realCopy makes CopyFile really copy the file (into the temp install
+	// dir the tests use).
+	realCopy bool
+	// entry is the Installed-apps entry as last written; entryErr fails
+	// WriteUninstallEntry, removeEntryErr RemoveUninstallEntry.
+	entry                    *UninstallEntry
+	entryErr, removeEntryErr error
 }
+
+func (e *fakeEnv) WriteUninstallEntry(u UninstallEntry) error {
+	e.log.add("apps entry")
+	if e.entryErr != nil {
+		return e.entryErr
+	}
+	e.entry = &u
+	return nil
+}
+func (e *fakeEnv) RemoveUninstallEntry() error {
+	e.log.add("apps entry remove")
+	if e.removeEntryErr != nil {
+		return e.removeEntryErr
+	}
+	e.entry = nil
+	return nil
+}
+func (e *fakeEnv) UninstallEntryExists() bool { return e.entry != nil }
 
 func (e *fakeEnv) CreateShortcut(lnk, target string) error {
 	e.log.add("shortcut " + lnk + " -> " + target)
@@ -123,7 +150,20 @@ func (e *fakeEnv) CopyFile(src, dst string) error {
 	if filepath.Base(dst) == viewerExeName && e.viewerCopyErr != nil {
 		return e.viewerCopyErr
 	}
-	return e.copyErr
+	if filepath.Base(dst) == setupExeName && e.setupCopyErr != nil {
+		return e.setupCopyErr
+	}
+	if e.copyErr != nil || !e.realCopy {
+		return e.copyErr
+	}
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0o644)
 }
 func (e *fakeEnv) AddToSystemPath(dir string) error {
 	e.log.add("path add " + dir)
@@ -488,6 +528,7 @@ func TestUninstall_KeepsDataUnlessPurge(t *testing.T) {
 			"path remove " + installDir,
 			"firewall remove",
 			"shortcut remove " + shortcutLnk,
+			"apps entry remove",
 			"sas delete",
 		}
 		if purge {
@@ -512,7 +553,7 @@ func TestUninstall_NotInstalledStillCleansUp(t *testing.T) {
 	if _, err := Uninstall(m, e, cfg.DataDir, false); err != nil {
 		t.Fatal(err)
 	}
-	want := calls{"path remove " + installDir, "firewall remove", "shortcut remove " + shortcutLnk}
+	want := calls{"path remove " + installDir, "firewall remove", "shortcut remove " + shortcutLnk, "apps entry remove"}
 	if !slices.Equal(*log, want) {
 		t.Fatalf("calls = %q", *log)
 	}
@@ -917,7 +958,9 @@ func TestInstall_ShortcutFailureIsAWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "Start-menu shortcut") && strings.Contains(w, "no powershell") }) {
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+		return strings.Contains(w, "Start-menu shortcut") && strings.Contains(w, "no powershell")
+	}) {
 		t.Fatalf("warnings = %q", res.Warnings)
 	}
 }

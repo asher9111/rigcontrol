@@ -535,3 +535,63 @@ func (e *sysEnv) DeleteSASPolicy() error {
 	}
 	return nil
 }
+
+// uninstallKey is RigControl's entry in Installed apps (64-bit view: rc.exe
+// is a 64-bit program).
+const uninstallKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RigControl`
+
+func (e *sysEnv) WriteUninstallEntry(u UninstallEntry) error {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uninstallKey, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	dword := func(b bool) uint32 {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	for _, v := range []struct{ name, val string }{
+		{"DisplayName", u.DisplayName},
+		{"DisplayVersion", u.DisplayVersion},
+		{"Publisher", u.Publisher},
+		{"DisplayIcon", u.DisplayIcon},
+		{"InstallLocation", u.InstallLocation},
+		{"UninstallString", u.UninstallString},
+		{"QuietUninstallString", u.QuietUninstallString},
+	} {
+		if err := k.SetStringValue(v.name, v.val); err != nil {
+			return fmt.Errorf("%s: %w", v.name, err)
+		}
+	}
+	for _, v := range []struct {
+		name string
+		val  uint32
+	}{
+		{"NoModify", dword(u.NoModify)},
+		{"NoRepair", dword(u.NoRepair)},
+		{"EstimatedSize", u.EstimatedSizeKB},
+	} {
+		if err := k.SetDWordValue(v.name, v.val); err != nil {
+			return fmt.Errorf("%s: %w", v.name, err)
+		}
+	}
+	return nil
+}
+
+func (e *sysEnv) RemoveUninstallEntry() error {
+	if err := registry.DeleteKey(registry.LOCAL_MACHINE, uninstallKey); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (e *sysEnv) UninstallEntryExists() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	k.Close()
+	return true
+}
