@@ -3,6 +3,7 @@
 package setup
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -28,7 +29,7 @@ func TestHoldPath(t *testing.T) {
 	exe := filepath.Join(dir, "rc.exe")
 	copyTestFile(t, filepath.Join(sys32, "whoami.exe"), exe)
 
-	relDir, err := holdPath(dir, true)
+	relDir, err := holdPathWith(dir, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +97,7 @@ func TestHoldPath_ParentOfHeldFolder(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rel, err := holdPath(dir, true)
+	rel, err := holdPathWith(dir, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,5 +123,58 @@ func copyTestFile(t *testing.T, src, dst string) {
 	}
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A held work folder must be the folder it names, reached without a link,
+// and (in the setup) owned by Administrators and protected.
+func TestHoldPath_WorkFolderChecks(t *testing.T) {
+	me := mySID(t)
+	sddl := "O:" + me + "D:P(A;OICI;FA;;;" + me + ")"
+	check := myOnly(me)
+
+	// The real thing: our own protected folder is accepted.
+	root := t.TempDir()
+	dir, err := mkdirTempSD(root, "rigcontrol-setup-*", sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := holdPathWith(dir, true, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel()
+
+	// The folder itself swapped for a junction: refused.
+	target := t.TempDir()
+	link := filepath.Join(root, "rigcontrol-setup-link")
+	junction(t, target, link)
+	if _, err := holdPathWith(link, true, nil); !errors.Is(err, ErrWorkFolderChanged) {
+		t.Fatalf("junction: err = %v", err)
+	}
+
+	// A parent swapped for a junction: the folder is real, but its final
+	// path is elsewhere: refused.
+	elsewhere := t.TempDir()
+	if err := os.Mkdir(filepath.Join(elsewhere, "rigcontrol-setup-1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmpRoot := filepath.Join(t.TempDir(), "RigControl.tmp")
+	junction(t, elsewhere, tmpRoot)
+	if _, err := holdPathWith(filepath.Join(tmpRoot, "rigcontrol-setup-1"), true, nil); !errors.Is(err, ErrWorkFolderChanged) {
+		t.Fatalf("junction parent: err = %v", err)
+	}
+
+	// A folder the setup did not make (weak permissions): refused.
+	weak := filepath.Join(t.TempDir(), "rigcontrol-setup-2")
+	if err := os.Mkdir(weak, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holdPathWith(weak, true, check); !errors.Is(err, ErrWorkFolderChanged) {
+		t.Fatalf("weak folder: err = %v", err)
+	}
+	// The real check wants Administrators as owner.
+	if _, err := holdPathWith(dir, true, checkWorkFolder); !errors.Is(err, ErrWorkFolderChanged) {
+		t.Fatalf("not owned by Administrators: err = %v", err)
 	}
 }

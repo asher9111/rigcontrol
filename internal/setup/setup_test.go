@@ -722,3 +722,17 @@ func TestUninstallFromTemp_RefusedStillCleansUp(t *testing.T) {
 		}
 	}
 }
+
+// A work folder that is not the one the setup made stops it.
+func TestWorkFolderChanged(t *testing.T) {
+	for _, args := range [][]string{{"--quiet"}, {"--uninstall", "--quiet"}} {
+		f, s := newFake(t)
+		s.Hold = func(string, bool) (func(), error) { return nil, ErrWorkFolderChanged }
+		if code := Run(args, s); code != 1 || len(f.runs)+len(f.starts) != 0 {
+			t.Fatalf("%q: exit %d runs %q starts %q", args, code, f.runs, f.starts)
+		}
+		if !strings.Contains(f.out.String(), "RigControl Setup's work folder was changed by another program — stopped") {
+			t.Fatalf("%q: output %q", args, f.out.String())
+		}
+	}
+}

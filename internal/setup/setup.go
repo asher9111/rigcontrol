@@ -43,6 +43,10 @@ const (
 // ErrNoPayload: rc.exe or rc-viewer.exe is not embedded.
 var ErrNoPayload = errors.New("this setup was built without its payload — run build.ps1")
 
+// ErrWorkFolderChanged: a work folder the setup made is not the folder it
+// holds open (replaced, or reached through a link).
+var ErrWorkFolderChanged = errors.New("RigControl Setup's work folder was changed by another program — stopped")
+
 // ErrAlreadyRunning: another RigControl Setup holds the setup lock.
 var ErrAlreadyRunning = errors.New("RigControl Setup is already running")
 
@@ -274,6 +278,9 @@ func (h *holds) release() {
 
 func (h *holds) hold(path string, dir bool) error {
 	r, err := h.s.Hold(path, dir)
+	if errors.Is(err, ErrWorkFolderChanged) {
+		return ErrWorkFolderChanged
+	}
 	if err != nil {
 		return fmt.Errorf("could not lock %s against changes: %w", path, err)
 	}

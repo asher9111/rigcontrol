@@ -98,67 +98,72 @@ func TestTempRootPath(t *testing.T) {
 	}
 }
 
-// prepareTempRootWith in a temp dir, with this account in place of
-// Administrators (a non-elevated test cannot give a folder away).
-func TestPrepareTempRootWith(t *testing.T) {
+// myOnly accepts a descriptor that is protected and lets only sid in (the
+// test account standing in for Administrators).
+func myOnly(sid string) func(*windows.SECURITY_DESCRIPTOR) error {
+	return func(sd *windows.SECURITY_DESCRIPTOR) error {
+		ctl, _, _ := sd.Control()
+		if s := sd.String(); ctl&windows.SE_DACL_PROTECTED == 0 || strings.Count(s, "(A;") != 1 || !strings.Contains(s, sid) {
+			return errors.New("weak: " + s)
+		}
+		return nil
+	}
+}
+
+func mySID(t *testing.T) string {
+	t.Helper()
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		t.Fatal(err)
 	}
-	me := u.User.Sid.String()
+	return u.User.Sid.String()
+}
+
+// prepareTempRootWith in a temp dir, with this account in place of
+// Administrators (a non-elevated test cannot give a folder away).
+func TestPrepareTempRootWith(t *testing.T) {
+	me := mySID(t)
 	sddl := "O:" + me + "D:P(A;OICI;FA;;;" + me + ")"
-	verify := func(parent string) func(string) error {
-		return func(p string) error {
-			if p == parent {
-				t.Errorf("checked the parent %s", p)
-			}
-			sd := mustSD(t, p)
-			ctl, _, _ := sd.Control()
-			if s := sd.String(); ctl&windows.SE_DACL_PROTECTED == 0 || strings.Count(s, "(A;") != 1 || !strings.Contains(s, me) {
-				return errors.New("weak: " + s)
-			}
-			return nil
-		}
-	}
+	check := myOnly(me)
 
 	// Missing: created protected.
-	parent := t.TempDir()
-	root := filepath.Join(parent, "RigControl.tmp")
-	if w, err := prepareTempRootWith(root, sddl, verify(parent)); err != nil || len(w) != 0 {
+	root := filepath.Join(t.TempDir(), "RigControl.tmp")
+	if w, err := prepareTempRootWith(root, sddl, check); err != nil || len(w) != 0 {
 		t.Fatal(w, err)
 	}
-	if err := verify(parent)(root); err != nil {
+	if err := check(mustSD(t, root)); err != nil {
 		t.Fatal(err)
 	}
 
 	// Existing with inherited (weak) permissions: reset.
-	parent = t.TempDir()
-	root = filepath.Join(parent, "RigControl.tmp")
+	root = filepath.Join(t.TempDir(), "RigControl.tmp")
 	if err := os.Mkdir(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if verify(parent)(root) == nil {
+	if check(mustSD(t, root)) == nil {
 		t.Fatal("test folder unexpectedly protected")
 	}
-	if w, err := prepareTempRootWith(root, sddl, verify(parent)); err != nil || len(w) != 0 {
+	if w, err := prepareTempRootWith(root, sddl, check); err != nil || len(w) != 0 {
 		t.Fatal(w, err)
+	}
+	if err := check(mustSD(t, root)); err != nil {
+		t.Fatal(err)
 	}
 
 	// Still not protected after the reset: a warning, and the setup goes on.
-	parent = t.TempDir()
-	root = filepath.Join(parent, "RigControl.tmp")
-	never := func(string) error { return errors.New(`owned by PC\me`) }
+	root = filepath.Join(t.TempDir(), "RigControl.tmp")
+	never := func(*windows.SECURITY_DESCRIPTOR) error { return errors.New(`owned by PC\me`) }
 	if w, err := prepareTempRootWith(root, sddl, never); err != nil || len(w) != 1 || !strings.Contains(w[0], "not protected even after resetting") {
 		t.Fatalf("warnings %q, err %v", w, err)
 	}
 
-	// A link is refused, its target untouched.
-	parent = t.TempDir()
-	root = filepath.Join(parent, "RigControl.tmp")
+	// A junction is refused and nothing is reset through it: its target
+	// (weak, so a reset would change it) is untouched.
+	root = filepath.Join(t.TempDir(), "RigControl.tmp")
 	target := t.TempDir()
 	junction(t, target, root)
 	before := mustSD(t, target).String()
-	if _, err := prepareTempRootWith(root, sddl, verify(parent)); err == nil || !strings.Contains(err.Error(), "link") {
+	if _, err := prepareTempRootWith(root, sddl, check); err == nil || !strings.Contains(err.Error(), "link") {
 		t.Fatalf("err = %v", err)
 	}
 	if after := mustSD(t, target).String(); after != before {
