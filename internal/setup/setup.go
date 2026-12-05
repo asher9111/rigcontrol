@@ -71,9 +71,15 @@ type System struct {
 	// TempRoot is the admin-only folder the setup makes its temp folders in
 	// (<Program Files>\RigControl.tmp); PrepareTempRoot creates or checks it.
 	TempRoot string
-	// PrepareTempRoot makes sure root exists and only SYSTEM and
-	// Administrators can change it or its parent's entries.
-	PrepareTempRoot func(root string) error
+	// PrepareTempRoot makes sure root exists and, if it can, that only
+	// SYSTEM and Administrators can change it; what it could not fix comes
+	// back as warnings.
+	PrepareTempRoot func(root string) (warnings []string, err error)
+	// Hold opens path (a folder if dir) so that nobody can rename, delete
+	// or (a file) change it until release; it can still be read and run.
+	Hold func(path string, dir bool) (release func(), err error)
+	// ProgramFilesWarning is a warning when Program Files is not protected.
+	ProgramFilesWarning func() string
 	// MkdirTemp makes a new folder in root, readable and writable by
 	// SYSTEM and Administrators only.
 	MkdirTemp func(root, pattern string) (string, error)
@@ -179,8 +185,8 @@ func errorf(s *System, format string, a ...any) {
 // the copy so the install keeps it as the uninstaller.
 func install(o options, s *System) int {
 	header(s, "Installing RigControl (an update keeps this PC's keys and group membership).")
-	if err := s.PrepareTempRoot(s.TempRoot); err != nil {
-		errorf(s, "%v", err)
+	// (rc service install reports an unprotected Program Files itself.)
+	if !readyTempRoot(s) {
 		return 1
 	}
 	dir, err := s.MkdirTemp(s.TempRoot, installTempPrefix+"*")
@@ -189,11 +195,21 @@ func install(o options, s *System) int {
 		return 1
 	}
 	defer removeTemp(s, dir)
+	h := &holds{s: s}
+	defer h.release() // before removeTemp
+	if err := h.hold(dir, true); err != nil {
+		errorf(s, "%v", err)
+		return 1
+	}
 	// First, before anything else can swap the file this program was
 	// started from: the copy is what install keeps as rc-setup.exe.
 	setupCopy := filepath.Join(dir, setupExe)
 	if err := s.CopyFile(s.Self, setupCopy); err != nil {
 		errorf(s, "could not copy the setup to %s: %v", dir, err)
+		return 1
+	}
+	if err := h.hold(setupCopy, false); err != nil {
+		errorf(s, "%v", err)
 		return 1
 	}
 	release, err := s.Lock()
@@ -207,13 +223,14 @@ func install(o options, s *System) int {
 			installed, s.Version, s.Version)
 		return 1
 	}
-	if err := extract(s.Payload, dir); err != nil {
+	if err := extract(s.Payload, dir, h.hold); err != nil {
 		errorf(s, "%v", err)
 		return 1
 	}
 	args := append([]string{"service", "install"}, o.pass...)
 	args = append(args, "--setup-exe", setupCopy)
 	code, err := s.Run(filepath.Join(dir, rcExe), args)
+	h.release()
 	if err != nil {
 		errorf(s, "could not run rc.exe: %v", err)
 		return 1
@@ -224,6 +241,44 @@ func install(o options, s *System) int {
 	}
 	fmt.Fprintf(s.Stdout, "\nTo update RigControl later, run a newer setup; to remove it, use Windows Settings > Apps > Installed apps.\n")
 	return 0
+}
+
+// readyTempRoot runs s.PrepareTempRoot, printing its warnings; false
+// (after printing the error) if the setup cannot go on.
+func readyTempRoot(s *System) bool {
+	warnings, err := s.PrepareTempRoot(s.TempRoot)
+	for _, w := range warnings {
+		fmt.Fprintf(s.Stderr, "warning: %s\n", w)
+	}
+	if err != nil {
+		errorf(s, "%v", err)
+		return false
+	}
+	return true
+}
+
+// holds are the open handles that keep the setup's folder and exes in
+// place until the program in it has started (see System.Hold).
+type holds struct {
+	s   *System
+	rel []func()
+}
+
+// release closes the handles (newest first); it may be called again.
+func (h *holds) release() {
+	for i := len(h.rel) - 1; i >= 0; i-- {
+		h.rel[i]()
+	}
+	h.rel = nil
+}
+
+func (h *holds) hold(path string, dir bool) error {
+	r, err := h.s.Hold(path, dir)
+	if err != nil {
+		return fmt.Errorf("could not lock %s against changes: %w", path, err)
+	}
+	h.rel = append(h.rel, r)
+	return nil
 }
 
 // removeTemp deletes the temp folder dir; what cannot be deleted now (an
@@ -287,8 +342,9 @@ func parseVersion(v string) (n [3]int, pre string, ok bool) {
 	return n, pre, true
 }
 
-// extract writes the embedded rc.exe and rc-viewer.exe into dir.
-func extract(payload fs.FS, dir string) error {
+// extract writes the embedded rc.exe and rc-viewer.exe into dir, calling
+// hold on each right after it is written.
+func extract(payload fs.FS, dir string, hold func(path string, dir bool) error) error {
 	for _, name := range []string{rcExe, viewerExe} {
 		b, err := fs.ReadFile(payload, name)
 		if errors.Is(err, fs.ErrNotExist) || (err == nil && len(b) == 0) {
@@ -297,8 +353,12 @@ func extract(payload fs.FS, dir string) error {
 		if err != nil {
 			return fmt.Errorf("read %s from the setup: %w", name, err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0o755); err != nil {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, b, 0o755); err != nil {
 			return fmt.Errorf("extract %s: %w", name, err)
+		}
+		if err := hold(p, false); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -313,21 +373,27 @@ func relaunchForUninstall(o options, s *System) int {
 		errorf(s, "could not start the uninstall: %v", err)
 		return 1
 	}
-	if err := s.PrepareTempRoot(s.TempRoot); err != nil {
-		return fail(err)
+	if !readyTempRoot(s) {
+		return 1
 	}
 	dir, err := s.MkdirTemp(s.TempRoot, uninstallTempPrefix+"*")
 	if err != nil {
 		return fail(err)
 	}
+	h := &holds{s: s}
 	cp := filepath.Join(dir, setupExe)
-	if err = s.CopyFile(s.Self, cp); err == nil {
-		args := append([]string{"--uninstall-from-temp", s.InstallDir}, o.pass...)
-		if o.quiet {
-			args = append(args, "--quiet")
+	if err = h.hold(dir, true); err == nil {
+		if err = s.CopyFile(s.Self, cp); err == nil {
+			if err = h.hold(cp, false); err == nil {
+				args := append([]string{"--uninstall-from-temp", s.InstallDir}, o.pass...)
+				if o.quiet {
+					args = append(args, "--quiet")
+				}
+				err = s.Start(cp, args)
+			}
 		}
-		err = s.Start(cp, args)
 	}
+	h.release() // the copy has started (or failed)
 	if err != nil {
 		code := fail(err)
 		removeTemp(s, dir)
@@ -344,6 +410,9 @@ func uninstallFromTemp(o options, s *System) int {
 	header(s, "Removing RigControl.")
 	// This copy goes at the next restart, whatever happens below.
 	defer cleanUpSelf(s)
+	if w := s.ProgramFilesWarning(); w != "" {
+		fmt.Fprintf(s.Stderr, "warning: %s\n", w)
+	}
 	// Only ever the program folder, and not through a link.
 	if !strings.EqualFold(filepath.Clean(dir), filepath.Clean(s.InstallDir)) {
 		errorf(s, "%s is not RigControl's program folder %s; nothing was removed", dir, s.InstallDir)

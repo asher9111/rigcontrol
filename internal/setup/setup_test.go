@@ -17,24 +17,27 @@ import (
 // fake records what the setup asked the system to do. Nothing here runs a
 // program, elevates or touches Program Files: the install dir is a temp dir.
 type fake struct {
-	runs       [][]string // exe, then args
-	starts     [][]string
-	code       int   // exit code of every run
-	runErr     error // error of every run
-	onRun      func(exe string, args []string)
-	temps      []string       // dirs MkdirTemp made
-	roots      []string       // the root each was made in
-	reboot     []string       // DeleteAtReboot paths, in order
-	busy       bool           // another setup holds the lock
-	locks      int            // Lock calls that succeeded, minus releases
-	locked     bool           // the lock was held during a Run
-	version    string         // InstalledVersion
-	prepared   []string       // PrepareTempRoot calls
-	prepareErr error          // PrepareTempRoot's result
-	fail       map[string]int // file name -> failures left (-1: always)
-	sleeps     int
-	out        bytes.Buffer
-	stdinRd    bool // stdin was read
+	runs        [][]string // exe, then args
+	starts      [][]string
+	code        int   // exit code of every run
+	runErr      error // error of every run
+	onRun       func(exe string, args []string)
+	temps       []string       // dirs MkdirTemp made
+	roots       []string       // the root each was made in
+	reboot      []string       // DeleteAtReboot paths, in order
+	busy        bool           // another setup holds the lock
+	locks       int            // Lock calls that succeeded, minus releases
+	locked      bool           // the lock was held during a Run
+	version     string         // InstalledVersion
+	prepared    []string       // PrepareTempRoot calls
+	prepareErr  error          // PrepareTempRoot's result
+	prepareWarn []string       // PrepareTempRoot's warnings
+	pfWarning   string         // ProgramFilesWarning
+	events      []string       // "hold <base>", "release <base>", "run", "start", "removeall"
+	fail        map[string]int // file name -> failures left (-1: always)
+	sleeps      int
+	out         bytes.Buffer
+	stdinRd     bool // stdin was read
 }
 
 type stdin struct {
@@ -63,10 +66,19 @@ func newFake(t *testing.T) (*fake, *System) {
 		InstallDir: filepath.Join(t.TempDir(), "RigControl"),
 		DataDir:    `C:\ProgramData\RigControl`,
 		TempRoot:   base,
-		PrepareTempRoot: func(root string) error {
+		PrepareTempRoot: func(root string) ([]string, error) {
 			f.prepared = append(f.prepared, root)
-			return f.prepareErr
+			return f.prepareWarn, f.prepareErr
 		},
+		Hold: func(p string, dir bool) (func(), error) {
+			n := filepath.Base(p)
+			if dir {
+				n = "dir"
+			}
+			f.events = append(f.events, "hold "+n)
+			return func() { f.events = append(f.events, "release "+n) }, nil
+		},
+		ProgramFilesWarning: func() string { return f.pfWarning },
 		MkdirTemp: func(root, pattern string) (string, error) {
 			d, err := os.MkdirTemp(root, pattern)
 			f.temps = append(f.temps, d)
@@ -76,6 +88,7 @@ func newFake(t *testing.T) (*fake, *System) {
 		Run: func(exe string, args []string) (int, error) {
 			f.runs = append(f.runs, append([]string{exe}, args...))
 			f.locked = f.locks > 0
+			f.events = append(f.events, "run")
 			if f.onRun != nil {
 				f.onRun(exe, args)
 			}
@@ -83,6 +96,7 @@ func newFake(t *testing.T) (*fake, *System) {
 		},
 		Start: func(exe string, args []string) error {
 			f.starts = append(f.starts, append([]string{exe}, args...))
+			f.events = append(f.events, "start")
 			return nil
 		},
 		CopyFile: CopyFile,
@@ -93,7 +107,10 @@ func newFake(t *testing.T) (*fake, *System) {
 			}
 			return os.Remove(p)
 		},
-		RemoveAll: os.RemoveAll,
+		RemoveAll: func(d string) error {
+			f.events = append(f.events, "removeall")
+			return os.RemoveAll(d)
+		},
 		DeleteAtReboot: func(p string) error {
 			f.reboot = append(f.reboot, p)
 			return nil
@@ -579,21 +596,84 @@ func TestUninstallFromTemp_LockedFileNamed(t *testing.T) {
 	}
 }
 
-// The protected temp root is prepared before any temp folder is made in it.
+// The protected temp root is prepared before any temp folder is made in it;
+// what it could not fix is a warning, a hard failure (e.g. a link) stops.
 func TestPrepareTempRoot(t *testing.T) {
 	for _, args := range [][]string{{"--quiet"}, {"--uninstall", "--quiet"}} {
 		f, s := newFake(t)
+		f.prepareWarn = []string{`C:\Program Files\RigControl.tmp is not protected even after resetting its permissions`}
 		if code := Run(args, s); code != 0 || !slices.Equal(f.prepared, []string{s.TempRoot}) {
 			t.Fatalf("%q: exit %d prepared %q", args, code, f.prepared)
 		}
+		if !strings.Contains(f.out.String(), `warning: C:\Program Files\RigControl.tmp is not protected`) {
+			t.Fatalf("%q: output %q", args, f.out.String())
+		}
 		f, s = newFake(t)
-		f.prepareErr = errors.New(`C:\Program Files is not protected: it is owned by PC\me`)
+		f.prepareErr = errors.New(`C:\Program Files\RigControl.tmp is a link or not a folder`)
 		if code := Run(args, s); code != 1 || len(f.temps)+len(f.runs)+len(f.starts) != 0 {
 			t.Fatalf("%q: exit %d temps %q runs %q starts %q", args, code, f.temps, f.runs, f.starts)
 		}
-		if !strings.Contains(f.out.String(), "is not protected") {
+		if !strings.Contains(f.out.String(), "is a link") {
 			t.Fatalf("%q: output %q", args, f.out.String())
 		}
+	}
+}
+
+// The folder and every exe in it are held from right after they are written
+// until rc.exe has run, and released before the folder is deleted.
+func TestInstall_HoldsUntilRun(t *testing.T) {
+	f, s := newFake(t)
+	if code := Run([]string{"--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	want := []string{
+		"hold dir", "hold rc-setup.exe", "hold rc.exe", "hold rc-viewer.exe", "run",
+		"release rc-viewer.exe", "release rc.exe", "release rc-setup.exe", "release dir", "removeall",
+	}
+	if !slices.Equal(f.events, want) {
+		t.Fatalf("events\n got %q\nwant %q", f.events, want)
+	}
+}
+
+// The uninstall copy and its folder are held until the copy has started.
+func TestUninstall_HoldsUntilStart(t *testing.T) {
+	f, s := newFake(t)
+	if code := Run([]string{"--uninstall", "--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	want := []string{"hold dir", "hold rc-setup.exe", "start", "release rc-setup.exe", "release dir"}
+	if !slices.Equal(f.events, want) {
+		t.Fatalf("events\n got %q\nwant %q", f.events, want)
+	}
+}
+
+// A file that cannot be held stops the install before anything runs.
+func TestInstall_HoldFailureStops(t *testing.T) {
+	f, s := newFake(t)
+	s.Hold = func(p string, dir bool) (func(), error) {
+		if filepath.Base(p) == "rc.exe" {
+			return nil, errors.New("sharing violation")
+		}
+		return func() {}, nil
+	}
+	if code := Run([]string{"--quiet"}, s); code != 1 || len(f.runs) != 0 {
+		t.Fatalf("exit %d runs %q", code, f.runs)
+	}
+	if !strings.Contains(f.out.String(), "could not lock") || exists(f.temps[0]) {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+// An unprotected Program Files is a warning in the uninstall, never a refusal.
+func TestUninstallFromTemp_ProgramFilesWarning(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe")
+	f.pfWarning = `C:\Program Files on this PC is owned by PC\me, not by Windows (TrustedInstaller).`
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 0 || len(f.runs) != 1 {
+		t.Fatalf("exit %d runs %q", code, f.runs)
+	}
+	if !strings.Contains(f.out.String(), "warning: "+f.pfWarning) {
+		t.Fatalf("output %q", f.out.String())
 	}
 }
 

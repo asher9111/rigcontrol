@@ -11,7 +11,9 @@ import (
 
 func tempRootPath() string { return os.TempDir() }
 
-func prepareTempRoot(string) error { return nil }
+func prepareTempRoot(string) ([]string, error) { return nil, nil }
+
+func holdPath(string, bool) (func(), error) { return func() {}, nil }
 
 func mkdirTempAdminOnly(root, pattern string) (string, error) { return os.MkdirTemp(root, pattern) }
 

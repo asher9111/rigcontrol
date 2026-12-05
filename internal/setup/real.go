@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"time"
 
+	"rigcontrol/internal/acl"
 	"rigcontrol/internal/config"
 )
 
@@ -18,26 +19,28 @@ func NewSystem(payload fs.FS, version string) *System {
 		self = os.Args[0]
 	}
 	return &System{
-		Version:          version,
-		Payload:          payload,
-		Self:             self,
-		InstallDir:       InstallDir,
-		DataDir:          config.BuiltinDataDir(),
-		TempRoot:         tempRootPath(),
-		PrepareTempRoot:  prepareTempRoot,
-		MkdirTemp:        mkdirTempAdminOnly,
-		Run:              runAttached,
-		Start:            startAttached,
-		CopyFile:         CopyFile,
-		Remove:           os.Remove,
-		RemoveAll:        os.RemoveAll,
-		Sleep:            time.Sleep,
-		DeleteAtReboot:   moveFileDelayed,
-		Lock:             lockSetup,
-		InstalledVersion: installedVersion,
-		Stdin:            os.Stdin,
-		Stdout:           os.Stdout,
-		Stderr:           os.Stderr,
+		Version:             version,
+		Payload:             payload,
+		Self:                self,
+		InstallDir:          InstallDir,
+		DataDir:             config.BuiltinDataDir(),
+		TempRoot:            tempRootPath(),
+		PrepareTempRoot:     prepareTempRoot,
+		Hold:                holdPath,
+		ProgramFilesWarning: acl.ProgramFilesWarning,
+		MkdirTemp:           mkdirTempAdminOnly,
+		Run:                 runAttached,
+		Start:               startAttached,
+		CopyFile:            CopyFile,
+		Remove:              os.Remove,
+		RemoveAll:           os.RemoveAll,
+		Sleep:               time.Sleep,
+		DeleteAtReboot:      moveFileDelayed,
+		Lock:                lockSetup,
+		InstalledVersion:    installedVersion,
+		Stdin:               os.Stdin,
+		Stdout:              os.Stdout,
+		Stderr:              os.Stderr,
 	}
 }
 

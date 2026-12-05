@@ -442,12 +442,18 @@ keeps the full code.
   settings. Who may use the control pipe is set separately (`allowed_sids`):
   SYSTEM, Administrators and the account that ran the setup (or
   `rc service install`), i.e. the account that approved the administrator prompt.
-- RigControl Setup runs elevated, so it unpacks into its own folder
-  `C:\Program Files\RigControl.tmp`, which only SYSTEM and Administrators can
-  change, and not into `%TEMP%`. It checks that `C:\Program Files` itself is
-  protected (owned by TrustedInstaller, SYSTEM or Administrators, and nobody
-  else may delete, rename or add entries in it); if not, it refuses to run and
-  names the problem. To restore the standard owner, in an administrator console:
+- RigControl Setup runs elevated, so nothing it runs may be swapped by another
+  program. It unpacks into a new folder inside `C:\Program Files\RigControl.tmp`
+  (not `%TEMP%`) and keeps that folder and every program in it open, so that
+  they cannot be renamed, deleted or changed, until the program it starts from
+  there is running. Folder permissions are a second layer: RigControl.tmp is
+  made so that only SYSTEM and Administrators can change it. The setup, `rc
+  service install` and `rc service status` (the `program files:` line) also
+  check that `C:\Program Files` itself is protected (owned by TrustedInstaller,
+  SYSTEM or Administrators, and nobody else may delete, rename or add entries
+  in it). If it is not, they warn and carry on: programs running as that
+  account could change RigControl's files there too. To restore the standard
+  owner, in an administrator console:
   `icacls "C:\Program Files" /setowner "NT SERVICE\TrustedInstaller"`.
 
 ## Known limitations right now
