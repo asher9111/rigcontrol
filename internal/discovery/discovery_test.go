@@ -44,6 +44,24 @@ func (n node) beacon(now time.Time) Beacon {
 
 func (n node) self() Packet { return Sign(n.beacon(time.Now()), n.id.Key) }
 
+func decoded(t *testing.T, p Packet) Beacon {
+	t.Helper()
+	b, err := p.Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// tamper changes the beacon in p without re-signing it.
+func tamper(t *testing.T, p Packet, f func(*Beacon)) Packet {
+	t.Helper()
+	b := decoded(t, p)
+	f(&b)
+	raw, _ := json.Marshal(b)
+	return Packet{Beacon: raw, Sig: p.Sig}
+}
+
 func TestVerify_Member(t *testing.T) {
 	ca, _ := identity.NewCA("g")
 	n := newNode(t, ca, "rig")
@@ -78,7 +96,7 @@ func TestVerify_Revoked(t *testing.T) {
 	n := newNode(t, ca, "rig")
 	now := time.Now()
 	p := Sign(n.beacon(now), n.id.Key)
-	_, err := Verify(p, ca.Cert, map[string]bool{p.Beacon.Fingerprint: true}, now)
+	_, err := Verify(p, ca.Cert, map[string]bool{decoded(t, p).Fingerprint: true}, now)
 	if !errors.Is(err, ErrNotMember) {
 		t.Fatalf("got %v", err)
 	}
@@ -89,7 +107,7 @@ func TestVerify_Tampered(t *testing.T) {
 	n := newNode(t, ca, "rig")
 	now := time.Now()
 	p := Sign(n.beacon(now), n.id.Key)
-	p.Beacon.Port = 9999
+	p = tamper(t, p, func(b *Beacon) { b.Port = 9999 })
 	if _, err := Verify(p, ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
 		t.Fatalf("port tamper: %v", err)
 	}
@@ -194,7 +212,7 @@ func TestRun_SurvivesOversizedAndGarbage(t *testing.T) {
 		t.Fatal(err)
 	}
 	var p Packet
-	if json.Unmarshal(buf[:n], &p) != nil || p.Beacon.Kind != KindAnnounce {
+	if json.Unmarshal(buf[:n], &p) != nil || decoded(t, p).Kind != KindAnnounce {
 		t.Fatalf("bad announce %s", buf[:n])
 	}
 	c, _ := net.Dial("udp4", "127.0.0.1:"+strconv.Itoa(pb))
@@ -309,12 +327,10 @@ func TestVerify_GroupRoundTrip(t *testing.T) {
 	if err != nil || got.Group != b.Group || !got.CA {
 		t.Fatalf("got %+v %v", got, err)
 	}
-	rt.Beacon.Group = "00"
-	if _, err := Verify(rt, ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
+	if _, err := Verify(tamper(t, rt, func(x *Beacon) { x.Group = "00" }), ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
 		t.Fatalf("group tamper: %v", err)
 	}
-	rt.Beacon.Group, rt.Beacon.CA = b.Group, false
-	if _, err := Verify(rt, ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
+	if _, err := Verify(tamper(t, rt, func(x *Beacon) { x.CA = false }), ca.Cert, nil, now); !errors.Is(err, ErrBadSig) {
 		t.Fatalf("CA tamper: %v", err)
 	}
 }
@@ -361,5 +377,102 @@ func TestVerify_NoGroupOfOwn(t *testing.T) {
 	b, err := Verify(Sign(n.beacon(now), n.id.Key), nil, nil, now)
 	if !errors.Is(err, ErrNotMember) || b.Name != "rig" {
 		t.Fatalf("got %+v %v", b, err)
+	}
+}
+
+// Verification is over the bytes received: a beacon from a newer node with a
+// field this one does not know still verifies.
+func TestVerify_UnknownFieldTolerated(t *testing.T) {
+	ca, _ := identity.NewCA("g")
+	n := newNode(t, ca, "rig")
+	now := time.Now().UTC()
+	b := n.beacon(now)
+	m := map[string]any{}
+	raw, _ := json.Marshal(b)
+	_ = json.Unmarshal(raw, &m)
+	m["Future"] = "x"
+	raw, _ = json.Marshal(m)
+	p := Packet{Beacon: raw, Sig: ed25519.Sign(n.id.Key, raw)}
+	data, _ := json.Marshal(p)
+	var rt Packet
+	if err := json.Unmarshal(data, &rt); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Verify(rt, ca.Cert, nil, now); err != nil || got.Name != "rig" {
+		t.Fatalf("got %+v %v", got, err)
+	}
+}
+
+// Group goes only into replies to queries that want it; CA only to queriers
+// in no group or in the replier's group. A legacy query (no Want) gets the
+// old field set.
+func TestRun_GroupOnlyInWantedReplies(t *testing.T) {
+	ca, _ := identity.NewCA("g")
+	b := newNode(t, ca, "beta")
+	member := newNode(t, ca, "alpha")
+	out := newNode(t, nil, "stranger")
+	ca2, _ := identity.NewCA("other")
+	other := newNode(t, ca2, "elsewhere")
+	pb := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go Run(ctx, Options{ListenAddr: "127.0.0.1", Port: pb, Interval: time.Hour, Targets: []string{"127.0.0.1:1"},
+		Self: b.self, Key: b.id.Key, CACert: ca.Cert, Extra: func() (string, bool) { return "G", true }})
+	time.Sleep(200 * time.Millisecond)
+
+	ask := func(n node, legacy bool) Beacon {
+		t.Helper()
+		c, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		o := Options{Self: n.self, Key: n.id.Key}
+		q := o.queryPacket("n1")
+		if legacy {
+			q.Want = ""
+		}
+		data, _ := json.Marshal(q)
+		to, _ := net.ResolveUDPAddr("udp4", "127.0.0.1:"+strconv.Itoa(pb))
+		c.WriteTo(data, to)
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		k, _, err := c.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p Packet
+		if err := json.Unmarshal(buf[:k], &p); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Verify(p, ca.Cert, nil, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, err := (Options{Self: b.self, Key: b.id.Key, CACert: ca.Cert, Extra: func() (string, bool) { return "G", true }}).Answer(q); err != nil {
+			t.Fatal(err)
+		} else if ab, _ := a.Decode(); ab.Group != got.Group || ab.CA != got.CA {
+			t.Fatalf("Answer %+v differs from Run's reply %+v", ab, got)
+		}
+		if legacy {
+			var m map[string]any
+			_ = json.Unmarshal(p.Beacon, &m)
+			if _, ok := m["Group"]; ok {
+				t.Fatalf("legacy reply carries Group: %s", p.Beacon)
+			}
+		}
+		return got
+	}
+	if got := ask(member, false); got.Group != "G" || !got.CA {
+		t.Fatalf("member querier got %+v", got)
+	}
+	if got := ask(other, false); got.Group != "G" || got.CA {
+		t.Fatalf("querier in another group got %+v", got)
+	}
+	if got := ask(out, false); got.Group != "G" || !got.CA {
+		t.Fatalf("querier in no group got %+v", got)
+	}
+	if got := ask(member, true); got.Group != "" || got.CA {
+		t.Fatalf("legacy querier got %+v", got)
 	}
 }

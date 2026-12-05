@@ -19,7 +19,12 @@ func newTestRequests() (*Requests, *clock) {
 
 func add(t *testing.T, rs *Requests, name, fp string) (Request, <-chan Decision) {
 	t.Helper()
-	r, ch, err := rs.Add(Request{Name: name, Fingerprint: fp, IP: "192.168.0.23", Code: "123 456"})
+	return addFrom(t, rs, name, fp, "192.168.0."+fp)
+}
+
+func addFrom(t *testing.T, rs *Requests, name, fp, ip string) (Request, <-chan Decision) {
+	t.Helper()
+	r, ch, err := rs.Add(Request{Name: name, Fingerprint: fp, IP: ip, Code: "123 456"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +58,7 @@ func TestRequests_AddListDecide(t *testing.T) {
 		t.Fatalf("request = %+v", r)
 	}
 	got := rs.List()
-	if len(got) != 1 || got[0].ID != r.ID || got[0].Code != "123 456" || got[0].IP != "192.168.0.23" {
+	if len(got) != 1 || got[0].ID != r.ID || got[0].Code != "123 456" || got[0].IP != "192.168.0.fp1" || got[0].State != StateWaiting {
 		t.Fatalf("list = %+v", got)
 	}
 	for _, key := range []string{r.ID, "LAPTOP", "fp1"} {
@@ -61,17 +66,31 @@ func TestRequests_AddListDecide(t *testing.T) {
 			t.Fatalf("find %q = %+v %v", key, f, err)
 		}
 	}
-	if err := rs.Decide(r.ID, Decision{Outcome: Denied}); err != nil {
+	// Approve keeps the request pending (approved) until its stream ends it.
+	if err := rs.Approve(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if o := outcomeOf(t, ch); o != Allowed {
+		t.Fatalf("outcome %q", o)
+	}
+	if l := rs.List(); len(l) != 1 || l[0].State != StateApproved {
+		t.Fatalf("after approve: %+v", l)
+	}
+	if err := rs.Approve(r.ID); !errors.Is(err, ErrNotWaiting) {
+		t.Fatalf("second approve: %v", err)
+	}
+	// The owner may still deny it before the joiner confirms.
+	if err := rs.Deny(r.ID); err != nil {
 		t.Fatal(err)
 	}
 	if o := outcomeOf(t, ch); o != Denied {
 		t.Fatalf("outcome %q", o)
 	}
 	if len(rs.List()) != 0 {
-		t.Fatal("decided request still listed")
+		t.Fatal("denied request still listed")
 	}
-	if err := rs.Decide(r.ID, Decision{Outcome: Allowed}); !errors.Is(err, ErrUnknownRequest) {
-		t.Fatalf("second decision: %v", err)
+	if err := rs.Approve(r.ID); !errors.Is(err, ErrUnknownRequest) {
+		t.Fatalf("approve after deny: %v", err)
 	}
 	if _, err := rs.Find("laptop"); !errors.Is(err, ErrUnknownRequest) {
 		t.Fatalf("find after decision: %v", err)
@@ -126,9 +145,39 @@ func TestRequests_CapOfFive(t *testing.T) {
 	if len(rs.List()) != MaxRequests {
 		t.Fatal("cap exceeded")
 	}
+	if err := rs.Room("z", "192.168.0.99"); !errors.Is(err, ErrTooManyRequests) {
+		t.Fatalf("room at the cap: %v", err)
+	}
 	// Two requests with one name: the name is ambiguous, ids still work.
 	if _, err := rs.Find("pc"); !errors.Is(err, ErrAmbiguousRequest) {
 		t.Fatalf("find by shared name: %v", err)
+	}
+}
+
+func TestRequests_CapPerAddress(t *testing.T) {
+	rs, _ := newTestRequests()
+	for i := 0; i < MaxRequestsPerIP; i++ {
+		addFrom(t, rs, "pc", string(rune('a'+i)), "192.168.0.5")
+	}
+	if _, _, err := rs.Add(Request{Name: "pc", Fingerprint: "z", IP: "192.168.0.5"}); !errors.Is(err, ErrTooManyFromIP) {
+		t.Fatalf("third from one address: %v", err)
+	}
+	addFrom(t, rs, "pc", "z", "192.168.0.6")
+	addFrom(t, rs, "pc", "a", "192.168.0.5") // replacing its own
+}
+
+// The approved state survives an expiry check until the time is up.
+func TestRequests_ApprovedExpires(t *testing.T) {
+	rs, c := newTestRequests()
+	r, ch := add(t, rs, "laptop", "fp1")
+	if err := rs.Approve(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	outcomeOf(t, ch)
+	c.t = c.t.Add(RequestTTL)
+	rs.Sweep()
+	if o := outcomeOf(t, ch); o != Expired {
+		t.Fatalf("outcome %q", o)
 	}
 }
 
@@ -140,7 +189,7 @@ func TestRequests_RemoveOnlyWhilePending(t *testing.T) {
 	}
 	noDecision(t, ch)
 	r, _ = add(t, rs, "laptop", "fp1")
-	if err := rs.Decide(r.ID, Decision{Outcome: Denied}); err != nil {
+	if err := rs.Deny(r.ID); err != nil {
 		t.Fatal(err)
 	}
 	if rs.Remove(r.ID) {
@@ -217,30 +266,75 @@ func TestChannelCode_SameOnBothEndsDiffersPerConnection(t *testing.T) {
 	}
 	jfp, hfp := identity.Fingerprint(joiner.Key.Public().(ed25519.PublicKey)), identity.Fingerprint(host.Key.Public().(ed25519.PublicKey))
 	format := regexp.MustCompile(`^\d{3} \d{3}$`)
+	nj, nh := NewNonce(), NewNonce()
 
 	cs, ss := tlsPair(t, joiner, host)
-	jc, err := ChannelCode(cs, jfp, hfp)
+	jc, err := ChannelCode(cs, jfp, hfp, nj, nh)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hc, err := ChannelCode(ss, jfp, hfp)
+	hc, err := ChannelCode(ss, jfp, hfp, nj, nh)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if jc != hc || !format.MatchString(jc) {
 		t.Fatalf("joiner %q host %q", jc, hc)
 	}
-	// Other fingerprints bound in give another code on the same connection.
-	if other, _ := ChannelCode(cs, hfp, jfp); other == jc {
+	// Other fingerprints or nonces give another code on the same connection.
+	if other, _ := ChannelCode(cs, hfp, jfp, nj, nh); other == jc {
 		t.Fatalf("code ignores the fingerprints: %q", other)
+	}
+	if other, _ := ChannelCode(cs, jfp, hfp, NewNonce(), nh); other == jc {
+		t.Fatalf("code ignores the joiner's nonce: %q", other)
 	}
 	// A second connection between the same two machines gives another code.
 	cs2, _ := tlsPair(t, joiner, host)
-	jc2, err := ChannelCode(cs2, jfp, hfp)
+	jc2, err := ChannelCode(cs2, jfp, hfp, nj, nh)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if jc2 == jc {
 		t.Fatalf("two connections gave the same code %q", jc)
+	}
+	if !SameCode("482913", "482 913") || SameCode("", "") || SameCode("482 914", "482 913") {
+		t.Fatal("SameCode")
+	}
+}
+
+func TestCommit(t *testing.T) {
+	n := NewNonce()
+	c := Commit(n)
+	if !CheckCommit(c, n) || CheckCommit(c, NewNonce()) || CheckCommit(c, n[:16]) {
+		t.Fatal("commitment check")
+	}
+}
+
+// A relay that is the TLS server towards the joiner controls that
+// connection's keying material and the host nonce the joiner sees, and knows
+// the code the real host shows. Without the joiner's nonce (it holds only the
+// commitment when it must pick its values) its search finds values that match
+// its own guess of the nonce, never the joiner's real one.
+func TestChannelCode_RelayCannotGrindWithoutJoinerNonce(t *testing.T) {
+	target := "123 456" // the code the real host displays
+	km := make([]byte, 32)
+	guess := NewNonce() // the relay's stand-in for the committed nonce
+	var nh []byte
+	for i := 0; i < 5_000_000 && nh == nil; i++ {
+		try := NewNonce()
+		if codeOf(km, guess, try) == target {
+			nh = try
+		}
+	}
+	if nh == nil {
+		t.Skip("no match found for the guessed nonce in the budget (fine: the search is the relay's problem)")
+	}
+	real := NewNonce()
+	if codeOf(km, real, nh) == target {
+		t.Fatal("grinding without the joiner's nonce matched the code")
+	}
+	// The relay cannot swap in its guess afterwards: the host checks the
+	// revealed nonce against the commitment.
+	if CheckCommit(Commit(real), guess) {
+		t.Fatal("commitment accepted another nonce")
 	}
 }

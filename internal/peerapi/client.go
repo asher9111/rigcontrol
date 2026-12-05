@@ -79,7 +79,7 @@ func decodeError(resp *http.Response) error {
 		e.Code, e.Message = CodeInternal, fmt.Sprintf("unexpected response %s", resp.Status)
 		return e
 	}
-	e.Code, e.Message = b.Error.Code, b.Error.Message
+	e.Code, e.Message, e.CAHolder = b.Error.Code, b.Error.Message, b.CAHolder
 	return e
 }
 

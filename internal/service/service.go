@@ -242,6 +242,7 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	}
 	s.api = localapi.New(opts)
 	s.server.OnPaired = s.api.OnPaired
+	s.server.CAHolderName = s.api.CAHolderName
 
 	s.http = newPeerHTTPServer(s.server.Mux, peerapi.ServerTLSConfig(s.trust))
 	guarded := netguard.WrapListener(peerLn, extra)
@@ -290,6 +291,7 @@ func (s *Service) Peers() *peers.Registry { return s.peers }
 func (s *Service) Stop() error {
 	s.stopOnce.Do(func() {
 		s.cancel()
+		s.server.EndStreams() // waiting join requests are told before the listener goes
 		s.jobs.Close()
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -418,11 +420,13 @@ func (s *Service) discoveryOptions() discovery.Options {
 		},
 		Allow:    func(ip net.IP) bool { return netguard.Allowed(ip, s.extra) },
 		OnBeacon: s.api.OnBeacon,
+		Extra:    func() (string, bool) { return s.trust.GroupFingerprint(), s.trust.IsCAHolder() },
 	}
 }
 
 // beacon is discovery's Self: it reads only the (locked) trust state and
-// immutable fields, so it is safe from any goroutine.
+// immutable fields, so it is safe from any goroutine. It keeps the field set
+// older nodes verify; Group and CA go only into query replies (Extra).
 func (s *Service) beacon() discovery.Packet {
 	id := s.trust.Identity()
 	return discovery.Sign(discovery.Beacon{
@@ -433,14 +437,18 @@ func (s *Service) beacon() discovery.Packet {
 		Port:        s.port,
 		Time:        time.Now(),
 		Cert:        id.Cert.Raw,
-		Group:       s.trust.GroupFingerprint(),
-		CA:          s.trust.IsCAHolder(),
 	}, id.Key)
 }
 
-// Announce is this node's signed discovery announcement (tests hand it to
-// another node's Observe, as discovery is off in tests).
-func (s *Service) Announce() discovery.Packet { return s.beacon() }
+// QueryPacket is the discovery query this node sends, and Answer the reply
+// it sends to a query: with Observe they let tests (discovery is off there)
+// run the real query path between nodes without UDP.
+func (s *Service) QueryPacket() discovery.Packet { return s.discoveryOptions().NewQuery("") }
+
+// Answer is this node's discovery reply to query q.
+func (s *Service) Answer(q discovery.Packet) (discovery.Packet, error) {
+	return s.discoveryOptions().Answer(q)
+}
 
 // Observe handles a discovery packet received from from exactly as the
 // running discovery does: it is verified against this node's group, its own

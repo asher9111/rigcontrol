@@ -30,6 +30,8 @@ const (
 	CodeNotCAHolder     = "not_ca_holder"     // only a CA holder can allow a join
 	CodeRateLimited     = "rate_limited"      // too many requests from one address
 	CodeTooManyRequests = "too_many_requests" // too many joiners waiting
+	CodeWrongCode       = "wrong_code"        // Allow named another code than the request's
+	CodeShuttingDown    = "shutting_down"     // the node is stopping
 )
 
 type errorBody struct {
@@ -37,6 +39,8 @@ type errorBody struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
+	// CAHolder names a PC that can let PCs in (with CodeNotCAHolder).
+	CAHolder string `json:"ca_holder,omitempty"`
 }
 
 // WriteError writes {"error":{"code":..,"message":..}} with the given status.
@@ -57,6 +61,9 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 type Error struct {
 	Status        int
 	Code, Message string
+	// CAHolder names a PC that can let PCs in, when the peer knows one
+	// (with CodeNotCAHolder).
+	CAHolder string
 }
 
 func (e *Error) Error() string {

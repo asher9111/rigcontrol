@@ -113,6 +113,14 @@ type Server struct {
 	// LAN-only check of join requests (the listener applies it too). Set it
 	// before serving.
 	SourceAllowed func(net.IP) bool
+	// CAHolderName, when non-nil, names a PC of this group that holds the CA
+	// key, for join requests sent to a member that does not. Set it before
+	// serving.
+	CAHolderName func() string
+
+	allowMu sync.Mutex    // serialises Allow (it may create the group)
+	endOnce sync.Once     // closes ending
+	ending  chan struct{} // closed by EndStreams
 
 	pairMu    sync.Mutex
 	pairNames map[string]string // pairing session -> requested machine name
@@ -127,7 +135,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	if self.Version == "" {
 		self.Version = Version
 	}
-	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux(), PairRequests: pairing.NewRequests(time.Now)}
+	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux(), PairRequests: pairing.NewRequests(time.Now), ending: make(chan struct{})}
 	s.Mux.Handle("GET /v1/info", s.Member(s.handleInfo))
 	s.Mux.Handle("GET /v1/audit", s.Member(s.handleAudit))
 	s.registerFS()

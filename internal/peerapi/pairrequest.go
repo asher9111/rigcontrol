@@ -1,7 +1,6 @@
 package peerapi
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"rigcontrol/internal/audit"
 	"rigcontrol/internal/netguard"
 	"rigcontrol/internal/pairing"
 	"rigcontrol/internal/peers"
@@ -23,43 +23,63 @@ import (
 	"rigcontrol/internal/trust"
 )
 
-// Join requests (spec 7.2). A machine in no group asks a host to let it in
-// with POST /v1/pair/request over its self-signed identity, pinning the
-// host's fingerprint from discovery. The response is one long-lived stream of
-// newline-delimited JSON: first {"id","code","expires"}, then one outcome.
-// Both ends derive the code from this TLS connection (pairing.ChannelCode)
-// and the owner compares the two screens before clicking Allow on the host,
-// so the membership must travel on the same connection: it is the second
-// event of the same response.
+// Join requests (spec 7.2), confirmed on both screens. A machine in no group
+// asks a host with POST /v1/pair/request over its self-signed identity,
+// pinning the host's fingerprint from discovery. Request and response are one
+// full-duplex HTTP/2 stream of newline-delimited JSON, so everything happens
+// on the TLS connection the code is bound to:
+//
+//	joiner → {"name","listen_port","commit"}     commit = pairing.Commit(Nj)
+//	host   ← {"phase":"nonce","nonce":Nh}
+//	joiner → {"nonce":Nj}                        host checks the commitment
+//	host   ← {"phase":"code","id","code","expires"}   both compute the code
+//	          … the host's owner compares the codes and clicks Allow …
+//	host   ← {"phase":"approved"}
+//	          … the joiner's user confirms (or declines) …
+//	joiner → {"confirm":true} | {"decline":true}
+//	host   ← {"outcome":"allowed", membership…} | {"outcome":"declined"}
+//
+// or at any point a final {"outcome":"denied"|"expired"|"replaced"} or
+// {"outcome":"error","error":{…}}. Nothing is signed or registered before the
+// joiner confirms.
 
-const pairRequestPath = "/v1/pair/request"
+const (
+	pairRequestPath = "/v1/pair/request"
+	revealTimeout   = 30 * time.Second // for the joiner's nonce after the host's
+	declineWait     = 5 * time.Second  // for the host to acknowledge a decline
+)
 
 var (
 	// ErrJoinDenied: the owner clicked Deny on the host.
 	ErrJoinDenied = errors.New("the join request was denied")
-	// ErrJoinExpired: nobody answered the request within pairing.RequestTTL.
-	ErrJoinExpired = errors.New("nobody answered the join request in time")
+	// ErrJoinExpired: the request was not finished within pairing.RequestTTL.
+	ErrJoinExpired = errors.New("the join request was not finished in time")
 	// ErrJoinReplaced: this machine sent the same host a newer request.
 	ErrJoinReplaced = errors.New("a newer join request from this PC replaced this one")
-	// ErrJoinerGone: the joiner stopped waiting before it could be let in.
-	ErrJoinerGone = errors.New("the PC that asked to join is no longer waiting")
+	// ErrJoinDeclined: this machine's user declined after the host allowed.
+	ErrJoinDeclined = errors.New("the join was declined on this PC")
 	// ErrCodeMismatch: the host's code differs from this end's (a relay).
 	ErrCodeMismatch = errors.New("the host computed another code for this connection (the connection is being relayed)")
+	// ErrWrongCode: Allow named another code than the request's.
+	ErrWrongCode = errors.New("the code does not match the join request")
 )
 
-// PairPending is the host's first answer: the request is waiting for the
-// owner. Code is the one this end computed (equal to the host's).
+// PairPending is the request waiting on the host, with the code both ends
+// computed.
 type PairPending struct {
 	ID      string    `json:"id"`
 	Code    string    `json:"code"`
 	Expires time.Time `json:"expires"`
 }
 
-type pairRequestReq struct {
-	Name string `json:"name"`
-	// ListenPort is the joiner's peer API port (0: not given), a hint as in
-	// pairFinishReq.
-	ListenPort int `json:"listen_port,omitempty"`
+// pairJoinerMsg is one line the joiner sends.
+type pairJoinerMsg struct {
+	Name       string `json:"name,omitempty"`
+	ListenPort int    `json:"listen_port,omitempty"` // a hint, as in pairFinishReq
+	Commit     []byte `json:"commit,omitempty"`
+	Nonce      []byte `json:"nonce,omitempty"`
+	Confirm    bool   `json:"confirm,omitempty"`
+	Decline    bool   `json:"decline,omitempty"`
 }
 
 type pairEventError struct {
@@ -68,12 +88,14 @@ type pairEventError struct {
 	Message string `json:"message"`
 }
 
-// pairEvent is one line of the join request's response stream.
+// pairEvent is one line the host sends.
 type pairEvent struct {
+	Phase   string    `json:"phase,omitempty"` // "nonce", "code", "approved"
+	Nonce   []byte    `json:"nonce,omitempty"`
 	ID      string    `json:"id,omitempty"`
 	Code    string    `json:"code,omitempty"`
 	Expires time.Time `json:"expires,omitzero"`
-	// Outcome is a pairing.Outcome, or "error" with Error set.
+	// Outcome ends the stream: a pairing.Outcome, "declined" or "error".
 	Outcome     string                `json:"outcome,omitempty"`
 	MemberCert  []byte                `json:"member_cert,omitempty"`
 	CACert      []byte                `json:"ca_cert,omitempty"`
@@ -81,6 +103,8 @@ type pairEvent struct {
 	Revocations *trust.RevocationList `json:"revocations,omitempty"`
 	Error       *pairEventError       `json:"error,omitempty"`
 }
+
+const outcomeDeclined = "declined"
 
 // sourceAllowed applies the LAN-only rule to a request's source address.
 func (s *Server) sourceAllowed(ip net.IP) bool {
@@ -112,6 +136,30 @@ func (s *Server) nameTaken(name, fp string) (string, bool) {
 	return fmt.Sprintf(
 		"%s already knows another machine (another key) named %q; if that PC was reinstalled, run `rc forget %s --yes` on %s first, or give this PC another \"name\" in config.json",
 		s.Self.Name, name, name, s.Self.Name), true
+}
+
+// caHolder names a PC of this group that holds the CA key ("" unknown).
+func (s *Server) caHolder() string {
+	if s.CAHolderName == nil {
+		return ""
+	}
+	return s.CAHolderName()
+}
+
+// NotCAHolderMessage explains that a member without the CA key cannot let
+// PCs in, naming holder when known.
+func NotCAHolderMessage(holder string) string {
+	msg := "this PC does not hold the group CA key, so it cannot let PCs in; "
+	if holder != "" {
+		return msg + "ask " + holder + " instead"
+	}
+	return msg + "ask the PC that created the group instead"
+}
+
+// EndStreams ends every join request stream with a shutting_down error; call
+// it before shutting the server down. Later requests are refused.
+func (s *Server) EndStreams() {
+	s.endOnce.Do(func() { close(s.ending) })
 }
 
 // membership is what an admitted machine receives.
@@ -149,8 +197,13 @@ func (s *Server) admit(r *http.Request, name, fp string, pub ed25519.PublicKey, 
 	return membership{cert: cert, caCert: caCert, rl: s.Trust.Revocations()}, nil
 }
 
-// handlePairRequest queues a join request and holds the response open until
-// the owner decides, the request expires or the joiner goes away.
+// joinerLine is a line read from the joiner, or the read error ending them.
+type joinerLine struct {
+	m   pairJoinerMsg
+	err error
+}
+
+// handlePairRequest runs one join request (see the protocol above).
 func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 	p := PeerFrom(r.Context())
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -164,22 +217,38 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 		pairDeny(w, r, http.StatusServiceUnavailable, CodeUnavailable, "join requests are not available on this node")
 		return
 	}
+	select {
+	case <-s.ending:
+		pairDeny(w, r, http.StatusServiceUnavailable, CodeShuttingDown, s.Self.Name+" is shutting down")
+		return
+	default:
+	}
+	if r.ProtoMajor != 2 {
+		pairDeny(w, r, http.StatusBadRequest, CodeBadRequest, "join requests need HTTP/2")
+		return
+	}
 	if err := reqs.Attempt(ip.String()); err != nil {
 		pairDeny(w, r, http.StatusTooManyRequests, CodeRateLimited, "too many join requests from this address; try again in a minute")
 		return
 	}
-	var req pairRequestReq
-	if !decodeBody(w, r, &req) {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	var hello pairJoinerMsg
+	if err := dec.Decode(&hello); err != nil {
+		pairDeny(w, r, http.StatusBadRequest, CodeBadRequest, "invalid join request")
 		return
 	}
-	name := strings.ToLower(strings.TrimSpace(req.Name))
+	name := strings.ToLower(strings.TrimSpace(hello.Name))
 	if !rpath.ValidName(name) {
 		pairDeny(w, r, http.StatusBadRequest, CodeBadRequest, "name must be 2-63 letters, digits or '-', not starting with '-'")
 		return
 	}
 	noteAudit(r, "name", name)
+	noteAudit(r, "ip", ip.String())
 	cert := r.TLS.PeerCertificates[0] // pairRoute checked
 	switch {
+	case len(hello.Commit) != 32:
+		pairDeny(w, r, http.StatusBadRequest, CodeBadRequest, "the join request has no nonce commitment")
+		return
 	case p.FP == s.Trust.Fingerprint():
 		pairDeny(w, r, http.StatusBadRequest, CodeBadRequest, "a PC cannot ask itself to join")
 		return
@@ -189,25 +258,45 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 	case s.Trust.VerifyPeer(cert) == nil:
 		pairDeny(w, r, http.StatusConflict, CodeAlreadyMember, "this PC is already in "+s.Self.Name+"'s group")
 		return
+	case s.Trust.IsMember() && !s.Trust.IsCAHolder():
+		holder := s.caHolder()
+		noteAudit(r, "error", "not a CA holder")
+		var b errorBody
+		b.Error.Code, b.Error.Message, b.CAHolder = CodeNotCAHolder, NotCAHolderMessage(holder), holder
+		WriteJSON(w, http.StatusConflict, b)
+		return
 	}
 	if msg, taken := s.nameTaken(name, p.FP); taken {
 		pairDeny(w, r, http.StatusConflict, CodeNameTaken, msg)
 		return
 	}
-	code, err := pairing.ChannelCode(*r.TLS, p.FP, s.Trust.Fingerprint())
-	if err != nil {
-		pairDeny(w, r, http.StatusInternalServerError, CodeInternal, "could not derive the pairing code")
+	if err := reqs.Room(p.FP, ip.String()); err != nil {
+		msg := fmt.Sprintf("%d other PCs are already waiting to join through %s; answer those first", pairing.MaxRequests, s.Self.Name)
+		if errors.Is(err, pairing.ErrTooManyFromIP) {
+			msg = "too many join requests from this address are waiting"
+		}
+		pairDeny(w, r, http.StatusTooManyRequests, CodeTooManyRequests, msg)
 		return
 	}
-	pr, wait, err := reqs.Add(pairing.Request{Name: name, Fingerprint: p.FP, IP: ip.String(), Code: code})
-	if err != nil {
-		pairDeny(w, r, http.StatusTooManyRequests, CodeTooManyRequests,
-			fmt.Sprintf("%d other PCs are already waiting to join through %s; answer those first", pairing.MaxRequests, s.Self.Name))
-		return
-	}
-	noteAudit(r, "id", pr.ID)
-	pub := cert.PublicKey.(ed25519.PublicKey) // pairRoute checked
 
+	// From here on the reply is the event stream.
+	done := make(chan struct{})
+	defer close(done)
+	lines := make(chan joinerLine)
+	go func() {
+		for {
+			var m pairJoinerMsg
+			err := dec.Decode(&m)
+			select {
+			case lines <- joinerLine{m, err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	send := func(ev pairEvent) error {
@@ -216,64 +305,129 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return http.NewResponseController(w).Flush()
 	}
-	// gone ends a request whose joiner went away; a decision that raced
-	// with that is told so.
-	gone := func() {
-		noteAudit(r, "outcome", "cancelled")
-		if !reqs.Remove(pr.ID) {
-			if d := <-wait; d.Done != nil {
-				d.Done <- ErrJoinerGone
-			}
-		}
+	fail := func(status int, code, msg string) {
+		noteAudit(r, "outcome", "error")
+		noteAudit(r, "error", msg)
+		_ = send(pairEvent{Outcome: "error", Error: &pairEventError{Status: status, Code: code, Message: msg}})
 	}
-	if send(pairEvent{ID: pr.ID, Code: code, Expires: pr.Expires}) != nil {
-		gone()
+
+	hostNonce := pairing.NewNonce()
+	if send(pairEvent{Phase: "nonce", Nonce: hostNonce}) != nil {
+		noteAudit(r, "outcome", "cancelled")
 		return
 	}
+	var reveal pairJoinerMsg
+	select {
+	case l := <-lines:
+		if l.err != nil {
+			noteAudit(r, "outcome", "cancelled")
+			return
+		}
+		reveal = l.m
+	case <-time.After(revealTimeout):
+		fail(http.StatusBadRequest, CodeBadRequest, "the joiner did not reveal its nonce")
+		return
+	case <-r.Context().Done():
+		noteAudit(r, "outcome", "cancelled")
+		return
+	case <-s.ending:
+		fail(http.StatusServiceUnavailable, CodeShuttingDown, s.Self.Name+" is shutting down")
+		return
+	}
+	if !pairing.CheckCommit(hello.Commit, reveal.Nonce) {
+		fail(http.StatusForbidden, CodeForbidden, "the joiner's nonce does not match its commitment")
+		return
+	}
+	code, err := pairing.ChannelCode(*r.TLS, p.FP, s.Trust.Fingerprint(), reveal.Nonce, hostNonce)
+	if err != nil {
+		fail(http.StatusInternalServerError, CodeInternal, "could not derive the pairing code")
+		return
+	}
+	pr, wait, err := reqs.Add(pairing.Request{Name: name, Fingerprint: p.FP, IP: ip.String(), Code: code})
+	if err != nil {
+		fail(http.StatusTooManyRequests, CodeTooManyRequests, "too many PCs are already waiting to join through "+s.Self.Name)
+		return
+	}
+	noteAudit(r, "id", pr.ID)
+	s.auditWaiting(r, p, pr)
+	defer reqs.Remove(pr.ID) // whatever ends the stream ends the request
+	if send(pairEvent{Phase: "code", ID: pr.ID, Code: code, Expires: pr.Expires}) != nil {
+		noteAudit(r, "outcome", "cancelled")
+		return
+	}
+
+	pub := cert.PublicKey.(ed25519.PublicKey) // pairRoute checked
+	approved := false
 	timer := time.NewTimer(pairing.RequestTTL)
 	defer timer.Stop()
 	for {
 		select {
 		case d := <-wait:
-			s.pairDecided(r, d, name, p.FP, pub, req.ListenPort, send)
+			if d.Outcome == pairing.Allowed {
+				approved = true
+				noteAudit(r, "approved", true)
+				if send(pairEvent{Phase: "approved"}) != nil {
+					noteAudit(r, "outcome", "cancelled")
+					return
+				}
+				continue
+			}
+			noteAudit(r, "outcome", string(d.Outcome))
+			_ = send(pairEvent{Outcome: string(d.Outcome)})
 			return
+		case l := <-lines:
+			switch {
+			case l.err != nil:
+				noteAudit(r, "outcome", "cancelled")
+				return
+			case l.m.Decline:
+				noteAudit(r, "outcome", outcomeDeclined)
+				_ = send(pairEvent{Outcome: outcomeDeclined})
+				return
+			case l.m.Confirm && approved:
+				if !reqs.Remove(pr.ID) {
+					// Denied or expired at the same moment.
+					d := <-wait
+					noteAudit(r, "outcome", string(d.Outcome))
+					_ = send(pairEvent{Outcome: string(d.Outcome)})
+					return
+				}
+				s.pairConfirmed(r, name, p.FP, pub, hello.ListenPort, send, fail)
+				return
+			default:
+				fail(http.StatusBadRequest, CodeBadRequest, "unexpected message from the joiner")
+				return
+			}
 		case <-timer.C:
 			reqs.Sweep() // delivers Expired to wait once the request's time is up
 			timer.Reset(time.Second)
 		case <-r.Context().Done():
-			gone()
+			noteAudit(r, "outcome", "cancelled")
+			return
+		case <-s.ending:
+			fail(http.StatusServiceUnavailable, CodeShuttingDown, s.Self.Name+" is shutting down")
 			return
 		}
 	}
 }
 
-// pairDecided sends the outcome of a join request on its stream; on Allowed
-// it admits the joiner first, exactly as pair/finish does.
-func (s *Server) pairDecided(r *http.Request, d pairing.Decision, name, fp string, pub ed25519.PublicKey, listenPort int, send func(pairEvent) error) {
-	reply := func(err error) {
-		if d.Done != nil {
-			d.Done <- err
-		}
-	}
-	if d.Outcome != pairing.Allowed {
-		noteAudit(r, "outcome", string(d.Outcome))
-		_ = send(pairEvent{Outcome: string(d.Outcome)})
-		reply(nil)
-		return
-	}
+// pairConfirmed admits a joiner whose request the owner allowed and whose
+// user confirmed, exactly as pair/finish does, and sends the membership. If
+// it cannot be sent, a registry entry made for it is removed again.
+func (s *Server) pairConfirmed(r *http.Request, name, fp string, pub ed25519.PublicKey, listenPort int, send func(pairEvent) error, fail func(int, string, string)) {
 	if s.revoked(fp) {
-		e := &Error{Status: http.StatusForbidden, Code: CodeRevoked, Message: "this machine's key has been revoked from the group"}
-		s.pairFailed(r, e, send)
-		reply(e)
+		fail(http.StatusForbidden, CodeRevoked, "this machine's key has been revoked from the group")
 		return
+	}
+	registered := false
+	if s.Peers != nil {
+		_, registered = s.Peers.ByFingerprint(fp)
 	}
 	m, e := s.admit(r, name, fp, pub, listenPort)
 	if e != nil {
-		s.pairFailed(r, e, send)
-		reply(e)
+		fail(e.Status, e.Code, e.Message)
 		return
 	}
-	noteAudit(r, "outcome", string(pairing.Allowed))
 	rl := m.rl
 	err := send(pairEvent{
 		Outcome:     string(pairing.Allowed),
@@ -283,67 +437,123 @@ func (s *Server) pairDecided(r *http.Request, d pairing.Decision, name, fp strin
 		Revocations: &rl,
 	})
 	if err != nil {
-		err = ErrJoinerGone
+		noteAudit(r, "outcome", "cancelled")
+		if s.Peers != nil && !registered {
+			if p, ok := s.Peers.ByFingerprint(fp); ok {
+				_ = s.Peers.Remove(p.Name)
+			}
+		}
+		return
 	}
-	reply(err)
+	noteAudit(r, "outcome", string(pairing.Allowed))
 }
 
-func (s *Server) pairFailed(r *http.Request, e *Error, send func(pairEvent) error) {
-	noteAudit(r, "outcome", "error")
-	noteAudit(r, "error", e.Message)
-	_ = send(pairEvent{Outcome: "error", Error: &pairEventError{Status: e.Status, Code: e.Code, Message: e.Message}})
+// auditWaiting records a join request as soon as it waits for the owner (the
+// request's own event is written when it ends).
+func (s *Server) auditWaiting(r *http.Request, p Peer, pr pairing.Request) {
+	if s.Audit == nil {
+		return
+	}
+	s.Audit.Write(audit.Event{
+		Time: time.Now().UTC(), Peer: p.Name, PeerFP: p.FP, Action: r.Pattern,
+		Args: map[string]any{"name": pr.Name, "id": pr.ID, "ip": pr.IP}, Result: "waiting",
+	})
 }
 
-// DecidePairRequest answers the waiting join request whose id, fingerprint or
-// name is key with pairing.Allowed or pairing.Denied. Allowing needs the CA
-// key (trust.ErrNotCAHolder, and the request keeps waiting) and returns once
-// the joiner was admitted and sent its membership on the request's stream
-// (ErrJoinerGone when it stopped waiting, or the *Error admitting it failed
-// with). Unknown, decided or expired requests give pairing.ErrUnknownRequest.
-func (s *Server) DecidePairRequest(ctx context.Context, key string, o pairing.Outcome) (pairing.Request, error) {
+// PairDecision is what DecidePairRequest did.
+type PairDecision struct {
+	Request      pairing.Request
+	GroupCreated bool // Allow made this machine the CA holder of a new group
+}
+
+// DecidePairRequest answers the pending join request whose id, fingerprint or
+// name is key. Allowed needs code, the code shown for that request
+// (ErrWrongCode otherwise); a machine in no group first creates its group
+// (named after itself), a member without the CA key gets
+// trust.ErrNotCAHolder. The joiner then confirms on its own screen before
+// it is admitted. Unknown, ended or expired requests give
+// pairing.ErrUnknownRequest; allowing twice pairing.ErrNotWaiting.
+func (s *Server) DecidePairRequest(key, code string, o pairing.Outcome) (PairDecision, error) {
 	reqs := s.PairRequests
 	if reqs == nil {
-		return pairing.Request{}, pairing.ErrUnknownRequest
+		return PairDecision{}, pairing.ErrUnknownRequest
 	}
+	switch o {
+	case pairing.Denied:
+		pr, err := reqs.Find(key)
+		if err != nil {
+			return PairDecision{}, err
+		}
+		return PairDecision{Request: pr}, reqs.Deny(pr.ID)
+	case pairing.Allowed:
+	default:
+		return PairDecision{}, fmt.Errorf("peerapi: a join request can only be allowed or denied, not %q", o)
+	}
+	s.allowMu.Lock()
+	defer s.allowMu.Unlock()
 	pr, err := reqs.Find(key)
 	if err != nil {
-		return pairing.Request{}, err
+		return PairDecision{}, err
 	}
-	d := pairing.Decision{Outcome: o}
-	var done chan error
-	switch o {
-	case pairing.Allowed:
-		if !s.Trust.IsCAHolder() {
-			return pr, trust.ErrNotCAHolder
+	d := PairDecision{Request: pr}
+	if !pairing.SameCode(code, pr.Code) {
+		return d, ErrWrongCode
+	}
+	if pr.State != pairing.StateWaiting {
+		return d, pairing.ErrNotWaiting
+	}
+	switch {
+	case !s.Trust.IsMember():
+		// The first PC needs no setup: it becomes the group's main PC when it
+		// first lets another PC in (as `rc group create <its name>`).
+		if err := s.Trust.CreateGroup(s.Self.Name, false); err != nil && !errors.Is(err, trust.ErrAlreadyInGroup) {
+			return d, fmt.Errorf("could not create the group: %w", err)
+		} else if err == nil {
+			d.GroupCreated = true
 		}
-		done = make(chan error, 1)
-		d.Done = done
-	case pairing.Denied:
-	default:
-		return pr, fmt.Errorf("peerapi: a join request can only be allowed or denied, not %q", o)
+	case !s.Trust.IsCAHolder():
+		return d, trust.ErrNotCAHolder
 	}
-	if err := reqs.Decide(pr.ID, d); err != nil {
-		return pr, err
+	if err := reqs.Approve(pr.ID); err != nil {
+		return d, err
 	}
-	if done == nil {
-		return pr, nil
-	}
-	select {
-	case err := <-done:
-		return pr, err
-	case <-ctx.Done():
-		return pr, ctx.Err()
-	}
+	d.Request.State = pairing.StateApproved
+	return d, nil
+}
+
+// JoinHooks follow a join request on the joiner.
+type JoinHooks struct {
+	// Code is called when the request waits on the host, with the code both
+	// ends computed (to show for comparison).
+	Code func(PairPending)
+	// Approved is called when the host's owner allowed, before Confirm.
+	Approved func()
+	// Confirm runs (on its own goroutine) after Approved and blocks until
+	// this machine's user confirms (true) or declines (false); an error (or
+	// ctx ending) abandons the request. nil declines.
+	Confirm func(ctx context.Context) (bool, error)
+}
+
+type confirmAnswer struct {
+	ok  bool
+	err error
+}
+
+type eventOrErr struct {
+	ev  pairEvent
+	err error
 }
 
 // RequestJoin asks the machine at addr, whose key fingerprint hostFP came
-// from discovery, to let this machine in under name, and waits (until ctx
-// ends) for the owner to answer there. pending, when non-nil, gets the code
-// to show as soon as the host has queued the request. On Allow the membership
-// sent on the same connection is installed and the host returned, as Join
-// does; Deny, expiry and replacement give ErrJoinDenied, ErrJoinExpired and
-// ErrJoinReplaced, a host refusal an *Error.
-func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string, listenPort int, pending func(PairPending)) (peers.Peer, error) {
+// from discovery, to let this machine in under name, and follows the request
+// until it ends (or ctx does). Only after the host's owner allowed and
+// hooks.Confirm confirmed is the membership sent and installed, on the same
+// connection, and the host returned, as Join does. Deny, expiry, replacement
+// and declining give ErrJoinDenied, ErrJoinExpired, ErrJoinReplaced and
+// ErrJoinDeclined, a host refusal an *Error.
+func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string, listenPort int, hooks JoinHooks) (peers.Peer, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS13,
 		InsecureSkipVerify: true, // replaced by the pin to hostFP below
@@ -371,15 +581,28 @@ func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string
 		HTTP2:                 &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
 	}
 	defer tr.CloseIdleConnections()
-	body, err := json.Marshal(pairRequestReq{Name: name, ListenPort: listenPort})
+
+	// The request body stays open: the joiner's later lines go on it.
+	pr, pw := io.Pipe()
+	out := make(chan pairJoinerMsg, 4)
+	go func() {
+		enc := json.NewEncoder(pw)
+		for m := range out {
+			if enc.Encode(m) != nil {
+				break
+			}
+		}
+		pw.Close()
+	}()
+	defer close(out)
+	joinerNonce := pairing.NewNonce()
+	out <- pairJoinerMsg{Name: name, ListenPort: listenPort, Commit: pairing.Commit(joinerNonce)}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+pairRequestPath, pr)
 	if err != nil {
 		return peers.Peer{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+pairRequestPath, bytes.NewReader(body))
-	if err != nil {
-		return peers.Peer{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", "application/x-ndjson")
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
 		return peers.Peer{}, err
@@ -391,50 +614,120 @@ func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string
 	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
 		return peers.Peer{}, errors.New("pairing: reply was not sent over TLS")
 	}
-	code, err := pairing.ChannelCode(*resp.TLS, st.Fingerprint(), hostFP)
-	if err != nil {
-		return peers.Peer{}, err
-	}
-	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
-	next := func() (pairEvent, error) {
-		var ev pairEvent
-		if err := dec.Decode(&ev); err != nil {
-			if ctx.Err() != nil {
-				return ev, ctx.Err()
+	evs := make(chan eventOrErr)
+	go func() {
+		dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+		for {
+			var ev pairEvent
+			err := dec.Decode(&ev)
+			select {
+			case evs <- eventOrErr{ev, err}:
+			case <-ctx.Done():
+				return
 			}
-			return ev, fmt.Errorf("pairing: lost the connection to %s: %w", addr, err)
+			if err != nil {
+				return
+			}
 		}
-		return ev, nil
+	}()
+	readErr := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("pairing: lost the connection to %s: %w", addr, err)
 	}
-	first, err := next()
-	if err != nil {
-		return peers.Peer{}, err
-	}
-	if first.Code != code {
-		return peers.Peer{}, ErrCodeMismatch
-	}
-	if pending != nil {
-		pending(PairPending{ID: first.ID, Code: code, Expires: first.Expires})
-	}
-	ev, err := next()
-	if err != nil {
-		return peers.Peer{}, err
-	}
-	switch ev.Outcome {
-	case string(pairing.Allowed):
-		return acceptPairEvent(st, ev, resp.TLS.PeerCertificates[0], addr, hostFP)
-	case string(pairing.Denied):
-		return peers.Peer{}, ErrJoinDenied
-	case string(pairing.Expired):
-		return peers.Peer{}, ErrJoinExpired
-	case string(pairing.Replaced):
-		return peers.Peer{}, ErrJoinReplaced
-	case "error":
-		if ev.Error != nil {
+
+	var answer chan confirmAnswer
+	var declineTimer <-chan time.Time
+	confirmed, declined := false, false
+	const (
+		stageNonce    = iota // waiting for the host's nonce
+		stageCode            // nonce revealed; waiting for the host's code
+		stageWaiting         // waiting for the host's owner
+		stageApproved        // allowed; waiting for this PC's user
+	)
+	stage, code := stageNonce, ""
+	for {
+		var x eventOrErr
+		select {
+		case x = <-evs:
+		case a := <-answer:
+			answer = nil
+			switch {
+			case a.err != nil:
+				return peers.Peer{}, a.err
+			case a.ok:
+				confirmed = true
+				out <- pairJoinerMsg{Confirm: true}
+			default:
+				declined = true
+				out <- pairJoinerMsg{Decline: true}
+				declineTimer = time.After(declineWait)
+			}
+			continue
+		case <-declineTimer:
+			return peers.Peer{}, ErrJoinDeclined
+		case <-ctx.Done():
+			return peers.Peer{}, ctx.Err()
+		}
+		if x.err != nil {
+			if declined {
+				return peers.Peer{}, ErrJoinDeclined
+			}
+			return peers.Peer{}, readErr(x.err)
+		}
+		ev := x.ev
+		switch {
+		case ev.Phase == "nonce" && stage == stageNonce:
+			if len(ev.Nonce) != pairing.NonceSize {
+				return peers.Peer{}, errors.New("pairing: the host sent no nonce")
+			}
+			// The commitment went first, so the host chose its nonce without
+			// knowing ours; only now is ours revealed.
+			c, err := pairing.ChannelCode(*resp.TLS, st.Fingerprint(), hostFP, joinerNonce, ev.Nonce)
+			if err != nil {
+				return peers.Peer{}, err
+			}
+			out <- pairJoinerMsg{Nonce: joinerNonce}
+			stage, code = stageCode, c
+		case ev.Phase == "code" && stage == stageCode:
+			if ev.Code != code {
+				return peers.Peer{}, ErrCodeMismatch
+			}
+			if hooks.Code != nil {
+				hooks.Code(PairPending{ID: ev.ID, Code: code, Expires: ev.Expires})
+			}
+			stage = stageWaiting
+		case ev.Phase == "approved" && stage == stageWaiting:
+			stage = stageApproved
+			if hooks.Approved != nil {
+				hooks.Approved()
+			}
+			answer = make(chan confirmAnswer, 1)
+			go func() {
+				if hooks.Confirm == nil {
+					answer <- confirmAnswer{}
+					return
+				}
+				ok, err := hooks.Confirm(ctx)
+				answer <- confirmAnswer{ok, err}
+			}()
+		case ev.Outcome == string(pairing.Allowed) && confirmed:
+			return acceptPairEvent(st, ev, resp.TLS.PeerCertificates[0], addr, hostFP)
+		case ev.Outcome == string(pairing.Denied):
+			return peers.Peer{}, ErrJoinDenied
+		case ev.Outcome == string(pairing.Expired):
+			return peers.Peer{}, ErrJoinExpired
+		case ev.Outcome == string(pairing.Replaced):
+			return peers.Peer{}, ErrJoinReplaced
+		case ev.Outcome == outcomeDeclined:
+			return peers.Peer{}, ErrJoinDeclined
+		case ev.Outcome == "error" && ev.Error != nil:
 			return peers.Peer{}, &Error{Status: ev.Error.Status, Code: ev.Error.Code, Message: ev.Error.Message}
+		default:
+			return peers.Peer{}, fmt.Errorf("pairing: unexpected message from %s (phase %q, outcome %q)", addr, ev.Phase, ev.Outcome)
 		}
 	}
-	return peers.Peer{}, fmt.Errorf("pairing: unexpected answer %q from %s", ev.Outcome, addr)
 }
 
 // acceptPairEvent installs the membership of an "allowed" event. tlsHost is

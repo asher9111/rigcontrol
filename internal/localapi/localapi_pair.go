@@ -2,7 +2,6 @@ package localapi
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net"
@@ -18,18 +17,18 @@ import (
 	"rigcontrol/internal/trust"
 )
 
-// Easy pairing (spec 7.2): /local/nearby lists RigControl PCs on the network
-// that are not in this PC's group; /local/pair/join asks one of them to let
-// this PC in; the host's owner sees the request in /local/pair/requests and
-// answers it with .../allow or .../deny.
-
-// allowTimeout bounds how long Allow waits for the joiner to be sent its
-// membership.
-const allowTimeout = 30 * time.Second
+// Easy pairing (spec 7.2), confirmed on both screens: /local/nearby lists
+// RigControl PCs on the network that are not in this PC's group;
+// /local/pair/join asks one of them to let this PC in and streams what
+// happens; the host's owner sees the request in /local/pair/requests and
+// answers with .../allow (naming the code shown) or .../deny; the joiner's
+// user then finishes with /local/pair/join/{id}/confirm or /decline.
 
 func (a *API) registerPair() {
 	a.mux.HandleFunc("GET /local/nearby", a.handleNearby)
 	a.mux.Handle("POST /local/pair/join", a.audited(a.handlePairJoin))
+	a.mux.Handle("POST /local/pair/join/{id}/confirm", a.audited(a.handleJoinConfirm))
+	a.mux.Handle("POST /local/pair/join/{id}/decline", a.audited(a.handleJoinDecline))
 	// Polled by the viewer, so not audited; the peer API audits each request.
 	a.mux.HandleFunc("GET /local/pair/requests", a.handlePairRequests)
 	a.mux.Handle("POST /local/pair/requests/{id}/allow", a.audited(a.handlePairAllow))
@@ -56,11 +55,7 @@ type Nearby struct {
 // none and its certificate is self-signed. Older nodes (no Group field) only
 // announce while in a group, and their certificates are CA-issued.
 func inNoGroup(b discovery.Beacon) bool {
-	if b.Group != "" {
-		return false
-	}
-	c, err := x509.ParseCertificate(b.Cert)
-	return err == nil && c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature) == nil
+	return b.Group == "" && discovery.SelfSigned(b)
 }
 
 // nearby lists the sightings that are not in this PC's group, by name.
@@ -113,9 +108,10 @@ func (a *API) handleNearby(w http.ResponseWriter, r *http.Request) {
 	peerapi.WriteJSON(w, http.StatusOK, a.nearby())
 }
 
-// joinTarget picks the nearby PC to ask: the one with fingerprint fp, else
-// the one named (or at the address) machine. A PC whose group's CA holder
-// was seen is replaced by that CA holder: only it can let PCs in.
+// joinTarget picks the nearby PC to ask. A fingerprint is an explicit pick
+// and is never replaced. A name (or address) names a PC; when that PC is in
+// a group whose CA holder was seen, the CA holder is asked instead (only it
+// can let PCs in), and the code event shows the user which PC that is.
 func (a *API) joinTarget(w http.ResponseWriter, machine, fp string) (Nearby, bool) {
 	rows := a.nearby()
 	var hits []Nearby
@@ -149,7 +145,7 @@ func (a *API) joinTarget(w http.ResponseWriter, machine, fp string) (Nearby, boo
 		return Nearby{}, false
 	}
 	t := hits[0]
-	if t.MainFingerprint != "" && t.MainFingerprint != t.Fingerprint {
+	if fp == "" && t.MainFingerprint != "" && t.MainFingerprint != t.Fingerprint {
 		for _, n := range rows {
 			if n.Fingerprint == t.MainFingerprint {
 				return n, true
@@ -172,14 +168,20 @@ func (a *API) isMemberFP(fp string) bool {
 	return ok && a.o.Trust.IsMember()
 }
 
-// pairJoinEvent is one line of /local/pair/join's response stream.
+// pairJoinEvent is one line of /local/pair/join's response stream:
+//
+//	{"phase":"code","id","code","host","host_fingerprint","expires"}
+//	{"phase":"approved"}            then confirm or decline
+//	{"outcome":"allowed","group",…} | {"outcome":"denied"|"expired"|"replaced"|"declined"}
+//	| {"outcome":"error","error":{"code","message"}}
 type pairJoinEvent struct {
-	// The first line: the request is waiting on Host for the owner.
-	ID      string    `json:"id,omitempty"`
-	Code    string    `json:"code,omitempty"`
-	Expires time.Time `json:"expires,omitzero"`
-	Host    string    `json:"host,omitempty"`
-	// The last line: "allowed", "denied", "expired", "replaced" or "error".
+	Phase           string    `json:"phase,omitempty"`
+	ID              string    `json:"id,omitempty"`
+	Code            string    `json:"code,omitempty"`
+	Host            string    `json:"host,omitempty"`
+	HostFingerprint string    `json:"host_fingerprint,omitempty"`
+	Expires         time.Time `json:"expires,omitzero"`
+
 	Outcome string       `json:"outcome,omitempty"`
 	Group   *groupStatus `json:"group,omitempty"`
 	Machine *Machine     `json:"machine,omitempty"` // allowed: the host as now registered
@@ -192,10 +194,29 @@ type errorDetail struct {
 	Message string `json:"message"`
 }
 
-// handlePairJoin asks a nearby PC to let this PC in and streams the events
-// (newline-delimited JSON): first the code to compare, then the outcome. On
-// "allowed" the membership is stored as `rc group join` stores it. Ending
-// the request (the caller going away) withdraws the join request.
+// joinWait is a join this PC is making, by request id, for confirm/decline.
+type joinWait struct {
+	approved bool
+	answer   chan bool // buffered 1
+	cancel   context.CancelFunc
+}
+
+func (a *API) putJoin(id string, j *joinWait) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.joins[id] = j
+}
+
+func (a *API) dropJoin(id string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.joins, id)
+}
+
+// handlePairJoin asks a nearby PC to let this PC in and streams the events.
+// After the host's owner allowed it waits for /local/pair/join/{id}/confirm
+// (or /decline); only then is the membership issued and stored, as
+// `rc group join` stores it. Ending the request withdraws the join request.
 func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Machine     string `json:"machine"`
@@ -221,8 +242,12 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	auditNote(r, "host", t.Name)
 	auditNote(r, "host_fingerprint", t.Fingerprint)
+	// The join ends with the caller, at shutdown, or after the request's ten
+	// minutes (plus slack: the host says "expired" first).
 	ctx, cancel := context.WithTimeout(r.Context(), pairing.RequestTTL+time.Minute)
 	defer cancel()
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
 	started := false
 	send := func(ev pairJoinEvent) {
 		if !started {
@@ -233,9 +258,36 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(ev)
 		_ = http.NewResponseController(w).Flush()
 	}
-	host, err := peerapi.RequestJoin(ctx, a.o.Trust, t.Addr, t.Fingerprint, a.o.Name, a.listenPort(), func(p peerapi.PairPending) {
-		send(pairJoinEvent{ID: p.ID, Code: p.Code, Expires: p.Expires, Host: t.Name})
-	})
+	jw := &joinWait{answer: make(chan bool, 1), cancel: cancel}
+	var id string
+	defer func() {
+		if id != "" {
+			a.dropJoin(id)
+		}
+	}()
+	hooks := peerapi.JoinHooks{
+		Code: func(p peerapi.PairPending) {
+			id = p.ID
+			a.putJoin(id, jw)
+			send(pairJoinEvent{Phase: "code", ID: p.ID, Code: p.Code, Host: t.Name, HostFingerprint: t.Fingerprint, Expires: p.Expires})
+		},
+		Approved: func() {
+			a.mu.Lock()
+			jw.approved = true
+			a.mu.Unlock()
+			send(pairJoinEvent{Phase: "approved"})
+		},
+		// Confirm runs on its own goroutine: it only waits, never writes.
+		Confirm: func(hctx context.Context) (bool, error) {
+			select {
+			case ok := <-jw.answer:
+				return ok, nil
+			case <-hctx.Done():
+				return false, hctx.Err()
+			}
+		},
+	}
+	host, err := peerapi.RequestJoin(ctx, a.o.Trust, t.Addr, t.Fingerprint, a.o.Name, a.listenPort(), hooks)
 	if err != nil {
 		outcome := "error"
 		switch {
@@ -245,20 +297,26 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 			outcome = string(pairing.Expired)
 		case errors.Is(err, peerapi.ErrJoinReplaced):
 			outcome = string(pairing.Replaced)
+		case errors.Is(err, peerapi.ErrJoinDeclined), jw.declined():
+			outcome = "declined"
+		case a.ctx.Err() != nil:
+			err = &peerapi.Error{Status: http.StatusServiceUnavailable, Code: peerapi.CodeShuttingDown, Message: "the RigControl service is shutting down"}
 		case r.Context().Err() != nil:
 			auditNote(r, "outcome", "cancelled")
 			return // the caller went away
+		case errors.Is(err, context.DeadlineExceeded):
+			outcome = string(pairing.Expired)
 		}
 		auditNote(r, "outcome", outcome)
 		if outcome != "error" {
-			send(pairJoinEvent{Outcome: outcome, Host: t.Name})
+			send(pairJoinEvent{Outcome: outcome})
 			return
 		}
+		status, code, msg, holder := joinErrorParts(t.Name, err)
 		if !started {
-			writeJoinError(w, t.Name, err)
+			writeErrorHolder(w, status, code, msg, holder)
 			return
 		}
-		_, code, msg := joinErrorParts(t.Name, err)
 		send(pairJoinEvent{Outcome: "error", Error: &errorDetail{Code: code, Message: msg}})
 		return
 	}
@@ -266,7 +324,7 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	a.trustChanged()
 	// The host is reachable at the address the request went to.
 	host.Addr, host.LastSeen = t.Addr, time.Now().UTC()
-	ev := pairJoinEvent{Outcome: string(pairing.Allowed), Host: t.Name}
+	ev := pairJoinEvent{Outcome: string(pairing.Allowed)}
 	if err := a.o.Peers.Upsert(host); err != nil {
 		ev.Warning = "joined, but the host could not be registered: " + err.Error() +
 			" (if " + host.Name + " was reinstalled, run `rc forget " + host.Name + " --yes`, then `rc add " + t.Addr + "`)"
@@ -279,24 +337,80 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	send(ev)
 }
 
+// declined reports whether the user declined before the host approved (the
+// join was then cancelled rather than declined on the wire).
+func (j *joinWait) declined() bool {
+	select {
+	case ok := <-j.answer:
+		j.answer <- ok
+		return !ok
+	default:
+		return false
+	}
+}
+
+// handleJoinConfirm finishes a join the host's owner allowed.
+func (a *API) handleJoinConfirm(w http.ResponseWriter, r *http.Request) {
+	a.answerJoin(w, r, true)
+}
+
+// handleJoinDecline abandons a join: after the host allowed it tells the
+// host so; before, it withdraws the request.
+func (a *API) handleJoinDecline(w http.ResponseWriter, r *http.Request) {
+	a.answerJoin(w, r, false)
+}
+
+func (a *API) answerJoin(w http.ResponseWriter, r *http.Request, ok bool) {
+	id := r.PathValue("id")
+	a.mu.Lock()
+	jw := a.joins[id]
+	approved := jw != nil && jw.approved
+	a.mu.Unlock()
+	switch {
+	case jw == nil:
+		peerapi.WriteError(w, http.StatusNotFound, peerapi.CodeNotFound, "no join "+id+" is in progress on this PC")
+		return
+	case ok && !approved:
+		peerapi.WriteError(w, http.StatusConflict, CodeNotApproved, "the other PC has not allowed this join yet")
+		return
+	}
+	select {
+	case jw.answer <- ok:
+	default: // answered already
+	}
+	if !ok && !approved {
+		jw.cancel()
+	}
+	verb := "confirmed"
+	if !ok {
+		verb = "declined"
+	}
+	peerapi.WriteJSON(w, http.StatusOK, map[string]string{"id": id, "answer": verb})
+}
+
 // joinErrorParts maps a failed join request like handleJoin does.
-func joinErrorParts(host string, err error) (int, string, string) {
+func joinErrorParts(host string, err error) (int, string, string, string) {
 	var pe *peerapi.Error
 	switch {
 	case errors.As(err, &pe):
-		return pe.Status, pe.Code, pe.Message
+		return pe.Status, pe.Code, pe.Message, pe.CAHolder
 	case errors.Is(err, peerapi.ErrWrongMachine):
 		return http.StatusBadGateway, CodeWrongMachine,
-			"the PC at " + host + "'s address is a different machine than the one discovery announced: " + err.Error()
+			"the PC at " + host + "'s address is a different machine than the one discovery announced: " + err.Error(), ""
 	case peerapi.IsUnreachable(err):
-		return http.StatusBadGateway, CodeUnreachable, host + " is unreachable: " + err.Error()
+		return http.StatusBadGateway, CodeUnreachable, host + " is unreachable: " + err.Error(), ""
 	}
-	return http.StatusForbidden, peerapi.CodeForbidden, err.Error()
+	return http.StatusForbidden, peerapi.CodeForbidden, err.Error(), ""
 }
 
-func writeJoinError(w http.ResponseWriter, host string, err error) {
-	status, code, msg := joinErrorParts(host, err)
-	peerapi.WriteError(w, status, code, msg)
+// errorBodyHolder is an error reply that may name a CA holder.
+type errorBodyHolder struct {
+	Error    errorDetail `json:"error"`
+	CAHolder string      `json:"ca_holder,omitempty"` // a PC that can let PCs in, when known
+}
+
+func writeErrorHolder(w http.ResponseWriter, status int, code, msg, holder string) {
+	peerapi.WriteJSON(w, status, errorBodyHolder{Error: errorDetail{Code: code, Message: msg}, CAHolder: holder})
 }
 
 func (a *API) handlePairRequests(w http.ResponseWriter, r *http.Request) {
@@ -307,9 +421,10 @@ func (a *API) handlePairRequests(w http.ResponseWriter, r *http.Request) {
 	peerapi.WriteJSON(w, http.StatusOK, list)
 }
 
-// caHolderName names a PC of this group that holds the CA key, from
-// discovery and the registry ("" when none is known).
-func (a *API) caHolderName() string {
+// CAHolderName names a PC of this group that holds the CA key, from
+// discovery and the registry ("" when none is known); peerapi.Server's
+// CAHolderName.
+func (a *API) CAHolderName() string {
 	mine := a.o.Trust.GroupFingerprint()
 	a.mu.Lock()
 	var best sighting
@@ -333,101 +448,79 @@ func (a *API) caHolderName() string {
 	return ""
 }
 
-// notCAHolderBody is the 409 of an Allow on a member without the CA key.
-type notCAHolderBody struct {
-	Error    errorDetail `json:"error"`
-	CAHolder string      `json:"ca_holder,omitempty"` // a PC that can allow it, when known
-}
-
+// handlePairAllow allows a pending join request. The body names the code
+// shown with it ({"code":"482913"}), so the PC allowed is the one whose code
+// the owner compared; a PC in no group creates its group first.
 func (a *API) handlePairAllow(w http.ResponseWriter, r *http.Request) {
-	srv := a.o.Server
-	if srv.PairRequests == nil {
-		peerapi.WriteError(w, http.StatusServiceUnavailable, peerapi.CodeUnavailable, "join requests are not available on this node")
+	var req struct {
+		Code        string `json:"code"`
+		Fingerprint string `json:"fingerprint"`
+	}
+	if !decodeJSON(w, r, &req) {
 		return
 	}
-	req, err := srv.PairRequests.Find(r.PathValue("id"))
+	key := r.PathValue("id")
+	pr, err := a.o.Server.PairRequests.Find(key)
 	if err != nil {
-		writeRequestError(w, r.PathValue("id"), err)
+		writeRequestError(w, key, err)
 		return
 	}
-	auditNote(r, "name", req.Name)
-	auditNote(r, "fingerprint", req.Fingerprint)
-	created := false
-	switch {
-	case !a.o.Trust.IsMember():
-		// The first PC needs no setup: it becomes the group's main PC when it
-		// first lets another PC in (as `rc group create <its name>`).
-		if err := a.o.Trust.CreateGroup(a.o.Name, false); err != nil && !errors.Is(err, trust.ErrAlreadyInGroup) {
-			peerapi.WriteError(w, http.StatusInternalServerError, peerapi.CodeInternal, "could not create the group: "+err.Error())
-			return
-		} else if err == nil {
-			created = true
-			auditNote(r, "group_created", a.o.Name)
-			a.trustChanged()
-		}
-	case !a.o.Trust.IsCAHolder():
-		a.writeNotCAHolder(w)
+	if strings.TrimSpace(req.Code) == "" {
+		peerapi.WriteError(w, http.StatusBadRequest, peerapi.CodeBadRequest, "code is required: the code both PCs show")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), allowTimeout)
-	defer cancel()
-	if _, err := srv.DecidePairRequest(ctx, req.ID, pairing.Allowed); err != nil {
+	if fp := strings.TrimSpace(req.Fingerprint); fp != "" && pr.Fingerprint != fp {
+		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeWrongCode, "the request "+key+" comes from another PC (another key)")
+		return
+	}
+	d, err := a.o.Server.DecidePairRequest(key, req.Code, pairing.Allowed)
+	if d.GroupCreated {
+		auditNote(r, "group_created", a.o.Name)
+		a.trustChanged()
+	}
+	if d.Request.ID != "" {
+		auditNote(r, "name", d.Request.Name)
+		auditNote(r, "fingerprint", d.Request.Fingerprint)
+	}
+	if err != nil {
 		if errors.Is(err, trust.ErrNotCAHolder) {
-			a.writeNotCAHolder(w)
+			holder := a.CAHolderName()
+			writeErrorHolder(w, http.StatusConflict, peerapi.CodeNotCAHolder, peerapi.NotCAHolderMessage(holder), holder)
 			return
 		}
-		writeRequestError(w, req.Name, err)
+		writeRequestError(w, key, err)
 		return
 	}
 	peerapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"id": req.ID, "name": req.Name, "fingerprint": req.Fingerprint, "outcome": pairing.Allowed,
-		"group": a.self().Group, "group_created": created,
+		"id": d.Request.ID, "name": d.Request.Name, "fingerprint": d.Request.Fingerprint, "state": d.Request.State,
+		"group": a.self().Group, "group_created": d.GroupCreated,
 	})
 }
 
-func (a *API) writeNotCAHolder(w http.ResponseWriter) {
-	holder := a.caHolderName()
-	msg := "this PC does not hold the group CA key, so it cannot let PCs in; "
-	if holder != "" {
-		msg += "approve the request on " + holder
-	} else {
-		msg += "approve the request on the PC that created the group"
-	}
-	peerapi.WriteJSON(w, http.StatusConflict, notCAHolderBody{Error: errorDetail{Code: peerapi.CodeNotCAHolder, Message: msg}, CAHolder: holder})
-}
-
 func (a *API) handlePairDeny(w http.ResponseWriter, r *http.Request) {
-	srv := a.o.Server
-	if srv.PairRequests == nil {
-		peerapi.WriteError(w, http.StatusServiceUnavailable, peerapi.CodeUnavailable, "join requests are not available on this node")
-		return
-	}
-	req, err := srv.DecidePairRequest(r.Context(), r.PathValue("id"), pairing.Denied)
+	d, err := a.o.Server.DecidePairRequest(r.PathValue("id"), "", pairing.Denied)
 	if err != nil {
 		writeRequestError(w, r.PathValue("id"), err)
 		return
 	}
-	auditNote(r, "name", req.Name)
-	auditNote(r, "fingerprint", req.Fingerprint)
+	auditNote(r, "name", d.Request.Name)
+	auditNote(r, "fingerprint", d.Request.Fingerprint)
 	peerapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"id": req.ID, "name": req.Name, "fingerprint": req.Fingerprint, "outcome": pairing.Denied,
+		"id": d.Request.ID, "name": d.Request.Name, "fingerprint": d.Request.Fingerprint, "outcome": pairing.Denied,
 	})
 }
 
 // writeRequestError answers a failed Allow or Deny of the request key.
 func writeRequestError(w http.ResponseWriter, key string, err error) {
-	var pe *peerapi.Error
 	switch {
 	case errors.Is(err, pairing.ErrUnknownRequest):
 		peerapi.WriteError(w, http.StatusNotFound, peerapi.CodeNotFound, "no join request from "+key+" is waiting (it may have expired or been withdrawn)")
 	case errors.Is(err, pairing.ErrAmbiguousRequest):
 		peerapi.WriteError(w, http.StatusConflict, CodeAmbiguous, "several waiting join requests come from PCs named "+key+"; use the request id")
-	case errors.Is(err, peerapi.ErrJoinerGone):
-		peerapi.WriteError(w, http.StatusGone, CodeJoinerGone, key+" stopped waiting before it could be let in; ask it to join again")
-	case errors.As(err, &pe):
-		peerapi.WriteError(w, pe.Status, pe.Code, pe.Message)
-	case errors.Is(err, context.DeadlineExceeded):
-		peerapi.WriteError(w, http.StatusGatewayTimeout, CodeUnreachable, key+" did not take its membership in time")
+	case errors.Is(err, peerapi.ErrWrongCode):
+		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeWrongCode, "that is not the code of the request from "+key+"; check the code the other PC shows")
+	case errors.Is(err, pairing.ErrNotWaiting):
+		peerapi.WriteError(w, http.StatusConflict, CodeNotWaiting, "the request from "+key+" was already allowed; finish on that PC")
 	default:
 		peerapi.WriteError(w, http.StatusInternalServerError, peerapi.CodeInternal, err.Error())
 	}

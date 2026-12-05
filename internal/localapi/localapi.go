@@ -31,8 +31,10 @@ const (
 	CodeUnknownMachine = "unknown_machine"
 	CodeUnreachable    = "unreachable"
 	CodeWrongMachine   = "wrong_machine"
-	// CodeJoinerGone: Allow found the PC that asked to join no longer waiting.
-	CodeJoinerGone = "joiner_gone"
+	// CodeNotApproved: confirm before the other PC allowed the join.
+	CodeNotApproved = "not_approved"
+	// CodeNotWaiting: Allow on a request that was already allowed.
+	CodeNotWaiting = "not_waiting"
 	// CodeAmbiguous: a name matches several PCs or join requests.
 	CodeAmbiguous = "ambiguous"
 )
@@ -80,6 +82,7 @@ type API struct {
 	seen     map[string]sighting  // discovery beacons by fingerprint
 	verified map[string]time.Time // last beacon verification probe by fingerprint
 	syncing  map[string]bool      // revocation sync in flight by fingerprint
+	joins    map[string]*joinWait // joins this PC is making, by request id
 }
 
 // New returns the API; call Serve to accept connections.
@@ -88,6 +91,7 @@ func New(o Options) *API {
 	a := &API{
 		o: o, mux: http.NewServeMux(), ctx: ctx, cancel: cancel,
 		fresh: map[net.Conn]bool{}, seen: map[string]sighting{}, verified: map[string]time.Time{}, syncing: map[string]bool{},
+		joins: map[string]*joinWait{},
 	}
 	a.mux.HandleFunc("GET /local/self", a.handleSelf)
 	a.mux.HandleFunc("GET /local/machines", a.handleMachines)

@@ -29,13 +29,17 @@ type pendingRow struct {
 	Fingerprint string `json:"fingerprint"`
 	IP          string `json:"ip"`
 	Code        string `json:"code"`
+	State       string `json:"state"`
 }
 
 type joinEvent struct {
-	Code    string `json:"code"`
-	Host    string `json:"host"`
-	Outcome string `json:"outcome"`
-	Group   *struct {
+	Phase           string `json:"phase"`
+	ID              string `json:"id"`
+	Code            string `json:"code"`
+	Host            string `json:"host"`
+	HostFingerprint string `json:"host_fingerprint"`
+	Outcome         string `json:"outcome"`
+	Group           *struct {
 		Member bool   `json:"member"`
 		Name   string `json:"name"`
 	} `json:"group"`
@@ -45,12 +49,12 @@ type joinEvent struct {
 }
 
 // startJoin opens POST /local/pair/join on n and returns its events as they
-// arrive (the channel closes when the stream ends).
-func startJoin(t *testing.T, n *testenv.Node, machine string) (<-chan joinEvent, context.CancelFunc) {
+// arrive (the channel closes when the stream ends), or the error reply.
+func startJoin(t *testing.T, n *testenv.Node, body map[string]string) (<-chan joinEvent, context.CancelFunc, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	b, _ := json.Marshal(map[string]string{"machine": machine})
+	b, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://local/local/pair/join", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := n.Local().Do(req)
@@ -59,7 +63,7 @@ func startJoin(t *testing.T, n *testenv.Node, machine string) (<-chan joinEvent,
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		t.Fatalf("pair/join: %v", peerapi.ResponseError(resp))
+		return nil, cancel, peerapi.ResponseError(resp)
 	}
 	ch := make(chan joinEvent, 4)
 	go func() {
@@ -74,6 +78,15 @@ func startJoin(t *testing.T, n *testenv.Node, machine string) (<-chan joinEvent,
 			ch <- ev
 		}
 	}()
+	return ch, cancel, nil
+}
+
+func mustStartJoin(t *testing.T, n *testenv.Node, machine string) (<-chan joinEvent, context.CancelFunc) {
+	t.Helper()
+	ch, cancel, err := startJoin(t, n, map[string]string{"machine": machine})
+	if err != nil {
+		t.Fatalf("pair/join %s: %v", machine, err)
+	}
 	return ch, cancel
 }
 
@@ -152,9 +165,10 @@ func TestEasyPairing_RequestAllow(t *testing.T) {
 		t.Fatalf("machines lists a PC in no group: %v", ms)
 	}
 
-	events, _ := startJoin(t, lap, "desk")
+	events, _ := mustStartJoin(t, lap, "desk")
 	first := nextEvent(t, events)
-	if !regexp.MustCompile(`^\d{3} \d{3}$`).MatchString(first.Code) || first.Host != "desk" {
+	if first.Phase != "code" || !regexp.MustCompile(`^\d{3} \d{3}$`).MatchString(first.Code) || first.Host != "desk" ||
+		first.HostFingerprint != desk.Svc.Trust().Fingerprint() || first.ID == "" {
 		t.Fatalf("first event %+v", first)
 	}
 	rows := pending(t, desk)
@@ -163,20 +177,48 @@ func TestEasyPairing_RequestAllow(t *testing.T) {
 		t.Fatalf("desk sees %+v, laptop shows %q", rows, first.Code)
 	}
 
+	allowPath := "/local/pair/requests/" + rows[0].ID + "/allow"
+	// Allow names the code the owner compared.
+	err := desk.LocalJSON(http.MethodPost, allowPath, struct{}{}, nil)
+	if pe := asPE(err); pe == nil || pe.Status != http.StatusBadRequest {
+		t.Fatalf("allow without a code: %v", err)
+	}
+	if first.Code != "000 000" {
+		err = desk.LocalJSON(http.MethodPost, allowPath, map[string]string{"code": "000000"}, nil)
+		if pe := asPE(err); pe == nil || pe.Code != "wrong_code" {
+			t.Fatalf("allow with another code: %v", err)
+		}
+	}
 	var res struct {
 		Name         string `json:"name"`
-		Outcome      string `json:"outcome"`
+		State        string `json:"state"`
 		GroupCreated bool   `json:"group_created"`
 		Group        struct {
 			Name     string `json:"name"`
 			CAHolder bool   `json:"ca_holder"`
 		} `json:"group"`
 	}
-	if err := desk.LocalJSON(http.MethodPost, "/local/pair/requests/"+rows[0].ID+"/allow", struct{}{}, &res); err != nil {
+	if err := desk.LocalJSON(http.MethodPost, allowPath, map[string]string{"code": strings.ReplaceAll(first.Code, " ", "")}, &res); err != nil {
 		t.Fatal(err)
 	}
-	if res.Name != "laptop" || res.Outcome != "allowed" || !res.GroupCreated || res.Group.Name != "desk" || !res.Group.CAHolder {
+	if res.Name != "laptop" || res.State != "approved" || !res.GroupCreated || res.Group.Name != "desk" || !res.Group.CAHolder {
 		t.Fatalf("allow = %+v", res)
+	}
+	if ev := nextEvent(t, events); ev.Phase != "approved" {
+		t.Fatalf("after allow: %+v", ev)
+	}
+	// Nothing is issued until the laptop confirms.
+	if lap.Svc.Trust().IsMember() {
+		t.Fatal("laptop joined before confirming")
+	}
+	if _, ok := desk.Svc.Peers().ByFingerprint(lap.Svc.Trust().Fingerprint()); ok {
+		t.Fatal("desk registered the laptop before it confirmed")
+	}
+	if rows := pending(t, desk); len(rows) != 1 || rows[0].State != "approved" {
+		t.Fatalf("desk requests after allow: %+v", rows)
+	}
+	if err := lap.LocalJSON(http.MethodPost, "/local/pair/join/"+first.ID+"/confirm", struct{}{}, nil); err != nil {
+		t.Fatal(err)
 	}
 	last := nextEvent(t, events)
 	if last.Outcome != "allowed" || last.Group == nil || !last.Group.Member || last.Group.Name != "desk" {
@@ -221,30 +263,30 @@ func TestEasyPairing_RequestAllow(t *testing.T) {
 	}
 }
 
-// A member without the CA key cannot allow: 409 naming the main PC.
-func TestEasyPairing_NotCAHolder(t *testing.T) {
+func asPE(err error) *peerapi.Error {
+	e, _ := err.(*peerapi.Error)
+	return e
+}
+
+// A member without the CA key refuses join requests up front, naming the
+// main PC; asking by name goes to the main PC once it was heard, asking by
+// fingerprint never goes anywhere else.
+func TestEasyPairing_NotCAHolderAndNoRedirectOfExplicitPick(t *testing.T) {
 	ns := testenv.Group(t, "desk", "laptop")
 	desk, lap := ns[0], ns[1]
 	nas := testenv.StartNode(t, "nas")
 	lap.Sees(desk)
 	nas.Sees(lap) // nas has not heard the desk: it asks the laptop
 
-	events, cancel := startJoin(t, nas, "laptop")
-	defer cancel()
-	if ev := nextEvent(t, events); ev.Host != "laptop" {
-		t.Fatalf("asked %q", ev.Host)
+	_, _, err := startJoin(t, nas, map[string]string{"machine": "laptop"})
+	if pe := asPE(err); pe == nil || pe.Status != http.StatusConflict || pe.Code != "not_ca_holder" ||
+		pe.CAHolder != "desk" || !strings.Contains(pe.Message, "desk") {
+		t.Fatalf("join via a member: %v", err)
 	}
-	err := lap.LocalJSON(http.MethodPost, "/local/pair/requests/nas/allow", struct{}{}, nil)
-	var pe *peerapi.Error
-	if !asErr(err, &pe) || pe.Status != http.StatusConflict || pe.Code != "not_ca_holder" || !strings.Contains(pe.Message, "desk") {
-		t.Fatalf("allow on a member: %v", err)
-	}
-	if len(pending(t, lap)) != 1 {
-		t.Fatal("request dropped")
+	if len(pending(t, lap)) != 0 {
+		t.Fatal("request queued on a member")
 	}
 
-	// Once the nas has heard the desk (the CA holder), it asks the desk even
-	// when told the laptop.
 	nas.Sees(desk)
 	var near []nearbyRow
 	if err := nas.LocalJSON(http.MethodGet, "/local/nearby", nil, &near); err != nil {
@@ -255,26 +297,54 @@ func TestEasyPairing_NotCAHolder(t *testing.T) {
 			t.Fatalf("nearby row without its main PC: %+v", n)
 		}
 	}
+	// An explicit pick by fingerprint is not redirected.
+	_, _, err = startJoin(t, nas, map[string]string{"fingerprint": lap.Svc.Trust().Fingerprint()})
+	if pe := asPE(err); pe == nil || pe.Code != "not_ca_holder" {
+		t.Fatalf("join by the laptop's fingerprint: %v", err)
+	}
+	if len(pending(t, desk)) != 0 {
+		t.Fatal("an explicit pick was redirected to the desk")
+	}
+	// By name it goes to the main PC, and the code event says which.
+	events, cancel := mustStartJoin(t, nas, "laptop")
+	ev := nextEvent(t, events)
+	if ev.Host != "desk" || ev.HostFingerprint != desk.Svc.Trust().Fingerprint() {
+		t.Fatalf("asked %+v, want the CA holder", ev)
+	}
 	// Ending the local request withdraws the join request.
 	cancel()
-	for deadline := time.Now().Add(10 * time.Second); len(pending(t, lap)) != 0; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(10 * time.Second); len(pending(t, desk)) != 0; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("cancelled request still waiting on the laptop")
+			t.Fatal("cancelled request still waiting on the desk")
 		}
-	}
-	events, cancel2 := startJoin(t, nas, "laptop")
-	defer cancel2()
-	if ev := nextEvent(t, events); ev.Host != "desk" {
-		t.Fatalf("asked %q, want the CA holder", ev.Host)
 	}
 }
 
-func asErr(err error, pe **peerapi.Error) bool {
-	e, ok := err.(*peerapi.Error)
-	if ok {
-		*pe = e
+// Declining on the joiner after the host allowed leaves nothing behind.
+func TestEasyPairing_DeclineAfterAllow(t *testing.T) {
+	desk := testenv.StartNode(t, "desk")
+	lap := testenv.StartNode(t, "laptop")
+	lap.Sees(desk)
+	events, _ := mustStartJoin(t, lap, "desk")
+	first := nextEvent(t, events)
+	if err := lap.LocalJSON(http.MethodPost, "/local/pair/join/"+first.ID+"/confirm", struct{}{}, nil); asPE(err) == nil || asPE(err).Code != "not_approved" {
+		t.Fatalf("confirm before allow: %v", err)
 	}
-	return ok
+	if err := desk.LocalJSON(http.MethodPost, "/local/pair/requests/laptop/allow", map[string]string{"code": first.Code}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ev := nextEvent(t, events); ev.Phase != "approved" {
+		t.Fatalf("after allow: %+v", ev)
+	}
+	if err := lap.LocalJSON(http.MethodPost, "/local/pair/join/"+first.ID+"/decline", struct{}{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ev := nextEvent(t, events); ev.Outcome != "declined" {
+		t.Fatalf("after decline: %+v", ev)
+	}
+	if lap.Svc.Trust().IsMember() || len(desk.Svc.Peers().All()) != 0 || len(pending(t, desk)) != 0 {
+		t.Fatal("declined join left something behind")
+	}
 }
 
 // The CLI: `rc group join <name>` on one PC, `rc group requests` and
@@ -293,7 +363,7 @@ func TestCLI_GroupJoinByNameAllowDeny(t *testing.T) {
 	join := func(n *testenv.Node) <-chan rcResult {
 		ch := make(chan rcResult, 1)
 		go func() {
-			o, e, c := n.RC("group", "join", "desk")
+			o, e, c := n.RC("group", "join", "desk", "--yes")
 			ch <- rcResult{o, e, c}
 		}()
 		return ch
@@ -332,8 +402,13 @@ func TestCLI_GroupJoinByNameAllowDeny(t *testing.T) {
 		t.Fatalf("requests table: %d\n%s", code, out)
 	}
 	listed := regexp.MustCompile(`\d{3} \d{3}`).FindString(out)
-	out, errs, code := desk.RC("group", "allow", "laptop")
-	if code != 0 || !strings.Contains(out, "created group") || !strings.Contains(out, "laptop joined the group") {
+	if listed != "000 000" {
+		if _, errs, code := desk.RC("group", "allow", "laptop", "--code", "000000"); code != 1 || !strings.Contains(errs, "not the code") {
+			t.Fatalf("allow with another code: %d %s", code, errs)
+		}
+	}
+	out, errs, code := desk.RC("group", "allow", "laptop", "--code", strings.ReplaceAll(listed, " ", ""))
+	if code != 0 || !strings.Contains(out, "created group") || !strings.Contains(out, "allowed laptop") {
 		t.Fatalf("allow: %d %s %s", code, out, errs)
 	}
 	r := result(lapDone)
@@ -357,11 +432,25 @@ func TestCLI_GroupJoinByNameAllowDeny(t *testing.T) {
 		t.Fatal("denied PC joined")
 	}
 	// Nothing left to answer.
-	if _, errs, code := desk.RC("group", "allow", "nas"); code != 1 || !strings.Contains(errs, "no join request") {
+	if _, errs, code := desk.RC("group", "allow", "nas", "--code", "123456"); code != 1 || !strings.Contains(errs, "no join request") {
 		t.Fatalf("allow with nothing waiting: %d %s", code, errs)
 	}
 	// The old forms still parse: a code join needs both arguments.
 	if _, _, code := lap.RC("group", "join", "a", "b", "c"); code != 2 {
 		t.Fatalf("three arguments: exit %d", code)
+	}
+}
+
+// Stopping the asked PC ends the join with shutting_down.
+func TestEasyPairing_HostShutdownEndsJoin(t *testing.T) {
+	desk := testenv.StartNode(t, "desk")
+	lap := testenv.StartNode(t, "laptop")
+	lap.Sees(desk)
+	events, _ := mustStartJoin(t, lap, "desk")
+	nextEvent(t, events)
+	desk.Stop()
+	ev := nextEvent(t, events)
+	if ev.Outcome != "error" || ev.Error == nil || ev.Error.Code != "shutting_down" {
+		t.Fatalf("after the desk stopped: %+v", ev)
 	}
 }

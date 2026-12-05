@@ -90,7 +90,9 @@ The same from a console (for scripts, or PCs with no screen):
 
 - New PC: `rc group join <main PC's name>`; it prints a six-digit code and
   waits. On the main PC, `rc group requests` lists who is asking with the same
-  code; check it, then run `rc group allow <name>` (or `rc group deny <name>`).
+  code; run `rc group allow <name>`, which asks you to confirm that code (or
+  pass `--code 482913`), or `rc group deny <name>`. The new PC then asks
+  whether to join; answer y (or give `rc group join` `--yes`).
 - With a one-time code instead (no need to be on the same network segment for
   discovery): on the main PC run `rc group create` once, then `rc group pair`,
   which prints an 8-character code XXXX-XXXX (valid 10 minutes, 3 tries) and

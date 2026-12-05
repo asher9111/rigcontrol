@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -16,21 +18,25 @@ import (
 	"rigcontrol/internal/peerapi"
 )
 
-// Easy pairing from the command line (spec 7.2): `rc group join <machine>`
-// asks a PC found on the network to let this one in; on that PC
-// `rc group requests` lists who is asking and `rc group allow|deny` answers.
+// Easy pairing from the command line (spec 7.2), confirmed on both PCs:
+// `rc group join <machine>` asks a PC found on the network to let this one in;
+// on that PC `rc group requests` lists who is asking and
+// `rc group allow <name>` (after comparing the code) or `rc group deny`
+// answers; back on the new PC the join is confirmed.
 
 // pairJoinEvent is one line of /local/pair/join's stream.
 type pairJoinEvent struct {
-	ID      string     `json:"id,omitempty"`
-	Code    string     `json:"code,omitempty"`
-	Expires time.Time  `json:"expires,omitzero"`
-	Host    string     `json:"host,omitempty"`
-	Outcome string     `json:"outcome,omitempty"`
-	Group   *groupInfo `json:"group,omitempty"`
-	Warning string     `json:"warning,omitempty"`
-	Error   *errorBody `json:"error,omitempty"`
-	Machine any        `json:"machine,omitempty"`
+	Phase           string     `json:"phase,omitempty"`
+	ID              string     `json:"id,omitempty"`
+	Code            string     `json:"code,omitempty"`
+	Host            string     `json:"host,omitempty"`
+	HostFingerprint string     `json:"host_fingerprint,omitempty"`
+	Expires         time.Time  `json:"expires,omitzero"`
+	Outcome         string     `json:"outcome,omitempty"`
+	Group           *groupInfo `json:"group,omitempty"`
+	Warning         string     `json:"warning,omitempty"`
+	Error           *errorBody `json:"error,omitempty"`
+	Machine         any        `json:"machine,omitempty"`
 }
 
 // stream sends in to a /local route and returns the open response of a
@@ -56,22 +62,35 @@ func (n *node) stream(ctx context.Context, method, path string, in any) (*http.R
 	return resp, nil
 }
 
-// joinByRequest is `rc group join <machine>`: it asks the PC and waits for
-// the owner to click Allow or Deny there.
-func joinByRequest(cmd *cobra.Command, opts *Options, n *node, machine string, force bool) error {
+// askYes asks a yes/no question on stdin; anything but y/yes (or no input)
+// is no.
+func askYes(cmd *cobra.Command, in *bufio.Reader, question string) bool {
+	fmt.Fprint(cmd.OutOrStdout(), question+" [y/N] ")
+	line, _ := in.ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	}
+	return false
+}
+
+// joinByRequest is `rc group join <machine>`: it asks the PC, waits for the
+// owner to click Allow there, then confirms here (asking, unless yes).
+func joinByRequest(cmd *cobra.Command, opts *Options, n *node, machine string, force, yes bool) error {
 	resp, err := n.stream(cmd.Context(), http.MethodPost, "/local/pair/join", map[string]any{"machine": machine, "force": force})
 	if err != nil {
 		return groupConflict(err, machine, "this PC holds the CA key of its own group; joining another group discards it. Add --force to join anyway")
 	}
 	defer resp.Body.Close()
 	out := cmd.OutOrStdout()
-	host := machine
+	stdin := bufio.NewReader(cmd.InOrStdin())
+	host, id := machine, ""
 	dec := json.NewDecoder(resp.Body)
 	for {
 		var ev pairJoinEvent
 		if err := dec.Decode(&ev); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return fail(ExitError, "error", "the RigControl service stopped answering before "+host+" decided")
+				return fail(ExitError, "error", "the RigControl service stopped answering before the join finished")
 			}
 			return mapErr(err, host)
 		}
@@ -83,12 +102,28 @@ func joinByRequest(cmd *cobra.Command, opts *Options, n *node, machine string, f
 				return err
 			}
 		}
-		switch ev.Outcome {
-		case "":
+		switch {
+		case ev.Phase == "code":
+			id = ev.ID
 			if !opts.JSON {
 				fmt.Fprintf(out, "Asking %s … code %s — click Allow there (waiting up to 10 minutes)…\n", host, ev.Code)
 			}
 			continue
+		case ev.Phase == "approved":
+			ok := yes
+			if !ok {
+				ok = askYes(cmd, stdin, host+" allowed this PC. Join its group?")
+			}
+			verb := "decline"
+			if ok {
+				verb = "confirm"
+			}
+			if err := n.local(cmd.Context(), http.MethodPost, "/local/pair/join/"+url.PathEscape(id)+"/"+verb, struct{}{}, nil); err != nil {
+				return mapErr(err, host)
+			}
+			continue
+		}
+		switch ev.Outcome {
 		case "allowed":
 			if !opts.JSON {
 				fmt.Fprintf(out, "joined the group of %s\n", host)
@@ -100,14 +135,16 @@ func joinByRequest(cmd *cobra.Command, opts *Options, n *node, machine string, f
 		case "denied":
 			return fail(ExitError, "denied", host+" denied the request")
 		case "expired":
-			return fail(ExitError, "expired", "nobody clicked Allow on "+host+" within 10 minutes; run the command again")
+			return fail(ExitError, "expired", "the join was not finished within 10 minutes; run the command again")
 		case "replaced":
 			return fail(ExitError, "replaced", "a newer request from this PC to "+host+" replaced this one")
+		case "declined":
+			return fail(ExitError, "declined", "not joined: the join was declined on this PC")
 		}
 		if ev.Error != nil {
 			return mapErr(&peerapi.Error{Status: http.StatusBadGateway, Code: ev.Error.Code, Message: ev.Error.Message}, host)
 		}
-		return fail(ExitError, "error", "unexpected answer "+ev.Outcome+" from the RigControl service")
+		return fail(ExitError, "error", "unexpected answer from the RigControl service")
 	}
 }
 
@@ -118,17 +155,44 @@ type pairRequestRow struct {
 	IP          string    `json:"ip"`
 	Code        string    `json:"code"`
 	Expires     time.Time `json:"expires"`
+	State       string    `json:"state"`
+}
+
+// findRequest picks the pending request named key (id, fingerprint, or the
+// only one with that name), as the node does.
+func findRequest(rows []pairRequestRow, key string) (pairRequestRow, error) {
+	var byName []pairRequestRow
+	for _, r := range rows {
+		if r.ID == key || r.Fingerprint == key {
+			return r, nil
+		}
+		if strings.EqualFold(r.Name, key) {
+			byName = append(byName, r)
+		}
+	}
+	switch len(byName) {
+	case 0:
+		return pairRequestRow{}, fail(ExitError, "not_found", "no join request from "+key+" is waiting — run `rc group requests`")
+	case 1:
+		return byName[0], nil
+	}
+	return pairRequestRow{}, fail(ExitError, "ambiguous", "several waiting join requests come from PCs named "+key+"; use the ID from `rc group requests`")
 }
 
 func newPairRequestCmds(opts *Options, run func(f func(cmd *cobra.Command, n *node, args []string) error) func(*cobra.Command, []string) error) []*cobra.Command {
+	list := func(cmd *cobra.Command, n *node) ([]pairRequestRow, error) {
+		rows := []pairRequestRow{}
+		err := n.local(cmd.Context(), http.MethodGet, "/local/pair/requests", nil, &rows)
+		return rows, mapErr(err, "")
+	}
 	requests := &cobra.Command{
 		Use:   "requests",
 		Short: "List the PCs asking to join through this PC",
 		Args:  UsageArgs(cobra.NoArgs),
 		RunE: run(func(cmd *cobra.Command, n *node, _ []string) error {
-			rows := []pairRequestRow{}
-			if err := n.local(cmd.Context(), http.MethodGet, "/local/pair/requests", nil, &rows); err != nil {
-				return mapErr(err, "")
+			rows, err := list(cmd, n)
+			if err != nil {
+				return err
 			}
 			out := cmd.OutOrStdout()
 			if opts.JSON {
@@ -140,46 +204,75 @@ func newPairRequestCmds(opts *Options, run func(f func(cmd *cobra.Command, n *no
 			}
 			var cells [][]string
 			for _, r := range rows {
-				cells = append(cells, []string{r.Name, r.IP, r.Code, localTime(r.Expires), r.ID})
+				cells = append(cells, []string{r.Name, r.IP, r.Code, r.State, localTime(r.Expires), r.ID})
 			}
-			printTable(out, []string{"NAME", "IP", "CODE", "EXPIRES", "ID"}, cells)
+			printTable(out, []string{"NAME", "IP", "CODE", "STATE", "EXPIRES", "ID"}, cells)
 			fmt.Fprintln(out, "check that the PC asking shows the same code, then run `rc group allow <name>` (or `rc group deny <name>`)")
 			return nil
 		}),
 	}
-	decide := func(verb string) *cobra.Command {
-		return &cobra.Command{
-			Use:   verb + " <name|id>",
-			Short: map[string]string{"allow": "Let a PC that asked to join into the group", "deny": "Refuse a PC that asked to join"}[verb],
-			Args:  UsageArgs(cobra.ExactArgs(1)),
-			RunE: run(func(cmd *cobra.Command, n *node, args []string) error {
-				var res struct {
-					Name         string    `json:"name"`
-					GroupCreated bool      `json:"group_created"`
-					Group        groupInfo `json:"group"`
+
+	var code string
+	allow := &cobra.Command{
+		Use:   "allow <name|id>",
+		Short: "Let a PC that asked to join into the group (after comparing the code)",
+		Args:  UsageArgs(cobra.ExactArgs(1)),
+		RunE: run(func(cmd *cobra.Command, n *node, args []string) error {
+			rows, err := list(cmd, n)
+			if err != nil {
+				return err
+			}
+			r, err := findRequest(rows, args[0])
+			if err != nil {
+				return err
+			}
+			if code == "" {
+				if !askYes(cmd, bufio.NewReader(cmd.InOrStdin()), fmt.Sprintf("Allow %s (%s) with code %s?", r.Name, r.IP, r.Code)) {
+					return fail(ExitError, "cancelled", "not allowed (to allow without asking, pass --code with the code the other PC shows)")
 				}
-				var raw map[string]any
-				path := "/local/pair/requests/" + url.PathEscape(args[0]) + "/" + verb
-				if err := n.local(cmd.Context(), http.MethodPost, path, struct{}{}, &raw); err != nil {
-					return mapErr(err, "")
-				}
-				out := cmd.OutOrStdout()
-				if opts.JSON {
-					return printJSON(out, raw)
-				}
-				b, _ := json.Marshal(raw)
-				_ = json.Unmarshal(b, &res)
-				if verb == "deny" {
-					fmt.Fprintf(out, "denied %s\n", res.Name)
-					return nil
-				}
-				if res.GroupCreated {
-					fmt.Fprintf(out, "created group %q; this PC holds the group CA key\n", res.Group.Name)
-				}
-				fmt.Fprintf(out, "%s joined the group\n", res.Name)
-				return nil
-			}),
-		}
+				code = r.Code
+			}
+			var res struct {
+				Name         string    `json:"name"`
+				GroupCreated bool      `json:"group_created"`
+				Group        groupInfo `json:"group"`
+			}
+			var raw map[string]any
+			path := "/local/pair/requests/" + url.PathEscape(r.ID) + "/allow"
+			if err := n.local(cmd.Context(), http.MethodPost, path, map[string]string{"code": code, "fingerprint": r.Fingerprint}, &raw); err != nil {
+				return mapErr(err, "")
+			}
+			out := cmd.OutOrStdout()
+			if opts.JSON {
+				return printJSON(out, raw)
+			}
+			b, _ := json.Marshal(raw)
+			_ = json.Unmarshal(b, &res)
+			if res.GroupCreated {
+				fmt.Fprintf(out, "created group %q; this PC holds the group CA key\n", res.Group.Name)
+			}
+			fmt.Fprintf(out, "allowed %s; it joins once it is confirmed on %s\n", res.Name, res.Name)
+			return nil
+		}),
 	}
-	return []*cobra.Command{requests, decide("allow"), decide("deny")}
+	allow.Flags().StringVar(&code, "code", "", "the code the other PC shows (allows without asking)")
+
+	deny := &cobra.Command{
+		Use:   "deny <name|id>",
+		Short: "Refuse a PC that asked to join",
+		Args:  UsageArgs(cobra.ExactArgs(1)),
+		RunE: run(func(cmd *cobra.Command, n *node, args []string) error {
+			var raw map[string]any
+			path := "/local/pair/requests/" + url.PathEscape(args[0]) + "/deny"
+			if err := n.local(cmd.Context(), http.MethodPost, path, struct{}{}, &raw); err != nil {
+				return mapErr(err, "")
+			}
+			if opts.JSON {
+				return printJSON(cmd.OutOrStdout(), raw)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "denied %v\n", raw["name"])
+			return nil
+		}),
+	}
+	return []*cobra.Command{requests, allow, deny}
 }

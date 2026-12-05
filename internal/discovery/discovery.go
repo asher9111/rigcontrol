@@ -1,9 +1,13 @@
 // Package discovery implements signed LAN discovery beacons over UDP.
 //
-// Wire format: JSON Packet{Beacon, Sig}. Sig is an Ed25519 signature over
-// json.Marshal(Beacon) (struct field order is fixed, times are normalised to
-// UTC), made with the key of the certificate carried in Beacon.Cert. Verifiers
-// re-marshal the decoded Beacon, which is deterministic for this struct.
+// Wire format: JSON Packet{Beacon, Sig, Want}. Beacon is the JSON of a Beacon
+// and Sig an Ed25519 signature over exactly those bytes, made with the key of
+// the certificate carried in Beacon.Cert. Verifiers check the bytes as
+// received, so fields a verifier does not know do not break the signature.
+// (Nodes before Group and CA re-marshal the beacon they decoded instead, so
+// they reject beacons with fields they lack: periodic announcements keep the
+// old field set, and Group and CA go only into replies to queriers that ask
+// for them with Want.)
 package discovery
 
 import (
@@ -35,7 +39,7 @@ const (
 	maxSkew     = 5 * time.Minute
 	defaultIntv = 30 * time.Second
 	maxFound    = 256
-	replyRate   = 20 // replies per second, also the burst
+	replyRate   = 20 // replies per second, also the burst (members and others each)
 )
 
 var (
@@ -57,28 +61,44 @@ type Beacon struct {
 	Nonce string `json:",omitempty"`
 	// Group is the fingerprint of the sender's group CA key ("" when it is in
 	// no group) and CA whether the sender holds that CA key. Both are the
-	// sender's own claims, for display ("join this group via its main PC").
-	// Older nodes send neither; omitempty keeps their signed bytes unchanged.
+	// sender's own claims, for display ("join this group via its main PC"),
+	// and are sent only in replies to queries with Want (CA only to queriers
+	// in no group or in the sender's group).
 	Group string `json:",omitempty"`
 	CA    bool   `json:",omitempty"`
 }
 
-// Packet is the datagram: a Beacon and its signature.
-type Packet struct {
-	Beacon Beacon
-	Sig    []byte
-}
+// WantGroup in a query's Packet.Want asks for Group and CA in the replies.
+const WantGroup = "group"
 
-func signedBytes(b Beacon) []byte {
-	b.Time = b.Time.UTC()
-	out, _ := json.Marshal(b)
-	return out
+// Packet is the datagram: a Beacon's JSON and the signature over it.
+type Packet struct {
+	Beacon json.RawMessage
+	Sig    []byte
+	// Want, in queries, asks repliers for optional fields (WantGroup). It is
+	// not signed: it only selects what the signed reply carries.
+	Want string `json:",omitempty"`
 }
 
 // Sign signs b with key.
 func Sign(b Beacon, key ed25519.PrivateKey) Packet {
 	b.Time = b.Time.UTC()
-	return Packet{Beacon: b, Sig: ed25519.Sign(key, signedBytes(b))}
+	raw, _ := json.Marshal(b)
+	return Packet{Beacon: raw, Sig: ed25519.Sign(key, raw)}
+}
+
+// Decode returns the packet's beacon without verifying it.
+func (p Packet) Decode() (Beacon, error) {
+	var b Beacon
+	err := json.Unmarshal(p.Beacon, &b)
+	return b, err
+}
+
+// SelfSigned reports whether the beacon's certificate is self-signed: its
+// sender is in no group.
+func SelfSigned(b Beacon) bool {
+	c, err := x509.ParseCertificate(b.Cert)
+	return err == nil && c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature) == nil
 }
 
 // Verify checks a packet. A validly signed, fresh beacon from a cert that does
@@ -86,7 +106,10 @@ func Sign(b Beacon, key ed25519.PrivateKey) Packet {
 // callers can report an unpaired RigControl. A nil caCert (this machine is in
 // no group) makes every valid beacon a non-member's.
 func Verify(p Packet, caCert *x509.Certificate, revoked map[string]bool, now time.Time) (Beacon, error) {
-	b := p.Beacon
+	b, err := p.Decode()
+	if err != nil {
+		return Beacon{}, ErrBadSig
+	}
 	cert, err := x509.ParseCertificate(b.Cert)
 	if err != nil {
 		return Beacon{}, ErrBadSig
@@ -98,7 +121,7 @@ func Verify(p Packet, caCert *x509.Certificate, revoked map[string]bool, now tim
 	if !strings.EqualFold(b.Name, cert.Subject.CommonName) || b.Port < 1 || b.Port > 65535 {
 		return Beacon{}, ErrBadSig
 	}
-	if b.Fingerprint != identity.Fingerprint(pub) || !ed25519.Verify(pub, signedBytes(b), p.Sig) {
+	if b.Fingerprint != identity.Fingerprint(pub) || !ed25519.Verify(pub, p.Beacon, p.Sig) {
 		return Beacon{}, ErrBadSig
 	}
 	if d := now.Sub(b.Time); d > maxSkew || d < -maxSkew {
@@ -121,8 +144,12 @@ type Options struct {
 	ListenAddr string
 	Interval   time.Duration // default 30s
 	Targets    []string      // host:port; default broadcast addresses
-	// Self returns this node's signed announce packet (fresh Time).
+	// Self returns this node's signed announce packet (fresh Time), without
+	// Group and CA (see the package comment).
 	Self func() Packet
+	// Extra, when non-nil, gives Group and CA for replies to queries that
+	// want them.
+	Extra func() (group string, ca bool)
 	// Key signs query packets (Self().Beacon with Kind "query").
 	Key ed25519.PrivateKey
 	// CACert is this machine's group CA; nil when it is in no group (every
@@ -229,19 +256,47 @@ func DefaultTargets(port int) []string {
 	return out
 }
 
+// NewQuery is the query packet Query sends (asking for Group and CA).
+func (o Options) NewQuery(nonce string) Packet { return o.queryPacket(nonce) }
+
+// Answer is the reply Run sends to query q (verified here as Run does).
+func (o Options) Answer(q Packet) (Packet, error) {
+	b, err := Verify(q, o.CACert, o.revoked(), time.Now())
+	if err != nil && !errors.Is(err, ErrNotMember) {
+		return Packet{}, err
+	}
+	return o.replyPacket(b, q.Want == WantGroup, err == nil), nil
+}
+
+func (o Options) self() Beacon {
+	b, _ := o.Self().Decode()
+	return b
+}
+
 func (o Options) queryPacket(nonce string) Packet {
-	b := o.Self().Beacon
+	b := o.self()
 	b.Kind = KindQuery
 	b.Time = time.Now()
 	b.Nonce = nonce
-	return Sign(b, o.Key)
+	p := Sign(b, o.Key)
+	p.Want = WantGroup
+	return p
 }
 
-func (o Options) replyPacket(nonce string) Packet {
-	b := o.Self().Beacon
+// replyPacket answers query q (want: q asked for Group and CA; member: q is
+// from this group). CA is told only to a querier in no group, which is
+// looking for a PC to ask to join, and to members of this group (which name
+// the CA holder to PCs that ask them).
+func (o Options) replyPacket(q Beacon, want, member bool) Packet {
+	b := o.self()
 	b.Kind = KindAnnounce
 	b.Time = time.Now()
-	b.Nonce = nonce
+	b.Nonce = q.Nonce
+	if want && o.Extra != nil {
+		g, ca := o.Extra()
+		b.Group = g
+		b.CA = ca && g != "" && (member || SelfSigned(q))
+	}
 	return Sign(b, o.Key)
 }
 
@@ -307,8 +362,11 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
-	limiter := &bucket{tokens: replyRate, last: time.Now()}
-	selfFP := o.Self().Beacon.Fingerprint
+	// Separate buckets, so a flood of queries from outside the group cannot
+	// starve the replies to members.
+	members := &bucket{tokens: replyRate, last: time.Now()}
+	others := &bucket{tokens: replyRate, last: time.Now()}
+	selfFP := o.self().Fingerprint
 	buf := make([]byte, 65536)
 	for {
 		n, from, err := conn.ReadFromUDP(buf)
@@ -336,8 +394,12 @@ func Run(ctx context.Context, o Options) error {
 		if o.OnBeacon != nil {
 			o.OnBeacon(b, from.IP, member)
 		}
+		limiter := others
+		if member {
+			limiter = members
+		}
 		if b.Kind == KindQuery && limiter.take() {
-			send(conn, o.replyPacket(b.Nonce), []string{from.String()})
+			send(conn, o.replyPacket(b, p.Want == WantGroup, member), []string{from.String()})
 		}
 	}
 }
@@ -359,7 +421,7 @@ func Query(ctx context.Context, o Options, wait time.Duration) ([]Found, error) 
 	defer cancel()
 	go func() { <-ctx.Done(); conn.Close() }()
 
-	self := o.Self().Beacon.Fingerprint
+	self := o.self().Fingerprint
 	var res []Found
 	seen := map[string]bool{}
 	buf := make([]byte, 65536)

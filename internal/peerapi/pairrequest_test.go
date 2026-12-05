@@ -2,6 +2,8 @@ package peerapi_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -17,7 +19,6 @@ import (
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/peerapi/peertest"
 	"rigcontrol/internal/peers"
-	"rigcontrol/internal/trust"
 )
 
 // joinResult is what a RequestJoin running in the background ended with.
@@ -26,11 +27,13 @@ type joinResult struct {
 	err  error
 }
 
-// asking is a join request in flight.
+// asking is a join request in flight; the test answers its confirmation.
 type asking struct {
-	pending chan peerapi.PairPending
-	done    chan joinResult
-	cancel  context.CancelFunc
+	pending  chan peerapi.PairPending
+	approved chan struct{}
+	answer   chan bool
+	done     chan joinResult
+	cancel   context.CancelFunc
 }
 
 // ask starts j's join request to h in the background.
@@ -38,15 +41,28 @@ func ask(t *testing.T, j, h *peertest.Node, listenPort int) *asking {
 	t.Helper()
 	c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	a := &asking{pending: make(chan peerapi.PairPending, 1), done: make(chan joinResult, 1), cancel: cancel}
+	a := &asking{pending: make(chan peerapi.PairPending, 1), approved: make(chan struct{}, 1), answer: make(chan bool, 1),
+		done: make(chan joinResult, 1), cancel: cancel}
+	hooks := peerapi.JoinHooks{
+		Code:     func(p peerapi.PairPending) { a.pending <- p },
+		Approved: func() { a.approved <- struct{}{} },
+		Confirm: func(ctx context.Context) (bool, error) {
+			select {
+			case ok := <-a.answer:
+				return ok, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+	}
 	go func() {
-		host, err := peerapi.RequestJoin(c, j.Trust, h.Addr, h.Trust.Fingerprint(), j.Name, listenPort, func(p peerapi.PairPending) { a.pending <- p })
+		host, err := peerapi.RequestJoin(c, j.Trust, h.Addr, h.Trust.Fingerprint(), j.Name, listenPort, hooks)
 		a.done <- joinResult{host, err}
 	}()
 	return a
 }
 
-// waiting returns the host's first answer, failing if the request ended.
+// waiting returns the code event, failing if the request ended.
 func (a *asking) waiting(t *testing.T) peerapi.PairPending {
 	t.Helper()
 	select {
@@ -58,6 +74,18 @@ func (a *asking) waiting(t *testing.T) peerapi.PairPending {
 		t.Fatal("no answer from the host")
 	}
 	return peerapi.PairPending{}
+}
+
+// isApproved waits for the joiner to be asked to confirm.
+func (a *asking) isApproved(t *testing.T) {
+	t.Helper()
+	select {
+	case <-a.approved:
+	case r := <-a.done:
+		t.Fatalf("request ended before approval: %+v", r)
+	case <-time.After(10 * time.Second):
+		t.Fatal("joiner was never asked to confirm")
+	}
 }
 
 func (a *asking) result(t *testing.T) joinResult {
@@ -82,13 +110,22 @@ func withRegistry(t *testing.T, n *peertest.Node) *peers.Registry {
 	return reg
 }
 
-func decide(t *testing.T, h *peertest.Node, key string, o pairing.Outcome) error {
+func allow(t *testing.T, h *peertest.Node, key, code string) (peerapi.PairDecision, error) {
 	t.Helper()
-	_, err := h.Server.DecidePairRequest(ctx(t), key, o)
-	return err
+	return h.Server.DecidePairRequest(key, code, pairing.Allowed)
 }
 
-func TestPairRequest_AllowAdmitsOnSameStream(t *testing.T) {
+func argsText(m map[string]any) string {
+	var out []string
+	for k, v := range m {
+		out = append(out, k+"="+fmt.Sprint(v))
+	}
+	return strings.Join(out, " ")
+}
+
+// Allow on the host only approves: nothing is signed or registered until the
+// joiner's user confirms on the same stream.
+func TestPairRequest_AllowThenConfirmAdmits(t *testing.T) {
 	h := peertest.NewGroup(t, "holder")[0]
 	reg := withRegistry(t, h)
 	var mu sync.Mutex
@@ -109,12 +146,27 @@ func TestPairRequest_AllowAdmitsOnSameStream(t *testing.T) {
 		t.Fatalf("pending = %+v", list)
 	}
 	r := list[0]
-	if r.ID != p.ID || r.Code != p.Code || r.Name != "joiner" || r.Fingerprint != j.Trust.Fingerprint() || r.IP != "127.0.0.1" {
+	if r.ID != p.ID || r.Code != p.Code || r.Name != "joiner" || r.Fingerprint != j.Trust.Fingerprint() || r.IP != "127.0.0.1" || r.State != pairing.StateWaiting {
 		t.Fatalf("host sees %+v, joiner sees %+v", r, p)
 	}
-	if err := decide(t, h, "joiner", pairing.Allowed); err != nil {
-		t.Fatal(err)
+	if _, err := allow(t, h, "joiner", "000 000"); !errors.Is(err, peerapi.ErrWrongCode) && p.Code != "000 000" {
+		t.Fatalf("allow with another code: %v", err)
 	}
+	d, err := allow(t, h, "joiner", strings.ReplaceAll(p.Code, " ", ""))
+	if err != nil || d.GroupCreated || d.Request.State != pairing.StateApproved {
+		t.Fatalf("allow = %+v %v", d, err)
+	}
+	a.isApproved(t)
+	if j.Trust.IsMember() || len(reg.All()) != 0 {
+		t.Fatal("membership issued before the joiner confirmed")
+	}
+	if l := h.Server.PairRequests.List(); len(l) != 1 || l[0].State != pairing.StateApproved {
+		t.Fatalf("after allow: %+v", l)
+	}
+	if _, err := allow(t, h, p.ID, p.Code); !errors.Is(err, pairing.ErrNotWaiting) {
+		t.Fatalf("second allow: %v", err)
+	}
+	a.answer <- true
 	res := a.result(t)
 	if res.err != nil {
 		t.Fatal(res.err)
@@ -147,26 +199,43 @@ func TestPairRequest_AllowAdmitsOnSameStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ev *audit.Event
-	for i := range evs {
-		if evs[i].Action == "POST /v1/pair/request" {
-			ev = &evs[i]
+	var waiting, ended bool
+	for _, e := range evs {
+		if e.Action != "POST /v1/pair/request" || e.Peer != "joiner" || e.PeerFP != j.Trust.Fingerprint() {
+			continue
+		}
+		if strings.Contains(argsText(e.Args), p.Code) || e.Args["code"] != nil || e.Args["commit"] != nil || e.Args["nonce"] != nil {
+			t.Errorf("audit holds the code or nonces: %+v", e.Args)
+		}
+		switch e.Result {
+		case "waiting":
+			waiting = e.Args["id"] == p.ID && e.Args["name"] == "joiner"
+		case "200":
+			ended = e.Args["outcome"] == "allowed" && e.Args["approved"] == true
 		}
 	}
-	if ev == nil || ev.Peer != "joiner" || ev.PeerFP != j.Trust.Fingerprint() || ev.Args["outcome"] != "allowed" || ev.Args["name"] != "joiner" {
-		t.Fatalf("audit event %+v", ev)
-	}
-	if ev.Args["code"] != nil || strings.Contains(strings.Join(argsText(ev.Args), " "), p.Code) {
-		t.Errorf("audit holds the code: %+v", ev.Args)
+	if !waiting || !ended {
+		t.Fatalf("audit waiting=%v ended=%v in %+v", waiting, ended, evs)
 	}
 }
 
-func argsText(m map[string]any) []string {
-	var out []string
-	for k, v := range m {
-		out = append(out, k+"="+fmt.Sprint(v))
+func TestPairRequest_DeclineAfterAllowRegistersNothing(t *testing.T) {
+	h := peertest.NewGroup(t, "holder")[0]
+	reg := withRegistry(t, h)
+	j := peertest.Outsider(t, "joiner")
+	a := ask(t, j, h, 0)
+	p := a.waiting(t)
+	if _, err := allow(t, h, p.ID, p.Code); err != nil {
+		t.Fatal(err)
 	}
-	return out
+	a.isApproved(t)
+	a.answer <- false
+	if res := a.result(t); !errors.Is(res.err, peerapi.ErrJoinDeclined) {
+		t.Fatalf("result %+v", res)
+	}
+	if j.Trust.IsMember() || len(reg.All()) != 0 || len(h.Server.PairRequests.List()) != 0 {
+		t.Fatal("declined join left something behind")
+	}
 }
 
 func TestPairRequest_Deny(t *testing.T) {
@@ -175,7 +244,7 @@ func TestPairRequest_Deny(t *testing.T) {
 	j := peertest.Outsider(t, "joiner")
 	a := ask(t, j, h, 0)
 	p := a.waiting(t)
-	if err := decide(t, h, p.ID, pairing.Denied); err != nil {
+	if _, err := h.Server.DecidePairRequest(p.ID, "", pairing.Denied); err != nil {
 		t.Fatal(err)
 	}
 	if res := a.result(t); !errors.Is(res.err, peerapi.ErrJoinDenied) {
@@ -198,8 +267,10 @@ func (c *fakeClock) add(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func TestPairRequest_Expires(t *testing.T) {
+// The 10 minutes cover the joiner's confirmation too.
+func TestPairRequest_ExpiresWhileWaitingForConfirm(t *testing.T) {
 	h := peertest.NewGroup(t, "holder")[0]
+	reg := withRegistry(t, h)
 	clk := &fakeClock{t: time.Now()}
 	h.Server.PairRequests = pairing.NewRequests(clk.now)
 	j := peertest.Outsider(t, "joiner")
@@ -208,6 +279,10 @@ func TestPairRequest_Expires(t *testing.T) {
 	if !p.Expires.Equal(clk.now().Add(pairing.RequestTTL)) {
 		t.Errorf("expires %v", p.Expires)
 	}
+	if _, err := allow(t, h, p.ID, p.Code); err != nil {
+		t.Fatal(err)
+	}
+	a.isApproved(t)
 	clk.add(pairing.RequestTTL + time.Second)
 	if l := h.Server.PairRequests.List(); len(l) != 0 {
 		t.Fatalf("expired request listed: %+v", l)
@@ -215,10 +290,7 @@ func TestPairRequest_Expires(t *testing.T) {
 	if res := a.result(t); !errors.Is(res.err, peerapi.ErrJoinExpired) {
 		t.Fatalf("result %+v", res)
 	}
-	if err := decide(t, h, p.ID, pairing.Allowed); !errors.Is(err, pairing.ErrUnknownRequest) {
-		t.Fatalf("allow after expiry: %v", err)
-	}
-	if j.Trust.IsMember() {
+	if j.Trust.IsMember() || len(reg.All()) != 0 {
 		t.Fatal("expired joiner got in")
 	}
 }
@@ -233,49 +305,107 @@ func TestPairRequest_SameJoinerReplaces(t *testing.T) {
 	if res := first.result(t); !errors.Is(res.err, peerapi.ErrJoinReplaced) {
 		t.Fatalf("first result %+v", res)
 	}
-	if p1.Code == p2.Code && p1.ID == p2.ID {
+	if p1.ID == p2.ID {
 		t.Fatal("same request twice")
 	}
 	if l := h.Server.PairRequests.List(); len(l) != 1 || l[0].ID != p2.ID {
 		t.Fatalf("pending = %+v", l)
 	}
+	// Allow by name after the first was withdrawn binds to the second's code.
+	if _, err := allow(t, h, "joiner", p1.Code); p1.Code != p2.Code && !errors.Is(err, peerapi.ErrWrongCode) {
+		t.Fatalf("allow with the withdrawn request's code: %v", err)
+	}
 	second.cancel()
 }
 
-func TestPairRequest_CapOfFive(t *testing.T) {
+// Allow by name after the joiner withdrew finds nothing.
+func TestPairRequest_AllowAfterWithdraw(t *testing.T) {
 	h := peertest.NewGroup(t, "holder")[0]
-	for i := 0; i < pairing.MaxRequests; i++ {
+	j := peertest.Outsider(t, "joiner")
+	a := ask(t, j, h, 0)
+	p := a.waiting(t)
+	a.cancel()
+	a.result(t)
+	for deadline := time.Now().Add(5 * time.Second); len(h.Server.PairRequests.List()) != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("host still lists the withdrawn request")
+		}
+	}
+	if _, err := allow(t, h, "joiner", p.Code); !errors.Is(err, pairing.ErrUnknownRequest) {
+		t.Fatalf("allow after withdraw: %v", err)
+	}
+}
+
+func TestPairRequest_CapPerAddress(t *testing.T) {
+	h := peertest.NewGroup(t, "holder")[0]
+	for i := 0; i < pairing.MaxRequestsPerIP; i++ {
 		ask(t, peertest.Outsider(t, "pc"+string(rune('a'+i))), h, 0).waiting(t)
 	}
-	j := peertest.Outsider(t, "sixth")
-	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "sixth", 0, nil)
+	j := peertest.Outsider(t, "third")
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "third", 0, peerapi.JoinHooks{})
 	wantPeerError(t, err, http.StatusTooManyRequests, peerapi.CodeTooManyRequests, nil)
 }
 
 func TestPairRequest_AlreadyMember(t *testing.T) {
 	g := peertest.NewGroup(t, "holder", "member")
-	_, err := peerapi.RequestJoin(ctx(t), g[1].Trust, g[0].Addr, g[0].Trust.Fingerprint(), "member", 0, nil)
+	_, err := peerapi.RequestJoin(ctx(t), g[1].Trust, g[0].Addr, g[0].Trust.Fingerprint(), "member", 0, peerapi.JoinHooks{})
 	wantPeerError(t, err, http.StatusConflict, peerapi.CodeAlreadyMember, nil)
 	if len(g[0].Server.PairRequests.List()) != 0 {
 		t.Fatal("member's request was queued")
 	}
 }
 
-// A member that does not hold the CA key queues requests but cannot allow
-// them; the request keeps waiting.
-func TestPairRequest_NotCAHolderCannotAllow(t *testing.T) {
+// A member without the CA key refuses join requests up front, naming the PC
+// that can let others in.
+func TestPairRequest_NotCAHolderRefusesUpFront(t *testing.T) {
 	g := peertest.NewGroup(t, "holder", "member")
 	m := g[1]
+	m.Server.CAHolderName = func() string { return "holder" }
 	j := peertest.Outsider(t, "joiner")
-	a := ask(t, j, m, 0)
-	p := a.waiting(t)
-	if err := decide(t, m, p.ID, pairing.Allowed); !errors.Is(err, trust.ErrNotCAHolder) {
-		t.Fatalf("allow on a non-holder: %v", err)
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, m.Addr, m.Trust.Fingerprint(), "joiner", 0, peerapi.JoinHooks{})
+	wantPeerError(t, err, http.StatusConflict, peerapi.CodeNotCAHolder, nil)
+	if e := asPeerError(t, err); e.CAHolder != "holder" || !strings.Contains(e.Message, "holder") {
+		t.Fatalf("error %+v", e)
 	}
-	if l := m.Server.PairRequests.List(); len(l) != 1 {
-		t.Fatalf("request gone: %+v", l)
+	if len(m.Server.PairRequests.List()) != 0 {
+		t.Fatal("request queued on a member")
 	}
-	a.cancel()
+}
+
+// Two Allows at once on a PC in no group create one group for both.
+func TestPairRequest_ConcurrentAllowsOnGrouplessHost(t *testing.T) {
+	h := peertest.Outsider(t, "desk")
+	withRegistry(t, h)
+	j1, j2 := peertest.Outsider(t, "lap1"), peertest.Outsider(t, "lap2")
+	a1, a2 := ask(t, j1, h, 0), ask(t, j2, h, 0)
+	p1, p2 := a1.waiting(t), a2.waiting(t)
+	var wg sync.WaitGroup
+	ds := make([]peerapi.PairDecision, 2)
+	errs := make([]error, 2)
+	for i, p := range []peerapi.PairPending{p1, p2} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ds[i], errs[i] = h.Server.DecidePairRequest(p.ID, p.Code, pairing.Allowed)
+		}()
+	}
+	wg.Wait()
+	if errs[0] != nil || errs[1] != nil || ds[0].GroupCreated == ds[1].GroupCreated {
+		t.Fatalf("decisions %+v errors %v", ds, errs)
+	}
+	for _, a := range []*asking{a1, a2} {
+		a.isApproved(t)
+		a.answer <- true
+		if res := a.result(t); res.err != nil {
+			t.Fatal(res.err)
+		}
+	}
+	if !h.Trust.IsCAHolder() || !j1.Trust.CACert().Equal(h.Trust.CACert()) || !j2.Trust.CACert().Equal(h.Trust.CACert()) {
+		t.Fatal("joiners are not in the host's one group")
+	}
+	if cn := h.Trust.CACert().Subject.CommonName; cn != "desk" {
+		t.Errorf("group name %q", cn)
+	}
 }
 
 func TestPairRequest_RateLimitedPerAddress(t *testing.T) {
@@ -286,7 +416,7 @@ func TestPairRequest_RateLimitedPerAddress(t *testing.T) {
 		err := c.Do(ctx(t), http.MethodPost, "/v1/pair/request", map[string]string{"name": "-bad"}, nil)
 		wantPeerError(t, err, http.StatusBadRequest, peerapi.CodeBadRequest, nil)
 	}
-	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0, nil)
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0, peerapi.JoinHooks{})
 	wantPeerError(t, err, http.StatusTooManyRequests, peerapi.CodeRateLimited, nil)
 }
 
@@ -295,7 +425,7 @@ func TestPairRequest_LANOnly(t *testing.T) {
 	var seen []string
 	h.Server.SourceAllowed = func(ip net.IP) bool { seen = append(seen, ip.String()); return false }
 	j := peertest.Outsider(t, "joiner")
-	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0, nil)
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0, peerapi.JoinHooks{})
 	wantPeerError(t, err, http.StatusForbidden, peerapi.CodeForbidden, nil)
 	if len(seen) != 1 || seen[0] != "127.0.0.1" {
 		t.Fatalf("source check saw %v", seen)
@@ -311,12 +441,71 @@ func TestPairRequest_PinsHost(t *testing.T) {
 	h := peertest.NewGroup(t, "holder")[0]
 	j := peertest.Outsider(t, "joiner")
 	relay := startRelay(t, h)
-	_, err := peerapi.RequestJoin(ctx(t), j.Trust, relay, h.Trust.Fingerprint(), "joiner", 0, nil)
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, relay, h.Trust.Fingerprint(), "joiner", 0, peerapi.JoinHooks{})
 	if !errors.Is(err, peerapi.ErrWrongMachine) {
 		t.Fatalf("relay: %v", err)
 	}
 	if len(h.Server.PairRequests.List()) != 0 {
 		t.Fatal("relayed request queued")
+	}
+}
+
+// A host whose code differs from the joiner's (as a relay's would) makes the
+// joiner give up before showing anything.
+func TestPairRequest_CodeMismatchAborts(t *testing.T) {
+	fake := func(_ string, next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/pair/request" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			dec := json.NewDecoder(r.Body)
+			var hello map[string]any
+			if dec.Decode(&hello) != nil {
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			enc := json.NewEncoder(w)
+			_ = enc.Encode(map[string]any{"phase": "nonce", "nonce": pairing.NewNonce()})
+			http.NewResponseController(w).Flush()
+			var reveal map[string]any
+			if dec.Decode(&reveal) != nil {
+				return
+			}
+			_ = enc.Encode(map[string]any{"phase": "code", "id": "x", "code": "not a code"})
+			http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		})
+	}
+	h := peertest.NewGroupWith(t, fake, "holder")[0]
+	j := peertest.Outsider(t, "joiner")
+	shown := false
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0,
+		peerapi.JoinHooks{Code: func(peerapi.PairPending) { shown = true }})
+	if !errors.Is(err, peerapi.ErrCodeMismatch) || shown {
+		t.Fatalf("err %v, code shown %v", err, shown)
+	}
+}
+
+// An "allowed" event whose host certificate is for another key than the one
+// on the connection is refused.
+func TestAcceptPairEvent_HostCertForAnotherKey(t *testing.T) {
+	g := peertest.NewGroup(t, "holder", "other")
+	h, other := g[0], g[1]
+	j := peertest.Outsider(t, "joiner")
+	cert, err := h.Trust.SignJoiner(j.Trust.Identity().Key.Public().(ed25519.PublicKey), "joiner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, rl := h.Trust.CACert(), h.Trust.Revocations()
+	tlsHost := h.Trust.Identity().Cert
+	_, err = peerapi.AcceptPairEvent(j.Trust, cert.Raw, ca.Raw, other.Trust.Identity().Cert.Raw, rl, tlsHost, h.Addr, h.Trust.Fingerprint())
+	if err == nil || !strings.Contains(err.Error(), "another key") || j.Trust.IsMember() {
+		t.Fatalf("host cert for another key: %v", err)
+	}
+	// The host's own member certificate is accepted.
+	if _, err := peerapi.AcceptPairEvent(j.Trust, cert.Raw, ca.Raw, tlsHost.Raw, rl, tlsHost, h.Addr, h.Trust.Fingerprint()); err != nil || !j.Trust.IsMember() {
+		t.Fatalf("own cert: %v", err)
 	}
 }
 
@@ -335,7 +524,20 @@ func TestPairRequest_JoinerCancels(t *testing.T) {
 			t.Fatal("host still lists the cancelled request")
 		}
 	}
-	if err := decide(t, h, p.ID, pairing.Allowed); !errors.Is(err, pairing.ErrUnknownRequest) {
+	if _, err := allow(t, h, p.ID, p.Code); !errors.Is(err, pairing.ErrUnknownRequest) {
 		t.Fatalf("allow after cancel: %v", err)
 	}
+}
+
+// Shutting the host down ends waiting requests with shutting_down.
+func TestPairRequest_EndStreams(t *testing.T) {
+	h := peertest.NewGroup(t, "holder")[0]
+	j := peertest.Outsider(t, "joiner")
+	a := ask(t, j, h, 0)
+	a.waiting(t)
+	h.Server.EndStreams()
+	res := a.result(t)
+	wantPeerError(t, res.err, http.StatusServiceUnavailable, peerapi.CodeShuttingDown, nil)
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0, peerapi.JoinHooks{})
+	wantPeerError(t, err, http.StatusServiceUnavailable, peerapi.CodeShuttingDown, nil)
 }
