@@ -45,6 +45,9 @@ func (f *fakeDesktop) Screenshot(_ context.Context, m int) ([]byte, desktop.Rect
 	f.shotMon = m
 	return []byte("\x89PNG\r\n\x1a\nfake"), desktop.Rect{X: -1920, Y: 0, W: 3840, H: 1080}, nil
 }
+func (f *fakeDesktop) Thumbnail(context.Context, int, int) ([]byte, desktop.Rect, error) {
+	return nil, desktop.Rect{}, desktop.ErrUnsupported
+}
 func (f *fakeDesktop) Input(_ context.Context, ev desktop.InputEvent) error {
 	f.gotEv = ev
 	return f.inputErr

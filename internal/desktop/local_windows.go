@@ -36,11 +36,13 @@ const (
 	monitorPrimary    = 1
 )
 
-type local struct{}
+// Local is the in-process Windows desktop: Desktop and Live over the real
+// screen, input and clipboard.
+type Local struct{}
 
 // NewLocal returns the in-process Windows desktop backend. It is cheap and
 // has no side effects until a method is called.
-func NewLocal() Desktop { return local{} }
+func NewLocal() *Local { return &Local{} }
 
 // onInputDesktop runs fn on the current input desktop, mapping the shared
 // helper's error onto this package's ErrNoDesktop.
@@ -98,7 +100,8 @@ func enumMonitors() ([]Monitor, error) {
 	return out, nil
 }
 
-func (local) Monitors(ctx context.Context) ([]Monitor, error) {
+// Monitors implements Desktop.
+func (*Local) Monitors(ctx context.Context) ([]Monitor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -107,11 +110,43 @@ func (local) Monitors(ctx context.Context) ([]Monitor, error) {
 	return out, err
 }
 
-func (local) Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error) {
+// Screenshot implements Desktop.
+func (*Local) Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error) {
+	img, rect, err := capture(ctx, monitor)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
+		return nil, Rect{}, err
+	}
+	return buf.Bytes(), rect, nil
+}
+
+// Thumbnail implements Desktop.
+func (*Local) Thumbnail(ctx context.Context, monitor, maxw int) ([]byte, Rect, error) {
+	if err := checkThumbnailWidth(maxw); err != nil {
+		return nil, Rect{}, err
+	}
+	img, rect, err := capture(ctx, monitor)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	b, err := encodeThumbnail(img, maxw)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	return b, rect, nil
+}
+
+// capture grabs monitor (-1 = the whole virtual desktop) of the input
+// desktop with GDI.
+func capture(ctx context.Context, monitor int) (*image.RGBA, Rect, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, Rect{}, err
 	}
-	var data []byte
+	var img *image.RGBA
 	var rect Rect
 	err := onInputDesktop(func() error {
 		rect = virtualRect()
@@ -128,25 +163,18 @@ func (local) Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error) 
 		if rect.W <= 0 || rect.H <= 0 {
 			return fmt.Errorf("desktop: empty capture area %+v", rect)
 		}
-		img, err := screen.CaptureGDI(image.Rect(rect.X, rect.Y, rect.X+rect.W, rect.Y+rect.H))
-		if err != nil {
-			return err
-		}
-		var buf bytes.Buffer
-		enc := png.Encoder{CompressionLevel: png.BestSpeed}
-		if err := enc.Encode(&buf, img); err != nil {
-			return err
-		}
-		data = buf.Bytes()
-		return nil
+		var err error
+		img, err = screen.CaptureGDI(image.Rect(rect.X, rect.Y, rect.X+rect.W, rect.Y+rect.H))
+		return err
 	})
 	if err != nil {
 		return nil, Rect{}, err
 	}
-	return data, rect, nil
+	return img, rect, nil
 }
 
-func (local) Input(ctx context.Context, ev InputEvent) error {
+// Input implements Desktop.
+func (*Local) Input(ctx context.Context, ev InputEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

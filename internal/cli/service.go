@@ -40,7 +40,7 @@ var (
 	agentSession  = session.ActiveSession
 	waitParent    = winsvc.WaitProcess
 	listenAgent   = winsvc.ListenAgentPipe
-	agentDesktop  = desktop.NewLocal
+	agentDesktop  = func() desktop.Desktop { return desktop.NewLocal() }
 	secureDataDir = acl.SecureDataDir
 )
 
@@ -246,7 +246,7 @@ func runAgent(ctx context.Context, pipe string, parent int) error {
 			cancel()
 		}()
 	}
-	return desktop.ServeAgent(ctx, ln, agentDesktop())
+	return desktop.ServeAgent(ctx, ln, agentDesktop(), desktop.AgentOptions{})
 }
 
 // readConfig and warnOut are seams for tests.

@@ -49,6 +49,12 @@ type Desktop interface {
 	// Screenshot returns a PNG and the rectangle it covers. monitor = -1 means
 	// the whole virtual desktop.
 	Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error)
+	// Thumbnail returns a JPEG (quality 70) of monitor (-1 = the whole
+	// virtual desktop) scaled to at most maxw pixels wide, keeping the
+	// aspect ratio and never enlarging, plus the rectangle it covers. It is
+	// scaled where the screen is, so only a small image crosses the network.
+	// maxw must be ThumbnailMinWidth..ThumbnailMaxWidth.
+	Thumbnail(ctx context.Context, monitor, maxw int) ([]byte, Rect, error)
 	Input(ctx context.Context, ev InputEvent) error
 }
 

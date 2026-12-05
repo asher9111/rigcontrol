@@ -4,13 +4,25 @@ package desktop
 
 import "context"
 
-type unsupported struct{}
+// Local is the in-process desktop; off Windows every Desktop method returns
+// ErrUnsupported.
+type Local struct{}
 
 // NewLocal returns a Desktop whose methods all return ErrUnsupported.
-func NewLocal() Desktop { return unsupported{} }
+func NewLocal() *Local { return &Local{} }
 
-func (unsupported) Monitors(context.Context) ([]Monitor, error) { return nil, ErrUnsupported }
-func (unsupported) Screenshot(context.Context, int) ([]byte, Rect, error) {
+// Monitors implements Desktop.
+func (*Local) Monitors(context.Context) ([]Monitor, error) { return nil, ErrUnsupported }
+
+// Screenshot implements Desktop.
+func (*Local) Screenshot(context.Context, int) ([]byte, Rect, error) {
 	return nil, Rect{}, ErrUnsupported
 }
-func (unsupported) Input(context.Context, InputEvent) error { return ErrUnsupported }
+
+// Thumbnail implements Desktop.
+func (*Local) Thumbnail(context.Context, int, int) ([]byte, Rect, error) {
+	return nil, Rect{}, ErrUnsupported
+}
+
+// Input implements Desktop.
+func (*Local) Input(context.Context, InputEvent) error { return ErrUnsupported }

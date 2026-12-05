@@ -53,6 +53,10 @@ func (f *fakeDesktop) Screenshot(ctx context.Context, monitor int) ([]byte, Rect
 	return f.png, f.rect, f.err
 }
 
+func (f *fakeDesktop) Thumbnail(context.Context, int, int) ([]byte, Rect, error) {
+	return nil, Rect{}, errors.New("fakeDesktop: no thumbnails")
+}
+
 func (f *fakeDesktop) Input(_ context.Context, ev InputEvent) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -98,11 +102,17 @@ func pipeDialer(name string) func(context.Context) (net.Conn, error) {
 // startAgent serves d on a test pipe until the test ends.
 func startAgent(t *testing.T, d Desktop) (string, <-chan error, context.CancelFunc) {
 	t.Helper()
+	return startAgentWith(t, d, AgentOptions{})
+}
+
+// startAgentWith serves d with opts on a test pipe until the test ends.
+func startAgentWith(t *testing.T, d Desktop, opts AgentOptions) (string, <-chan error, context.CancelFunc) {
+	t.Helper()
 	ln, name := testPipe(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	stopped := make(chan struct{})
-	go func() { done <- ServeAgent(ctx, ln, d); close(stopped) }()
+	go func() { done <- ServeAgent(ctx, ln, d, opts); close(stopped) }()
 	t.Cleanup(func() {
 		cancel()
 		select {

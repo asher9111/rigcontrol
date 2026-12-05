@@ -17,6 +17,9 @@ func (r *recDesktop) Monitors(context.Context) ([]Monitor, error) { return nil, 
 func (r *recDesktop) Screenshot(context.Context, int) ([]byte, Rect, error) {
 	return nil, Rect{}, nil
 }
+func (r *recDesktop) Thumbnail(context.Context, int, int) ([]byte, Rect, error) {
+	return nil, Rect{}, nil
+}
 func (r *recDesktop) Input(ctx context.Context, ev InputEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err

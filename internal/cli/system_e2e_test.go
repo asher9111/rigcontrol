@@ -86,6 +86,10 @@ func (f *fakeDesk) Screenshot(_ context.Context, m int) ([]byte, desktop.Rect, e
 	return b.Bytes(), desktop.Rect{X: -1920, Y: 0, W: 3840, H: 1080}, nil
 }
 
+func (f *fakeDesk) Thumbnail(context.Context, int, int) ([]byte, desktop.Rect, error) {
+	return nil, desktop.Rect{}, desktop.ErrUnsupported
+}
+
 func (f *fakeDesk) Input(_ context.Context, ev desktop.InputEvent) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
