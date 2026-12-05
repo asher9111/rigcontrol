@@ -79,6 +79,7 @@ func NewServer(o Options) (*Server, error) {
 	s.mux.HandleFunc("/api/theme", methods(map[string]http.HandlerFunc{"GET": s.getTheme}))
 	s.mux.HandleFunc("/api/machines", methods(map[string]http.HandlerFunc{"GET": s.getMachines}))
 	s.mux.HandleFunc("/api/open", methods(map[string]http.HandlerFunc{"POST": s.postOpen}))
+	s.registerMain()
 	return s, nil
 }
 
@@ -257,6 +258,7 @@ func (s *Server) postOpen(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Window  string `json:"window"`
 		Machine string `json:"machine"`
+		Mode    string `json:"mode"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON")
@@ -267,8 +269,14 @@ func (s *Server) postOpen(w http.ResponseWriter, r *http.Request) {
 	case in.Window == "session" && !rpath.ValidName(in.Machine):
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid machine name")
 		return
+	case in.Window == "session" && in.Mode != "" && in.Mode != "control" && in.Mode != "view":
+		writeErr(w, http.StatusBadRequest, "bad_request", `mode must be "control" or "view"`)
+		return
 	case in.Window == "session":
 		args = []string{"--session", in.Machine}
+		if in.Mode == "view" {
+			args = append(args, "--view-only")
+		}
 	case in.Window == "files":
 		args = []string{"--files"}
 	default:
