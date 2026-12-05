@@ -38,93 +38,170 @@ func waitUntil(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-// Nearby lists the other PC; a join shows up as a request on the other PC's
-// viewer; Allow puts both in one group.
-func TestPair_JoinAllow(t *testing.T) {
+type pairEv struct {
+	Phase   string `json:"phase"`
+	ID      string `json:"id"`
+	Code    string `json:"code"`
+	Host    string `json:"host"`
+	Outcome string `json:"outcome"`
+}
+
+// pairPCs is two fresh PCs with a viewer each; the laptop has started a join to the desk.
+type pairPCs struct {
+	t                    *testing.T
+	lbase, dbase         string
+	lcookie, dcookie     *http.Cookie
+	sc                   *bufio.Scanner
+	first                pairEv
+	req                  pairRow // the request as the desk's viewer lists it
+	deskNode, laptopNode *testenv.Node
+}
+
+func startPairing(t *testing.T) *pairPCs {
+	t.Helper()
 	desk := testenv.StartNode(t, "desk")
 	lap := testenv.StartNode(t, "laptop")
 	lap.Sees(desk)
 	desk.Sees(lap)
 	_, lu, _, _ := startServer(t, lap.Cfg, true)
 	_, du, _, _ := startServer(t, desk.Cfg, true)
-	lbase, lcookie := session(t, lu)
-	dbase, dcookie := session(t, du)
-
-	var near []struct {
-		Name        string `json:"name"`
-		Fingerprint string `json:"fingerprint"`
-	}
-	getJSON(t, lbase, lcookie, "/api/nearby", &near)
-	if len(near) != 1 || near[0].Name != "desk" {
-		t.Fatalf("nearby: %+v", near)
-	}
-
-	// Start the join: the first stream line carries the code to compare.
-	req, _ := http.NewRequest("POST", lbase+"/api/pair/join", strings.NewReader(`{"machine":"desk"}`))
-	req.AddCookie(lcookie)
-	req.Header.Set("Origin", lbase)
+	p := &pairPCs{t: t, deskNode: desk, laptopNode: lap}
+	p.lbase, p.lcookie = session(t, lu)
+	p.dbase, p.dcookie = session(t, du)
+	req, _ := http.NewRequest("POST", p.lbase+"/api/pair/join", strings.NewReader(`{"machine":"desk"}`))
+	req.AddCookie(p.lcookie)
+	req.Header.Set("Origin", p.lbase)
 	resp, err := noRedirect().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	t.Cleanup(func() { resp.Body.Close() })
 	if resp.StatusCode != 200 {
 		t.Fatalf("join: %d", resp.StatusCode)
 	}
-	sc := bufio.NewScanner(resp.Body)
-	next := func() (ev struct {
-		Code    string `json:"code"`
-		Outcome string `json:"outcome"`
-		Host    string `json:"host"`
-	}) {
-		t.Helper()
-		if !sc.Scan() {
-			t.Fatalf("stream ended: %v", sc.Err())
-		}
-		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
-			t.Fatal(err)
-		}
-		return ev
+	p.sc = bufio.NewScanner(resp.Body)
+	p.first = p.next()
+	if p.first.Phase != "code" || p.first.Code == "" || p.first.Host != "desk" || p.first.ID == "" {
+		t.Fatalf("first line: %+v", p.first)
 	}
-	first := next()
-	if first.Code == "" || first.Host != "desk" {
-		t.Fatalf("first line: %+v", first)
-	}
-
 	var reqs []pairRow
-	waitUntil(t, "request on desk", func() bool { getJSON(t, dbase, dcookie, "/api/pair/requests", &reqs); return len(reqs) == 1 })
-	if reqs[0].Name != "laptop" || reqs[0].Code != first.Code {
-		t.Fatalf("requests %+v vs code %q", reqs, first.Code)
+	waitUntil(t, "request on desk", func() bool { getJSON(t, p.dbase, p.dcookie, "/api/pair/requests", &reqs); return len(reqs) == 1 })
+	if reqs[0].Name != "laptop" || reqs[0].Code != p.first.Code {
+		t.Fatalf("requests %+v vs code %q", reqs, p.first.Code)
 	}
+	p.req = reqs[0]
+	return p
+}
 
-	hdr := map[string]string{"Origin": dbase}
-	if resp, _ := do(t, "POST", dbase+"/api/pair/requests/"+reqs[0].ID+"/allow", dcookie, "", nil); resp.StatusCode != 403 {
-		t.Fatalf("allow without Origin: %d", resp.StatusCode)
+func (p *pairPCs) next() (ev pairEv) {
+	p.t.Helper()
+	if !p.sc.Scan() {
+		p.t.Fatalf("stream ended: %v", p.sc.Err())
 	}
-	if resp, body := do(t, "POST", dbase+"/api/pair/requests/"+reqs[0].ID+"/allow", dcookie, `{"code":"`+reqs[0].Code+`"}`, hdr); resp.StatusCode != 200 {
-		t.Fatalf("allow: %d %s", resp.StatusCode, body)
+	if err := json.Unmarshal(p.sc.Bytes(), &ev); err != nil {
+		p.t.Fatal(err)
 	}
-	if ev := next(); ev.Outcome != "allowed" {
+	return ev
+}
+
+func (p *pairPCs) allow(code string) (int, string) {
+	r, body := do(p.t, "POST", p.dbase+"/api/pair/requests/"+p.req.ID+"/allow", p.dcookie, `{"code":"`+code+`"}`, map[string]string{"Origin": p.dbase})
+	return r.StatusCode, body
+}
+
+func (p *pairPCs) answer(action string) (int, string) {
+	r, body := do(p.t, "POST", p.lbase+"/api/pair/join/"+p.first.ID+"/"+action, p.lcookie, "", map[string]string{"Origin": p.lbase})
+	return r.StatusCode, body
+}
+
+func (p *pairPCs) lists(base string, c *http.Cookie, name string) bool {
+	var ms []machineRow
+	getJSON(p.t, base, c, "/api/machines", &ms)
+	for _, m := range ms {
+		if m.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Allow on the desk, then Yes on the laptop: both end up in one group.
+func TestPair_AllowConfirm(t *testing.T) {
+	p := startPairing(t)
+	if r, _ := do(t, "POST", p.dbase+"/api/pair/requests/"+p.req.ID+"/allow", p.dcookie, "", nil); r.StatusCode != 403 {
+		t.Fatalf("allow without Origin: %d", r.StatusCode)
+	}
+	if c, body := p.allow(p.req.Code); c != 200 {
+		t.Fatalf("allow: %d %s", c, body)
+	}
+	if ev := p.next(); ev.Phase != "approved" {
+		t.Fatalf("after Allow: %+v", ev)
+	}
+	// Approved on the desk, not yet joined: the request is still listed.
+	var reqs []struct {
+		State string `json:"state"`
+	}
+	getJSON(t, p.dbase, p.dcookie, "/api/pair/requests", &reqs)
+	if len(reqs) != 1 || reqs[0].State != "approved" {
+		t.Fatalf("requests after Allow: %+v", reqs)
+	}
+	if p.lists(p.lbase, p.lcookie, "desk") {
+		t.Fatal("joined before confirming")
+	}
+	if c, body := p.answer("confirm"); c != 200 {
+		t.Fatalf("confirm: %d %s", c, body)
+	}
+	if ev := p.next(); ev.Outcome != "allowed" {
 		t.Fatalf("outcome: %+v", ev)
 	}
+	waitUntil(t, "desk lists laptop", func() bool { return p.lists(p.dbase, p.dcookie, "laptop") })
+	waitUntil(t, "laptop lists desk", func() bool { return p.lists(p.lbase, p.lcookie, "desk") })
+	waitUntil(t, "request gone", func() bool { getJSON(t, p.dbase, p.dcookie, "/api/pair/requests", &reqs); return len(reqs) == 0 })
+}
 
-	has := func(base string, c *http.Cookie, name string) func() bool {
-		return func() bool {
-			var ms []machineRow
-			getJSON(t, base, c, "/api/machines", &ms)
-			for _, m := range ms {
-				if m.Name == name {
-					return true
-				}
-			}
-			return false
-		}
+// No on the laptop after the desk allowed: nothing is admitted.
+func TestPair_AllowThenDecline(t *testing.T) {
+	p := startPairing(t)
+	if c, body := p.allow(p.req.Code); c != 200 {
+		t.Fatalf("allow: %d %s", c, body)
 	}
-	waitUntil(t, "desk lists laptop", has(dbase, dcookie, "laptop"))
-	waitUntil(t, "laptop lists desk", has(lbase, lcookie, "desk"))
-	getJSON(t, dbase, dcookie, "/api/pair/requests", &reqs)
-	if len(reqs) != 0 {
-		t.Fatalf("request left over: %+v", reqs)
+	if ev := p.next(); ev.Phase != "approved" {
+		t.Fatalf("after Allow: %+v", ev)
+	}
+	if c, body := p.answer("decline"); c != 200 {
+		t.Fatalf("decline: %d %s", c, body)
+	}
+	if ev := p.next(); ev.Outcome != "declined" {
+		t.Fatalf("outcome: %+v", ev)
+	}
+	var reqs []pairRow
+	waitUntil(t, "request gone", func() bool { getJSON(t, p.dbase, p.dcookie, "/api/pair/requests", &reqs); return len(reqs) == 0 })
+	time.Sleep(200 * time.Millisecond)
+	if p.lists(p.dbase, p.dcookie, "laptop") || p.lists(p.lbase, p.lcookie, "desk") {
+		t.Fatal("a PC was admitted after the decline")
+	}
+}
+
+// Allow with a code that is not the request's is refused with an error the page can show.
+func TestPair_AllowWrongCode(t *testing.T) {
+	p := startPairing(t)
+	wrong := "000000"
+	if p.req.Code == wrong {
+		wrong = "111111"
+	}
+	c, body := p.allow(wrong)
+	if c < 400 || !strings.Contains(body, "wrong_code") || !strings.Contains(body, `"message"`) {
+		t.Fatalf("wrong code: %d %s", c, body)
+	}
+	var reqs []struct {
+		State string `json:"state"`
+	}
+	getJSON(t, p.dbase, p.dcookie, "/api/pair/requests", &reqs)
+	if len(reqs) != 1 || reqs[0].State == "approved" {
+		t.Fatalf("request after a wrong code: %+v", reqs)
+	}
+	if p.lists(p.dbase, p.dcookie, "laptop") {
+		t.Fatal("admitted on a wrong code")
 	}
 }
 

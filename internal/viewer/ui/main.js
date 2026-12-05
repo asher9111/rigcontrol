@@ -477,7 +477,7 @@ async function startJoin(n) {
       rest = got.rest;
       for (const ev of got.events) {
         if (ev.outcome) { finish(joinResult(ev, host)); return; }
-        if (ev.phase === 'code' || (!ev.phase && ev.code)) {
+        if (ev.phase === 'code') {
           // Exactly the PC the code event names, never the one that was clicked.
           host = ev.host || host;
           joinID = ev.id || joinID;

@@ -83,3 +83,11 @@ test('decideError', () => {
   assert.match(decideError({ status: 404, message: 'x' }), /gone/);
   assert.equal(decideError({ message: 'boom' }), 'boom');
 });
+
+test('joinResult shows stream errors, shutting_down plainly', () => {
+  const e = joinResult({ outcome: 'error', error: { code: 'shutting_down', message: 'x' } }, 'desk');
+  assert.equal(e.kind, 'error');
+  assert.match(e.text, /^RigControl on desk is restarting .* try again in a minute\.$/);
+  assert.equal(joinResult({ outcome: 'error', error: { code: 'unreachable', message: 'desk is unreachable' } }, 'desk').text, 'desk is unreachable');
+  assert.equal(joinResult({ outcome: 'error' }, 'desk').text, 'Joining failed.');
+});

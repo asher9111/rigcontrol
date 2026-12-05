@@ -38,6 +38,9 @@ export function joinResult(ev, host) {
     case 'expired': return { kind: 'no', text: 'No answer from ' + h + ' within 10 minutes.' };
     case 'replaced': return { kind: 'close', text: '' };
     case 'declined': return { kind: 'no', text: 'Cancelled. This PC was not added.' };
+    case 'error':
+      if (ev.error && ev.error.code === 'shutting_down') return { kind: 'error', text: 'RigControl on ' + h + ' is restarting ' + String.fromCharCode(8212) + ' try again in a minute.' };
+      return { kind: 'error', text: (ev.error && ev.error.message) || 'Joining failed.' };
     default: return { kind: 'error', text: (ev.error && ev.error.message) || 'Joining failed.' };
   }
 }
