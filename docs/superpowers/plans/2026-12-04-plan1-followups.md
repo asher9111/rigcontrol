@@ -130,7 +130,7 @@ Rulings made during the Plan 3 build, then reviewer findings judged minor.
 
 - Task 1: extra payload copy in `Writer.send`; dead code in `TestReader_LargeDeclaredLengthShortData`.
 - Task 2: GDI raw diff includes the alpha byte (possible spurious dirty tile); no direct test of still frame giving nil and no allocation.
-- Task 3: a failed DXGI retry (e.g. access lost at the logon screen, format error, unsupported on RDP or basic adapter) recreates the GDI capturer and resends a full frame every 2 s; keep the GDI capturer across failed retries. Check this at the final review.
+- Task 3: a failed DXGI retry (e.g. access lost at the logon screen, format error, unsupported on RDP or basic adapter) recreates the GDI capturer and resends a full frame every 2 s; keep the GDI capturer across failed retries. Fixed in the final-review fix wave: GDI stays alive during a DXGI trial and is closed only after DXGI delivers its first image; `DXGI_ERROR_UNSUPPORTED` / `E_ACCESSDENIED` from creation back off 60 s.
 - Task 3: about 2 x 8 MB copy per changed DXGI frame (reuse buffers); `ensureStaging` leaves staging set with a nil surface on a QI failure.
 - Task 4: ignored `Apply` return values in tests.
 - Task 5: rejected input events are dropped silently (no count for the audit); the thumbnail test bypasses Local's capture-then-scale.
@@ -138,5 +138,5 @@ Rulings made during the Plan 3 build, then reviewer findings judged minor.
 - Task 7: restore overwrites a later admin or GPO change of the SAS policy; the record is saved even if SetSASPolicy fails; uninstall human output order and the restore step are not printed; status label alignment; `ctrl+ctrl+alt+del` takes the SAS path.
 - Task 8: window size is not saved on close (go-webview2 has no size getter); `Settings.Save` merges over defaults on a non-ENOENT read error; rcviewer ignores `unreadable` (no notice).
 - Task 10: true full screen needs host `ContainsFullScreenElementChanged` handling; `document.title` is not reflected in the native title bar; a size-hook miss returns 0 instead of DefWindowProc; `SetWindowLongPtrW` is missing on 386 (viewer is amd64-only); the Pause chord releases a user-held Ctrl early; the reflection is tied to the pinned go-webview2 layout.
-- Task 12: rename-aside error message drops `rerr`; "removed shortcut" is printed even on a warning; no real CopyFile rename-aside test; `powershell` is resolved via PATH (use the System32 full path); curly quotes are not doubled in `psQuote`.
-- Task 11: its review was still open when this was written; add its minors here when it closes.
+- Task 12: rename-aside error message drops `rerr`; "removed shortcut" is printed even on a warning; no real CopyFile rename-aside test; `powershell` was resolved via PATH (fixed in the final-review fix wave: System32 full path); curly quotes are not doubled in `psQuote`.
+- Task 11: `same_location` compares paths case-insensitively, also Linux paths; the delete count lists the whole tree (risks the 8 s timeout on a huge folder); `getAllJobs` fetches all jobs every second while one runs; the viewer adds no path checks of its own for rename/delete (the node refuses relative paths); rename can move folders via the API; the merge prompt also fires when `<dir>/<name>` is a file or symlink; Stat→job race (benign).

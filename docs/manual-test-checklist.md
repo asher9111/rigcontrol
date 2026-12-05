@@ -151,34 +151,38 @@ PC. "The rig" is astrorig. Task Manager is on the rig unless said otherwise.
 47. [ ] Hold Shift in a live session and restart the RigControl service on the
     rig (`sc stop RigControl` then `sc start RigControl` there, as admin).
     Expect: no stuck Shift afterwards.
-48. [ ] Reboot the rig, do not log in, open Full control. Expect: the logon
-    screen is shown live (slower is fine). Type the password, press Enter.
-    Expect: the desktop appears and the picture keeps updating.
-49. [ ] Start a UAC prompt on the rig (`rc start astrorig -- regedit`). Expect:
+48. [ ] Hold Shift in a live session, switch the rig's Wi-Fi off for 10 s, back
+    on. Expect: nothing stays pressed on the rig.
+49. [ ] Reboot the rig, do not log in, open Full control. Expect: the logon
+    screen is shown live (slower is fine). Leave the logon screen still for
+    30 s. Expect: the session status bar shows about 0 kbit/s (keepalives
+    only). Type the password, press Enter. Expect: the desktop appears and
+    the picture keeps updating.
+50. [ ] Start a UAC prompt on the rig (`rc start astrorig -- regedit`). Expect:
     the prompt is visible in the session and you can click Yes.
-50. [ ] Click the "Ctrl+Alt+Del" button. Expect: the security screen opens on
+51. [ ] Click the "Ctrl+Alt+Del" button. Expect: the security screen opens on
     the rig. Also `rc key astrorig ctrl+alt+del`: same result.
-51. [ ] Copy text on the main PC, click into the session window, paste in
+52. [ ] Copy text on the main PC, click into the session window, paste in
     Notepad on the rig. Then copy text on the rig, click out of the window,
     paste on the main PC. Expect: the text arrives both ways.
-52. [ ] Rig with a 4K monitor at 150 % scaling placed left of the primary:
+53. [ ] Rig with a 4K monitor at 150 % scaling placed left of the primary:
     pick that monitor and click a 1-pixel target (for example a window
     border or a checkbox edge). Expect: the click lands on it, in Fit and
     1:1 modes.
-53. [ ] Change the rig's display resolution during a session. Expect: the
+54. [ ] Change the rig's display resolution during a session. Expect: the
     viewer reconnects by itself and shows the new size correctly.
-54. [ ] Press Pause, and NumLock, in the session with a key tester app on the
+55. [ ] Press Pause, and NumLock, in the session with a key tester app on the
     rig (or Notepad and watch the NumLock LED). Expect: Pause arrives as
     Pause and NumLock as NumLock.
-55. [ ] Switch to "View only" and move the mouse, click and type. Expect:
+56. [ ] Switch to "View only" and move the mouse, click and type. Expect:
     nothing happens on the rig.
-56. [ ] Keep the main window and one session window open at once, use both
+57. [ ] Keep the main window and one session window open at once, use both
     for a few minutes. Expect: both keep updating and working.
-57. [ ] Files: AstroRig `D:\` on the left, this PC on the right. Select a large
+58. [ ] Files: AstroRig `D:\` on the left, this PC on the right. Select a large
     folder of frames and Copy. Expect: progress bar moves; Cancel stops it;
     the files that finished are intact (SHA-256 checked). Delete a test file:
     it asks first, then it is gone.
-58. [ ] After `rc service uninstall`, run
+59. [ ] After `rc service uninstall`, run
     `reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v SoftwareSASGeneration`.
     Expect: the value is back to what it was before install (or missing, if
     it was missing). The Start-menu shortcut is gone.
