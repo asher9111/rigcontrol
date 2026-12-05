@@ -206,6 +206,7 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.server.Audit = s.audit
 	s.server.Pairing = pairing.NewWindow(time.Now)
 	s.server.Peers = s.peers
+	s.server.SourceAllowed = func(ip net.IP) bool { return netguard.Allowed(ip, extra) }
 	s.server.System = d.system
 	s.server.Desktop = d.desktop
 	s.server.Live = d.live
@@ -368,30 +369,25 @@ func (s *Service) trustChanged() {
 	}
 }
 
-// discoveryLoop runs discovery while the node is in a group, restarting it
-// with the new CA whenever the group changes.
+// discoveryLoop runs discovery, restarting it with the new CA whenever the
+// group changes. A node in no group runs it too: it announces itself so a
+// group's main PC can be asked to let it in, and lists the PCs it hears
+// (spec 7.2).
 func (s *Service) discoveryLoop() {
 	defer s.wg.Done()
 	for {
-		var done chan error
 		runCtx, cancel := context.WithCancel(s.ctx)
-		if ca := s.trust.CACert(); ca != nil {
-			done = make(chan error, 1)
-			o := s.discoveryOptions()
-			go func() { done <- discovery.Run(runCtx, o) }()
-		}
+		done := make(chan error, 1)
+		o := s.discoveryOptions()
+		go func() { done <- discovery.Run(runCtx, o) }()
 		select {
 		case <-s.ctx.Done():
 			cancel()
-			if done != nil {
-				<-done
-			}
+			<-done
 			return
 		case <-s.trustCh:
 			cancel()
-			if done != nil {
-				<-done
-			}
+			<-done
 		case err := <-done:
 			cancel()
 			if err != nil {
@@ -437,14 +433,36 @@ func (s *Service) beacon() discovery.Packet {
 		Port:        s.port,
 		Time:        time.Now(),
 		Cert:        id.Cert.Raw,
+		Group:       s.trust.GroupFingerprint(),
+		CA:          s.trust.IsCAHolder(),
 	}, id.Key)
 }
 
-// query is the local API's active discovery for /local/machines.
-func (s *Service) query(ctx context.Context) []discovery.Found {
-	if s.trust.CACert() == nil {
-		return nil
+// Announce is this node's signed discovery announcement (tests hand it to
+// another node's Observe, as discovery is off in tests).
+func (s *Service) Announce() discovery.Packet { return s.beacon() }
+
+// Observe handles a discovery packet received from from exactly as the
+// running discovery does: it is verified against this node's group, its own
+// announcements and disallowed sources are ignored, and the rest is recorded.
+func (s *Service) Observe(p discovery.Packet, from net.IP) error {
+	o := s.discoveryOptions()
+	if !o.Allow(from) {
+		return errors.New("service: discovery packet from a disallowed address")
 	}
+	b, err := discovery.Verify(p, o.CACert, o.Revoked(), time.Now())
+	if err != nil && !errors.Is(err, discovery.ErrNotMember) {
+		return err
+	}
+	if b.Fingerprint != s.trust.Fingerprint() {
+		o.OnBeacon(b, from, err == nil)
+	}
+	return nil
+}
+
+// query is the local API's active discovery for /local/machines and
+// /local/nearby.
+func (s *Service) query(ctx context.Context) []discovery.Found {
 	found, err := discovery.Query(ctx, s.discoveryOptions(), queryWait)
 	if err != nil {
 		return nil

@@ -31,6 +31,10 @@ const (
 	CodeUnknownMachine = "unknown_machine"
 	CodeUnreachable    = "unreachable"
 	CodeWrongMachine   = "wrong_machine"
+	// CodeJoinerGone: Allow found the PC that asked to join no longer waiting.
+	CodeJoinerGone = "joiner_gone"
+	// CodeAmbiguous: a name matches several PCs or join requests.
+	CodeAmbiguous = "ambiguous"
 )
 
 // logf reports background problems (stderr).
@@ -92,6 +96,7 @@ func New(o Options) *API {
 	a.mux.Handle("POST /local/peers/rename", a.audited(a.handlePeersRename))
 	a.mux.Handle("POST /local/peers/forget", a.audited(a.handlePeersForget))
 	a.registerGroup()
+	a.registerPair()
 	a.mux.HandleFunc("/m/{machine}/{rest...}", a.handleMachine)
 	a.srv = &http.Server{
 		Handler:           a.mux,
@@ -328,8 +333,22 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	return s.ResponseWriter.Write(b)
 }
 
+// Unwrap lets http.ResponseController reach Flush (streamed replies).
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+type auditNotesKey struct{}
+
+// auditNote adds k=v to the audit event of the /local request being served
+// (no-op when it is not audited). Never pass secrets.
+func auditNote(r *http.Request, k string, v any) {
+	if m, ok := r.Context().Value(auditNotesKey{}).(map[string]any); ok {
+		m[k] = v
+	}
+}
+
 // audited records a /local/* change (caller, JSON arguments without secrets,
-// status) in the node's audit log.
+// the {id} path value, notes added with auditNote, status) in the node's
+// audit log.
 func (a *API) audited(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a.o.Audit == nil {
@@ -346,10 +365,21 @@ func (a *API) audited(h http.HandlerFunc) http.Handler {
 				}
 			}
 		}
+		notes := map[string]any{}
+		r = r.WithContext(context.WithValue(r.Context(), auditNotesKey{}, notes))
 		sw := &statusRecorder{ResponseWriter: w}
 		h(sw, r)
 		if sw.status == 0 {
 			sw.status = http.StatusOK
+		}
+		if id := r.PathValue("id"); id != "" {
+			notes["id"] = id
+		}
+		if len(notes) > 0 && args == nil {
+			args = map[string]any{}
+		}
+		for k, v := range notes {
+			args[k] = v
 		}
 		a.o.Audit.Write(audit.Event{
 			Time: time.Now().UTC(), Peer: caller(r), Action: r.Pattern,

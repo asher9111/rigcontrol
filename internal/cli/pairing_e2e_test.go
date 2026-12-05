@@ -1,0 +1,367 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"rigcontrol/internal/peerapi"
+	"rigcontrol/internal/testenv"
+)
+
+type nearbyRow struct {
+	Name        string `json:"name"`
+	Fingerprint string `json:"fingerprint"`
+	Addr        string `json:"addr"`
+	Group       string `json:"group"`
+	CAHolder    bool   `json:"ca_holder"`
+	Main        string `json:"main"`
+}
+
+type pendingRow struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Fingerprint string `json:"fingerprint"`
+	IP          string `json:"ip"`
+	Code        string `json:"code"`
+}
+
+type joinEvent struct {
+	Code    string `json:"code"`
+	Host    string `json:"host"`
+	Outcome string `json:"outcome"`
+	Group   *struct {
+		Member bool   `json:"member"`
+		Name   string `json:"name"`
+	} `json:"group"`
+	Error *struct {
+		Code string `json:"code"`
+	} `json:"error"`
+}
+
+// startJoin opens POST /local/pair/join on n and returns its events as they
+// arrive (the channel closes when the stream ends).
+func startJoin(t *testing.T, n *testenv.Node, machine string) (<-chan joinEvent, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	b, _ := json.Marshal(map[string]string{"machine": machine})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://local/local/pair/join", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := n.Local().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		t.Fatalf("pair/join: %v", peerapi.ResponseError(resp))
+	}
+	ch := make(chan joinEvent, 4)
+	go func() {
+		defer close(ch)
+		defer resp.Body.Close()
+		dec := json.NewDecoder(resp.Body)
+		for {
+			var ev joinEvent
+			if dec.Decode(&ev) != nil {
+				return
+			}
+			ch <- ev
+		}
+	}()
+	return ch, cancel
+}
+
+func nextEvent(t *testing.T, ch <-chan joinEvent) joinEvent {
+	t.Helper()
+	select {
+	case ev, ok := <-ch:
+		if !ok {
+			t.Fatal("join stream ended")
+		}
+		return ev
+	case <-time.After(15 * time.Second):
+		t.Fatal("no join event")
+	}
+	return joinEvent{}
+}
+
+func pending(t *testing.T, n *testenv.Node) []pendingRow {
+	t.Helper()
+	var rows []pendingRow
+	if err := n.LocalJSON(http.MethodGet, "/local/pair/requests", nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// waitRegistered waits until n has registered the machine with key fp at an
+// address (the host learns the joiner's address in the background).
+func waitRegistered(t *testing.T, n *testenv.Node, fp string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if p, ok := n.Svc.Peers().ByFingerprint(fp); ok && p.Addr != "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never registered %s with an address", n.Name, fp)
+		}
+	}
+}
+
+func machineNames(t *testing.T, n *testenv.Node) map[string]bool {
+	t.Helper()
+	var ms []struct {
+		Name   string `json:"name"`
+		Online bool   `json:"online"`
+		Member bool   `json:"member"`
+	}
+	if err := n.LocalJSON(http.MethodGet, "/local/machines", nil, &ms); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, m := range ms {
+		out[m.Name] = m.Online && m.Member
+	}
+	return out
+}
+
+// Two fresh PCs: the laptop finds the desk, asks to join, the desk's owner
+// sees the same code and allows; the desk becomes the group's main PC.
+func TestEasyPairing_RequestAllow(t *testing.T) {
+	desk := testenv.StartNode(t, "desk")
+	lap := testenv.StartNode(t, "laptop")
+	lap.Sees(desk)
+	desk.Sees(lap)
+
+	// Neither is in a group: each lists the other as nearby, not as a machine.
+	var near []nearbyRow
+	if err := lap.LocalJSON(http.MethodGet, "/local/nearby", nil, &near); err != nil {
+		t.Fatal(err)
+	}
+	if len(near) != 1 || near[0].Name != "desk" || near[0].Fingerprint != desk.Svc.Trust().Fingerprint() ||
+		near[0].Addr != desk.Addr() || near[0].Group != "" || near[0].CAHolder {
+		t.Fatalf("nearby = %+v", near)
+	}
+	if ms := machineNames(t, lap); len(ms) != 1 {
+		t.Fatalf("machines lists a PC in no group: %v", ms)
+	}
+
+	events, _ := startJoin(t, lap, "desk")
+	first := nextEvent(t, events)
+	if !regexp.MustCompile(`^\d{3} \d{3}$`).MatchString(first.Code) || first.Host != "desk" {
+		t.Fatalf("first event %+v", first)
+	}
+	rows := pending(t, desk)
+	if len(rows) != 1 || rows[0].Name != "laptop" || rows[0].Code != first.Code || rows[0].IP != "127.0.0.1" ||
+		rows[0].Fingerprint != lap.Svc.Trust().Fingerprint() {
+		t.Fatalf("desk sees %+v, laptop shows %q", rows, first.Code)
+	}
+
+	var res struct {
+		Name         string `json:"name"`
+		Outcome      string `json:"outcome"`
+		GroupCreated bool   `json:"group_created"`
+		Group        struct {
+			Name     string `json:"name"`
+			CAHolder bool   `json:"ca_holder"`
+		} `json:"group"`
+	}
+	if err := desk.LocalJSON(http.MethodPost, "/local/pair/requests/"+rows[0].ID+"/allow", struct{}{}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Name != "laptop" || res.Outcome != "allowed" || !res.GroupCreated || res.Group.Name != "desk" || !res.Group.CAHolder {
+		t.Fatalf("allow = %+v", res)
+	}
+	last := nextEvent(t, events)
+	if last.Outcome != "allowed" || last.Group == nil || !last.Group.Member || last.Group.Name != "desk" {
+		t.Fatalf("last event %+v", last)
+	}
+	if !lap.Svc.Trust().CACert().Equal(desk.Svc.Trust().CACert()) || lap.Svc.Trust().IsCAHolder() {
+		t.Fatal("laptop is not a plain member of the desk's group")
+	}
+	if len(pending(t, desk)) != 0 {
+		t.Fatal("request still pending")
+	}
+
+	// Both list each other.
+	waitRegistered(t, desk, lap.Svc.Trust().Fingerprint())
+	if ms := machineNames(t, desk); !ms["laptop"] {
+		t.Fatalf("desk machines %v", ms)
+	}
+	if ms := machineNames(t, lap); !ms["desk"] {
+		t.Fatalf("laptop machines %v", ms)
+	}
+	// The desk is no longer "nearby" for the laptop.
+	if err := lap.LocalJSON(http.MethodGet, "/local/nearby", nil, &near); err != nil || len(near) != 0 {
+		t.Fatalf("nearby after joining = %+v %v", near, err)
+	}
+
+	// The decision is in the desk's audit log.
+	evs, err := desk.Peer("desk").Audit(context.Background(), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allow, request bool
+	for _, e := range evs {
+		switch e.Action {
+		case "POST /local/pair/requests/{id}/allow":
+			allow = e.Args["name"] == "laptop" && e.Args["id"] == rows[0].ID && e.Result == "200"
+		case "POST /v1/pair/request":
+			request = e.Args["outcome"] == "allowed" && e.Peer == "laptop"
+		}
+	}
+	if !allow || !request {
+		t.Fatalf("audit: allow %v request %v in %+v", allow, request, evs)
+	}
+}
+
+// A member without the CA key cannot allow: 409 naming the main PC.
+func TestEasyPairing_NotCAHolder(t *testing.T) {
+	ns := testenv.Group(t, "desk", "laptop")
+	desk, lap := ns[0], ns[1]
+	nas := testenv.StartNode(t, "nas")
+	lap.Sees(desk)
+	nas.Sees(lap) // nas has not heard the desk: it asks the laptop
+
+	events, cancel := startJoin(t, nas, "laptop")
+	defer cancel()
+	if ev := nextEvent(t, events); ev.Host != "laptop" {
+		t.Fatalf("asked %q", ev.Host)
+	}
+	err := lap.LocalJSON(http.MethodPost, "/local/pair/requests/nas/allow", struct{}{}, nil)
+	var pe *peerapi.Error
+	if !asErr(err, &pe) || pe.Status != http.StatusConflict || pe.Code != "not_ca_holder" || !strings.Contains(pe.Message, "desk") {
+		t.Fatalf("allow on a member: %v", err)
+	}
+	if len(pending(t, lap)) != 1 {
+		t.Fatal("request dropped")
+	}
+
+	// Once the nas has heard the desk (the CA holder), it asks the desk even
+	// when told the laptop.
+	nas.Sees(desk)
+	var near []nearbyRow
+	if err := nas.LocalJSON(http.MethodGet, "/local/nearby", nil, &near); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range near {
+		if n.Main != "desk" {
+			t.Fatalf("nearby row without its main PC: %+v", n)
+		}
+	}
+	// Ending the local request withdraws the join request.
+	cancel()
+	for deadline := time.Now().Add(10 * time.Second); len(pending(t, lap)) != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("cancelled request still waiting on the laptop")
+		}
+	}
+	events, cancel2 := startJoin(t, nas, "laptop")
+	defer cancel2()
+	if ev := nextEvent(t, events); ev.Host != "desk" {
+		t.Fatalf("asked %q, want the CA holder", ev.Host)
+	}
+}
+
+func asErr(err error, pe **peerapi.Error) bool {
+	e, ok := err.(*peerapi.Error)
+	if ok {
+		*pe = e
+	}
+	return ok
+}
+
+// The CLI: `rc group join <name>` on one PC, `rc group requests` and
+// `rc group allow <name>` / `rc group deny <name>` on the other.
+func TestCLI_GroupJoinByNameAllowDeny(t *testing.T) {
+	desk := testenv.StartNode(t, "desk")
+	lap := testenv.StartNode(t, "laptop")
+	nas := testenv.StartNode(t, "nas")
+	lap.Sees(desk)
+	nas.Sees(desk)
+
+	type rcResult struct {
+		out, errs string
+		code      int
+	}
+	join := func(n *testenv.Node) <-chan rcResult {
+		ch := make(chan rcResult, 1)
+		go func() {
+			o, e, c := n.RC("group", "join", "desk")
+			ch <- rcResult{o, e, c}
+		}()
+		return ch
+	}
+	waitPending := func(name string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			out, _, _ := desk.RC("group", "requests", "--json")
+			var rows []pendingRow
+			mustJSON(t, out, &rows)
+			for _, r := range rows {
+				if r.Name == name {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never asked", name)
+			}
+		}
+	}
+	result := func(ch <-chan rcResult) rcResult {
+		t.Helper()
+		select {
+		case r := <-ch:
+			return r
+		case <-time.After(15 * time.Second):
+			t.Fatal("rc group join did not finish")
+		}
+		return rcResult{}
+	}
+
+	lapDone := join(lap)
+	waitPending("laptop")
+	out, _, code := desk.RC("group", "requests")
+	if code != 0 || !strings.Contains(out, "laptop") || !strings.Contains(out, "127.0.0.1") {
+		t.Fatalf("requests table: %d\n%s", code, out)
+	}
+	listed := regexp.MustCompile(`\d{3} \d{3}`).FindString(out)
+	out, errs, code := desk.RC("group", "allow", "laptop")
+	if code != 0 || !strings.Contains(out, "created group") || !strings.Contains(out, "laptop joined the group") {
+		t.Fatalf("allow: %d %s %s", code, out, errs)
+	}
+	r := result(lapDone)
+	if r.code != 0 || !strings.Contains(r.out, "Asking desk … code "+listed+" — click Allow there") || !strings.Contains(r.out, "joined the group of desk") {
+		t.Fatalf("join: %d\n%s\n%s", r.code, r.out, r.errs)
+	}
+	if out, _, _ := lap.RC("group", "status", "--json"); !strings.Contains(out, `"member": true`) {
+		t.Fatalf("laptop status: %s", out)
+	}
+
+	nasDone := join(nas)
+	waitPending("nas")
+	if out, errs, code := desk.RC("group", "deny", "nas"); code != 0 || !strings.Contains(out, "denied nas") {
+		t.Fatalf("deny: %d %s %s", code, out, errs)
+	}
+	r = result(nasDone)
+	if r.code != 1 || !strings.Contains(r.errs, "desk denied the request") {
+		t.Fatalf("denied join: %d\n%s\n%s", r.code, r.out, r.errs)
+	}
+	if nas.Svc.Trust().IsMember() {
+		t.Fatal("denied PC joined")
+	}
+	// Nothing left to answer.
+	if _, errs, code := desk.RC("group", "allow", "nas"); code != 1 || !strings.Contains(errs, "no join request") {
+		t.Fatalf("allow with nothing waiting: %d %s", code, errs)
+	}
+	// The old forms still parse: a code join needs both arguments.
+	if _, _, code := lap.RC("group", "join", "a", "b", "c"); code != 2 {
+		t.Fatalf("three arguments: exit %d", code)
+	}
+}

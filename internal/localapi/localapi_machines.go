@@ -222,7 +222,8 @@ func (a *API) handleMachines(w http.ResponseWriter, r *http.Request) {
 		cands = append(cands, c)
 	}
 	for fp, s := range seen {
-		if listed[fp] {
+		// PCs in no group are listed by /local/nearby only.
+		if listed[fp] || inNoGroup(s.b) {
 			continue
 		}
 		t := s.at.UTC()

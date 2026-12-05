@@ -134,10 +134,16 @@ func newGroupCmd(opts *Options) *cobra.Command {
 
 	var forceJoin bool
 	join := &cobra.Command{
-		Use:   "join <host[:port]> <code>",
-		Short: "Join the group of the PC at host using its pairing code",
-		Args:  UsageArgs(cobra.ExactArgs(2)),
+		Use:   "join <machine> | join <host[:port]> <code>",
+		Short: "Ask a PC on the network to let this PC into its group, or join with a pairing code",
+		Long: "rc group join <machine> asks the RigControl PC of that name on the network to let this PC in;\n" +
+			"click Allow there after checking that both PCs show the same code (or run `rc group allow` there).\n" +
+			"rc group join <host[:port]> <code> joins with a code from `rc group pair` instead.",
+		Args: UsageArgs(cobra.RangeArgs(1, 2)),
 		RunE: run(func(cmd *cobra.Command, n *node, args []string) error {
+			if len(args) == 1 {
+				return joinByRequest(cmd, opts, n, args[0], forceJoin)
+			}
 			var res map[string]any
 			err := n.local(cmd.Context(), http.MethodPost, "/local/group/join",
 				map[string]any{"addr": args[0], "code": cleanCode(args[1]), "force": forceJoin}, &res)
@@ -250,7 +256,7 @@ func newGroupCmd(opts *Options) *cobra.Command {
 			fmt.Fprintf(out, "machine:     %s\nfingerprint: %s\naddress:     %s\n", s.Name, s.Fingerprint, dash(addrs))
 			switch {
 			case !s.Group.Member:
-				fmt.Fprintln(out, "group:       none (create one with `rc group create` or join with `rc group join`)")
+				fmt.Fprintln(out, "group:       none (join one with `rc group join <machine>`, or create one with `rc group create`)")
 			case s.Group.CAHolder:
 				fmt.Fprintf(out, "group:       %s (this PC holds the CA key)\n", s.Group.Name)
 			default:
@@ -262,6 +268,7 @@ func newGroupCmd(opts *Options) *cobra.Command {
 	}
 
 	cmd.AddCommand(create, pair, join, promote, revoke, rekey, status)
+	cmd.AddCommand(newPairRequestCmds(opts, run)...)
 	return cmd
 }
 
