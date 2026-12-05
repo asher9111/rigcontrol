@@ -81,6 +81,7 @@ manual steps.
 After install, the account that ran the setup (or `rc service install`) can use `rc` from a
 normal (non-admin) console, and so can elevated (administrator) consoles of
 other admin accounts; a non-elevated console of another admin account cannot.
+(The allowed account is the one that approves the administrator prompt.)
 Other local accounts cannot either (`rc` answers `access_denied`). Only `rc service install` and `rc service uninstall` need an
 administrator console.
 
@@ -231,8 +232,10 @@ Start-menu shortcut called "RigControl Viewer" (`rc service install` does
 the same if `rc-viewer.exe` sits next to `rc.exe`). Run the setup again after
 every new build (see "Updating" below). Open it from the Start menu.
 
-Only the account that ran `rc service install` can use the viewer, and so can
+Only the account that ran the setup (or `rc service install`) can use the viewer, and so can
 elevated (administrator) consoles of other admin accounts. This is the same rule as for `rc`.
+The account that approves the administrator prompt is the one that becomes the
+allowed user: if a standard account types an admin's password there, the admin is allowed, not the standard account.
 It needs the WebView2 runtime, which ships with Windows 10 and 11. If it is
 missing, the viewer shows a message: "RigControl Viewer needs the Microsoft
 Edge WebView2 Runtime — get it from microsoft.com/edge/webview2".
@@ -340,7 +343,11 @@ Uninstall also removes the viewer's Start-menu shortcut.
 
 The simple way: run the newer `RigControl-Setup-x.y.z.exe` on each PC (close
 the viewer there first). It updates `rc.exe` and the viewer, and keeps the
-keys and group membership.
+keys and group membership. A setup older than the installed version refuses
+to run (so an old setup, or the `rc-setup.exe` kept in the program folder after
+an `rc update`, cannot downgrade by accident); add `--force` to install it
+anyway. Builds with the version `dev` are never refused. After `rc update`
+the version in Installed apps follows when the service restarts.
 
 From the command line, without visiting the PCs: build the new `rc.exe`, then
 on the PC where you built it (this does not update `rc-viewer.exe`, see
