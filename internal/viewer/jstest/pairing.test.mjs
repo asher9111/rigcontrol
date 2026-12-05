@@ -115,7 +115,7 @@ test('pausedNote only while the pause lasts', () => {
   const until = '2026-12-05T10:05:00Z';
   const d = new Date(until);
   const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-  assert.match(pausedNote(until, now), new RegExp('^Join requests are paused until ' + hm + ' .* wrong codes\.$'));
+  assert.match(pausedNote(until, now), new RegExp('^Join requests are paused until ' + hm + ' .* dropping them\.$'));
   assert.equal(pausedNote(until, Date.parse('2026-12-05T10:06:00Z')), '');
   assert.equal(pausedNote('', now), '');
   assert.equal(pausedNote('nonsense', now), '');
@@ -142,6 +142,7 @@ test('confirmQuestion', () => {
 });
 
 test('joinResult: a joiner that began managing its own group, and already_in_group', () => {
-  assert.equal(joinResult({ outcome: 'error', error: { code: 'exists', message: 'x' } }, 'desk').text, "This PC now manages its own group, so it can't join another one.");
+  assert.equal(joinResult({ outcome: 'error', error: { code: 'now_ca_holder', message: 'x' } }, 'desk').text, "This PC now manages its own group, so it can't join another one.");
+  assert.equal(joinResult({ outcome: 'error', error: { code: 'exists', message: 'name taken' } }, 'desk').text, 'name taken');
   assert.equal(joinResult({ outcome: 'error', error: { code: 'already_in_group', message: 'x' } }, 'desk').text, 'This PC is already in a group.');
 });

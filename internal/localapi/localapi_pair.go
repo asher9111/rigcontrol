@@ -324,7 +324,7 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, peerapi.ErrJoinReplaced):
 			outcome = string(pairing.Replaced)
 		case errors.Is(err, errNowCAHolder):
-			err = &peerapi.Error{Status: http.StatusConflict, Code: peerapi.CodeExists, Message: errNowCAHolder.Error()}
+			err = &peerapi.Error{Status: http.StatusConflict, Code: peerapi.CodeNowCAHolder, Message: errNowCAHolder.Error()}
 		case errors.Is(err, peerapi.ErrJoinDeclined), jw.declined():
 			outcome = "declined"
 		case a.ctx.Err() != nil:

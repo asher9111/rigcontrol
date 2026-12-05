@@ -523,7 +523,7 @@ func TestEasyPairing_AllowWhileJoiningAndCAHolderRecheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := nextEvent(t, lapJoin)
-	if ev.Outcome != "error" || ev.Error == nil || ev.Error.Code != "exists" {
+	if ev.Outcome != "error" || ev.Error == nil || ev.Error.Code != "now_ca_holder" {
 		t.Fatalf("confirm as a CA holder: %+v", ev)
 	}
 	if !lap.Svc.Trust().IsCAHolder() || lap.Svc.Trust().CACert().Subject.CommonName != "lapgroup" || desk.Svc.Trust().IsMember() {

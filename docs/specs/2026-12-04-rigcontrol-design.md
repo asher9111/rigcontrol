@@ -308,7 +308,7 @@ accepting the first offer for 15 min — fully remote but anyone on the Wi-Fi co
    **482 913**, then click Allow there."
 4. The main PC's viewer pops up: "**LAPTOP** (192.168.0.23) wants to join your PCs. Code **482 913**.
    [Allow] [Deny]". If the main PC's viewer isn't open, the request waits up to 10 minutes and pops up when it opens.
-5. Allow → the laptop asks "DESKTOP-EVR47A7 allowed this PC. Join its group? [Join] [Cancel]" (confirm on both
+5. Allow → the laptop asks "Did you click Allow on DESKTOP-EVR47A7 for code 482 913? [No] [Yes, join]" (confirm on both
    screens, Bluetooth-style; owner ruling after review) → the laptop is in; both viewers list each other within
    seconds. Deny, Cancel or 10 minutes → nothing changes on either PC, and the laptop says so.
 6. The very first PC needs no step: it becomes the group's main PC automatically when the first PC it allowed

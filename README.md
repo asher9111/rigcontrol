@@ -87,8 +87,8 @@ RigControl installed (above) and must be on the same network.
    shows "<new PC> joined" for 5 seconds. If you click No, nothing changes on
    either PC. Deny, a No, or no answer within 10 minutes is also reported on
    both PCs ("<new PC> said no", "<new PC> cancelled", "Request expired").
-   After several wrong codes the main PC pauses join requests for a while and
-   says so.
+   If something on your network keeps starting join requests and dropping
+   them, the main PC pauses join requests for 10 minutes and says so.
 
 The very first PC needs no set-up step: it becomes the group's main PC
 automatically when it first allows a PC in. Only the main PC (the one that

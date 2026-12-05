@@ -252,10 +252,11 @@ Two PCs with RigControl installed, neither in a group (or the new one in none).
 67d. [ ] Minimised host: minimise the host's viewer, click Join on the new PC.
     Expect: within ~10 s the host's taskbar button flashes; restoring the
     window shows the popup. `[2 PCs]`
-67e. [ ] Wrong codes: type wrong codes repeatedly (`rc group allow` with a
-    wrong code, or the CLI join path) until the host pauses. Expect: the host's
-    viewer shows "Join requests are paused until HH:MM - something on your
-    network kept trying wrong codes." `[2 PCs]`
+67e. [ ] Dropped requests: on the joining PC start `rc group join <host>`
+    and press Ctrl+C right away, three times within a few minutes. Expect: the
+    host's viewer shows "Join requests are paused until HH:MM - something on
+    your network kept starting join requests and dropping them." (a wrong code
+    in `rc group allow` is only refused, it does not pause). `[2 PCs]`
 68. [ ] Deny: repeat 67 on a fresh PC and click Deny. Expect: "<host> said
     no." on the joiner, no group change. `[2 PCs]`
 69. [ ] Expiry: send a request and answer nothing for 10 minutes. Expect: the

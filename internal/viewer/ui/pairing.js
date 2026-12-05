@@ -39,7 +39,7 @@ export function joinResult(ev, host) {
     case 'replaced': return { kind: 'close', text: '' };
     case 'declined': return { kind: 'no', text: 'Cancelled. This PC was not added.' };
     case 'error':
-      if (ev.error && ev.error.code === 'exists') return { kind: 'error', text: "This PC now manages its own group, so it can't join another one." };
+      if (ev.error && ev.error.code === 'now_ca_holder') return { kind: 'error', text: "This PC now manages its own group, so it can't join another one." };
       if (ev.error && ev.error.code === 'already_in_group') return { kind: 'error', text: 'This PC is already in a group.' };
       if (ev.error && ev.error.code === 'shutting_down') return { kind: 'error', text: 'RigControl on ' + h + ' is restarting ' + String.fromCharCode(8212) + ' try again in a minute.' };
       return { kind: 'error', text: (ev.error && ev.error.message) || 'Joining failed.' };
@@ -102,11 +102,11 @@ export function nearbyView(nearby, isMember) {
 
 const hhmm = (d) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
 
-// pausedNote is shown while the host refuses join requests after wrong codes ('' = not paused).
+// pausedNote is shown while the host refuses join requests after unfinished ones ('' = not paused).
 export function pausedNote(until, now) {
   const t = Date.parse(until);
   if (!Number.isFinite(t) || t <= (now ?? Date.now())) return '';
-  return 'Join requests are paused until ' + hhmm(new Date(t)) + ' ' + DASH + ' something on your network kept trying wrong codes.';
+  return 'Join requests are paused until ' + hhmm(new Date(t)) + ' ' + DASH + ' something on your network kept starting join requests and dropping them.';
 }
 
 // newRequestIDs are the ids in list that were not seen before (known is a Set that grows).

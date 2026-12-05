@@ -33,6 +33,7 @@ const (
 	CodeWrongCode       = "wrong_code"        // Allow named another code than the request's
 	CodeShuttingDown    = "shutting_down"     // the node is stopping
 	CodeJoinPaused      = "join_paused"       // join requests paused (possible relay)
+	CodeNowCAHolder     = "now_ca_holder"     // the joiner became a group's main PC while it waited
 )
 
 type errorBody struct {

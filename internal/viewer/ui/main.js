@@ -445,8 +445,14 @@ async function startJoin(n) {
   jdlg.addEventListener('close', () => { ctl.abort(); st.joining = false; renderNearby(); }, { once: true });
   jdlg.showModal();
 
-  let host = n.name, finished = false, joinID = '', joinCode = '';
+  let host = n.name, finished = false, joinID = '', joinCode = '', answered = false;
+  // Once this PC has answered, Esc must not abort the stream: the main PC may
+  // already be admitting it, and an abort would leave a half-finished join.
+  const noEsc = (e) => { if (answered && !finished) e.preventDefault(); };
+  jdlg.addEventListener('cancel', noEsc);
+  jdlg.addEventListener('close', () => jdlg.removeEventListener('cancel', noEsc), { once: true });
   const answer = async (action, yes, no) => {
+    answered = true;
     yes.disabled = no.disabled = true;
     try {
       await api('POST', '/api/pair/join/' + enc(joinID) + '/' + action, {});
@@ -454,6 +460,7 @@ async function startJoin(n) {
       body.replaceChildren(action === 'confirm' ? 'Joining' + ELLIPSIS : 'Cancelling' + ELLIPSIS);
       btns.replaceChildren();
     } catch (e) {
+      answered = false;
       yes.disabled = no.disabled = false;
       body.replaceChildren(el('div', { class: 'err' }, e.message));
     }
