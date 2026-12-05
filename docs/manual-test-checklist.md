@@ -1,4 +1,4 @@
-# RigControl manual test checklist (Plan 2)
+# RigControl manual test checklist (Plans 2 and 3)
 
 Automated tests cannot cover real hardware. Run this on the rig ("astrorig")
 and the main PC before relying on a new build. Commands are run on the main PC
@@ -124,3 +124,61 @@ item when the expected result happens.
         $env:RC_ADMIN_TESTS=1; go test ./internal/winsvc -run TestAdmin -count=1
 
     Expect: `ok`; no `RigControlTest` service remains (`sc query RigControlTest`).
+
+## 8. Viewer
+
+Run these with `rc-viewer.exe` installed by `rc service install` on the main
+PC. "The rig" is astrorig. Task Manager is on the rig unless said otherwise.
+
+40. [ ] Start menu, "RigControl Viewer". Expect: the main window opens in the
+    Windows theme (light or dark as Windows is set).
+41. [ ] Click Light, then Dark, close the viewer and open it again. Expect: the
+    last choice is still set.
+42. [ ] Select AstroRig in the list. Expect: its picture appears and refreshes
+    by itself; disks show free space. Minimise the viewer and watch the
+    network graph in Task Manager on the rig. Expect: it goes flat; restore
+    the window and the picture refreshes again.
+43. [ ] Rig busy with NINA and PHD2 running: "Full control" on AstroRig at
+    10 fps, Balanced, for 30 minutes. Expect: the `rc.exe` agent uses 10 %
+    CPU or less (Task Manager, Details), and the rig does not throttle.
+44. [ ] Same over Wi-Fi. Expect: the picture may be choppy but never more than
+    about a second behind, and mouse and keys stay responsive. Drag a NINA
+    panel to move it.
+45. [ ] Minimise the session window. Expect: within a few seconds the rig's
+    network and `rc.exe` CPU drop to idle. Restore it: the picture returns.
+46. [ ] In Control mode hold Shift and close the viewer window. Expect: nothing
+    is left held on the rig (type in Notepad on the rig: normal letters).
+47. [ ] Hold Shift in a live session and restart the RigControl service on the
+    rig (`sc stop RigControl` then `sc start RigControl` there, as admin).
+    Expect: no stuck Shift afterwards.
+48. [ ] Reboot the rig, do not log in, open Full control. Expect: the logon
+    screen is shown live (slower is fine). Type the password, press Enter.
+    Expect: the desktop appears and the picture keeps updating.
+49. [ ] Start a UAC prompt on the rig (`rc start astrorig -- regedit`). Expect:
+    the prompt is visible in the session and you can click Yes.
+50. [ ] Click the "Ctrl+Alt+Del" button. Expect: the security screen opens on
+    the rig. Also `rc key astrorig ctrl+alt+del`: same result.
+51. [ ] Copy text on the main PC, click into the session window, paste in
+    Notepad on the rig. Then copy text on the rig, click out of the window,
+    paste on the main PC. Expect: the text arrives both ways.
+52. [ ] Rig with a 4K monitor at 150 % scaling placed left of the primary:
+    pick that monitor and click a 1-pixel target (for example a window
+    border or a checkbox edge). Expect: the click lands on it, in Fit and
+    1:1 modes.
+53. [ ] Change the rig's display resolution during a session. Expect: the
+    viewer reconnects by itself and shows the new size correctly.
+54. [ ] Press Pause, and NumLock, in the session with a key tester app on the
+    rig (or Notepad and watch the NumLock LED). Expect: Pause arrives as
+    Pause and NumLock as NumLock.
+55. [ ] Switch to "View only" and move the mouse, click and type. Expect:
+    nothing happens on the rig.
+56. [ ] Keep the main window and one session window open at once, use both
+    for a few minutes. Expect: both keep updating and working.
+57. [ ] Files: AstroRig `D:\` on the left, this PC on the right. Select a large
+    folder of frames and Copy. Expect: progress bar moves; Cancel stops it;
+    the files that finished are intact (SHA-256 checked). Delete a test file:
+    it asks first, then it is gone.
+58. [ ] After `rc service uninstall`, run
+    `reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v SoftwareSASGeneration`.
+    Expect: the value is back to what it was before install (or missing, if
+    it was missing). The Start-menu shortcut is gone.
