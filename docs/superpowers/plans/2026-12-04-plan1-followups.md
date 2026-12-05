@@ -141,3 +141,16 @@ Rulings made during the Plan 3 build, then reviewer findings judged minor.
 - Task 12: rename-aside error message drops `rerr`; "removed shortcut" is printed even on a warning; no real CopyFile rename-aside test; `powershell` was resolved via PATH (fixed in the final-review fix wave: System32 full path); curly quotes are not doubled in `psQuote`.
 - Task 11: `same_location` compares paths case-insensitively, also Linux paths; the delete count lists the whole tree (risks the 8 s timeout on a huge folder); `getAllJobs` fetches all jobs every second while one runs; the viewer adds no path checks of its own for rename/delete (the node refuses relative paths); rename can move folders via the API; the merge prompt also fires when `<dir>/<name>` is a file or symlink; Stat→job race (benign).
 - Final review (Plan 3): an in-flight periodic monitor-rect refresh can overwrite a newer rect from the stream's 'H' header right after a display change (clicks off until the next 30 s refresh) — add a generation counter.
+
+## Setup (RigControl-Setup.exe) deferred
+
+- The setup reads its own exe once from where it was started (e.g. Downloads) before copying it into its protected work folder.
+- `--uninstall` returns at once (it relaunches from a temp copy), so tools that wait on the quiet uninstall string see it finish early.
+- Over-the-shoulder elevation records the approving admin account as the allowed user (same as install.bat).
+- Exe file version resources show 0.0.0.0; Installed apps shows the real version.
+- Downgrade check only sees the Installed-apps entry (none if installed with `rc service install` directly); DisplayVersion refreshes when the service restarts.
+- A non-elevated process can pre-create the `Global\RigControlSetup` mutex and block the setup (denial only).
+- RigControl.tmp reset opens with READ_CONTROL, which a hostile DACL could deny (needs SeBackup); the setup then stops safely.
+- The work-folder final-path check is strict: Program Files reached via subst/mapped drive would make the setup stop.
+- `finalPath` uses a fixed 32768-unit buffer.
+
