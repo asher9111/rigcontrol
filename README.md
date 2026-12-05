@@ -440,7 +440,15 @@ keeps the full code.
   (keys, group data, logs) is readable only by SYSTEM and Administrators. Only
   `config.json` is readable by local users, so `rc` can find the pipe name and
   settings. Who may use the control pipe is set separately (`allowed_sids`):
-  SYSTEM, Administrators and the account that ran `rc service install`.
+  SYSTEM, Administrators and the account that ran the setup (or
+  `rc service install`), i.e. the account that approved the administrator prompt.
+- RigControl Setup runs elevated, so it unpacks into its own folder
+  `C:\Program Files\RigControl.tmp`, which only SYSTEM and Administrators can
+  change, and not into `%TEMP%`. It checks that `C:\Program Files` itself is
+  protected (owned by TrustedInstaller, SYSTEM or Administrators, and nobody
+  else may delete, rename or add entries in it); if not, it refuses to run and
+  names the problem. To restore the standard owner, in an administrator console:
+  `icacls "C:\Program Files" /setowner "NT SERVICE\TrustedInstaller"`.
 
 ## Known limitations right now
 
