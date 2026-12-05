@@ -290,6 +290,45 @@ and never queue stale frames on a slow (Wi-Fi) link.
 - **Not in Plan 3:** terminal (Plan 4: ConPTY + a terminal pane), H.264, whole-desktop live view,
   `rc update` carrying the viewer (re-run install to update it), file drag-and-drop from Explorer.
 
+### 7.2 Easy pairing (owner decision 2026-12-05: "Option A")
+
+**Why:** setting up a second PC needed `rc group create`, `rc group pair` and `rc group join <ip> <code>` typed on
+two PCs. Owner: "feels complicated for simple user … it should be easy to use". Everyday setup must be clicks.
+
+**Approaches considered:** (A, chosen) the new PC asks to join and the owner approves on the main PC, both screens
+showing the same short code — no typing, no security gap; (B) add from the main PC only, with a fresh install
+accepting the first offer for 15 min — fully remote but anyone on the Wi-Fi could claim the PC in that window.
+
+**Flow (what the owner sees):**
+1. The setup ends by opening RigControl Viewer (its console window no longer freezes when clicked, and prints each
+   install step as it happens).
+2. On a PC that isn't in a group, the viewer's main window shows **"RigControl PCs on your network"** (found by
+   discovery), each with a **Join** button. A PC that is itself in a group is shown by its group's main PC name.
+3. Clicking **Join** shows on this PC: "Asking DESKTOP-EVR47A7 to let this PC in. Check that it shows the code
+   **482 913**, then click Allow there."
+4. The main PC's viewer pops up: "**LAPTOP** (192.168.0.23) wants to join your PCs. Code **482 913**.
+   [Allow] [Deny]". If the main PC's viewer isn't open, the request waits up to 10 minutes and pops up when it opens.
+5. Allow → the laptop is in; both viewers list each other within seconds. Deny or 10 minutes → the laptop says so.
+6. The very first PC needs no step: it becomes the group's main PC automatically when it first approves a join.
+
+**How it works (my calls):**
+- Discovery announcements gain the node's group (CA fingerprint, empty if none) and name, so the viewer can list
+  "not in your group" PCs. LAN-only rules unchanged.
+- A new non-member peer route `POST /v1/pair/request` (LAN-only, rate-limited: one pending request per joiner key,
+  at most 5 pending on a host) opens the request over TLS with both PCs' self-signed identity certs. The 6-digit
+  code is derived from the TLS exporter of that connection (channel binding of both certs and the handshake), so a
+  machine in the middle would make the two screens show different codes. The joiner long-polls
+  `GET /v1/pair/request/{id}` for the outcome.
+- On Allow the host creates its group if it has none, then issues membership exactly like today's pair/join
+  (same certificates, revocation list, gossip); Deny/expiry deletes the request. Every request, Allow and Deny is
+  audited.
+- Approval needs the host's local pipe (installing account or an elevated admin), like every other `rc` action.
+  New local routes `/local/pair/requests` (+ allow/deny); CLI equivalents `rc group requests`,
+  `rc group allow <name>`, `rc group deny <name>`.
+- The existing `rc group pair` / `rc group join <ip> <code>` stay for headless or scripted use.
+- Residual risk (accepted): an owner who clicks Allow without comparing the codes could admit a machine racing on
+  the same LAN; the popup also shows the requester's name and IP to make that unlikely.
+
 ## 8. Testing approach
 - Unit tests for path parsing, trust/pairing crypto, transfer resume/verification logic.
 - Integration tests running two service instances on one machine (different ports/config dirs) over
