@@ -117,6 +117,9 @@ type Server struct {
 	// key, for join requests sent to a member that does not. Set it before
 	// serving.
 	CAHolderName func() string
+	// OnGroupCreated, when non-nil, is called after a join confirmed on a
+	// machine in no group made it create its group. Set it before serving.
+	OnGroupCreated func()
 
 	allowMu sync.Mutex    // serialises Allow (it may create the group)
 	endOnce sync.Once     // closes ending

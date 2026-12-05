@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"rigcontrol/internal/localapi"
 	"rigcontrol/internal/peerapi"
 )
 
@@ -77,8 +78,15 @@ func askYes(cmd *cobra.Command, in *bufio.Reader, question string) bool {
 // joinByRequest is `rc group join <machine>`: it asks the PC, waits for the
 // owner to click Allow there, then confirms here (asking, unless yes).
 func joinByRequest(cmd *cobra.Command, opts *Options, n *node, machine string, force, yes bool) error {
+	if opts.JSON && !yes {
+		return usageFail("rc group join <machine> --json cannot ask whether to join; add --yes")
+	}
 	resp, err := n.stream(cmd.Context(), http.MethodPost, "/local/pair/join", map[string]any{"machine": machine, "force": force})
 	if err != nil {
+		var pe *peerapi.Error
+		if errors.As(err, &pe) && pe.Code == localapi.CodeAlreadyInGroup {
+			return fail(ExitError, pe.Code, "this PC is already in a group; joining "+machine+"'s group leaves it. Add --force to join anyway")
+		}
 		return groupConflict(err, machine, "this PC holds the CA key of its own group; joining another group discards it. Add --force to join anyway")
 	}
 	defer resp.Body.Close()
@@ -233,9 +241,7 @@ func newPairRequestCmds(opts *Options, run func(f func(cmd *cobra.Command, n *no
 				code = r.Code
 			}
 			var res struct {
-				Name         string    `json:"name"`
-				GroupCreated bool      `json:"group_created"`
-				Group        groupInfo `json:"group"`
+				Name string `json:"name"`
 			}
 			var raw map[string]any
 			path := "/local/pair/requests/" + url.PathEscape(r.ID) + "/allow"
@@ -248,9 +254,6 @@ func newPairRequestCmds(opts *Options, run func(f func(cmd *cobra.Command, n *no
 			}
 			b, _ := json.Marshal(raw)
 			_ = json.Unmarshal(b, &res)
-			if res.GroupCreated {
-				fmt.Fprintf(out, "created group %q; this PC holds the group CA key\n", res.Group.Name)
-			}
 			fmt.Fprintf(out, "allowed %s; it joins once it is confirmed on %s\n", res.Name, res.Name)
 			return nil
 		}),

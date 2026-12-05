@@ -109,7 +109,7 @@ func (a *API) record(b discovery.Beacon, addr string, member bool) {
 	// Periodic announcements leave out Group and CA (only query replies carry
 	// them): keep what a reply said while the certificate is the same.
 	if old, ok := a.seen[b.Fingerprint]; ok && b.Group == "" && !b.CA && bytes.Equal(old.b.Cert, b.Cert) {
-		b.Group, b.CA = old.b.Group, old.b.CA
+		b.Group, b.CA, b.GroupCA = old.b.Group, old.b.CA, old.b.GroupCA
 	}
 	a.seen[b.Fingerprint] = sighting{b: b, addr: addr, member: member, at: now}
 }

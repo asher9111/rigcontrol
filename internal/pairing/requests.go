@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -25,15 +26,25 @@ import (
 // middle cannot search for TLS values that make its two connections show the
 // same code: the joiner commits to its nonce Nj before it sees the host's
 // nonce Nh, and the host reveals Nh before it sees Nj. The code is
-// SHA-256(exporter ‖ Nj ‖ Nh) reduced to six digits; a relay gets one guess
-// in a million per attempt.
+// SHA-256(exporter ‖ Nj ‖ Nh) reduced to six digits. A relay can still try
+// online: it learns the joiner's code, then opens host connections until one
+// gives the same code, dropping each before revealing its nonce. Each try is
+// a one-in-a-million chance, so the tries are what is limited: the host issues
+// at most NoncesPerMinute nonces, pauses join requests for PauseFor after
+// MaxAbandoned streams dropped before their reveal within AbandonWindow, and
+// the joiner waits only a few seconds for the code after revealing. A relay
+// thus gets a handful of tries per join, not a million.
 
 // Join request limits.
 const (
 	RequestTTL        = 10 * time.Minute // from the request to the joiner's confirmation
 	MaxRequests       = 5                // waiting on one host
 	MaxRequestsPerIP  = 2                // waiting on one host from one source address
-	RequestsPerMinute = 10               // join requests accepted per source address
+	RequestsPerMinute = 10               // join requests accepted per source address (/64 for IPv6)
+	NoncesPerMinute   = 20               // host nonces issued, all sources together
+	MaxAbandoned      = 3                // streams dropped after the nonce, before the reveal…
+	AbandonWindow     = 10 * time.Minute // …within this long pause join requests…
+	PauseFor          = 10 * time.Minute // …for this long
 	NonceSize         = 32
 )
 
@@ -44,7 +55,19 @@ var (
 	ErrUnknownRequest   = errors.New("pairing: no such join request is waiting")
 	ErrAmbiguousRequest = errors.New("pairing: several waiting join requests match")
 	ErrNotWaiting       = errors.New("pairing: the join request was already allowed")
+	ErrBusy             = errors.New("pairing: too many join requests right now")
+	ErrPaused           = errors.New("pairing: join requests are paused")
 )
+
+// SourceKey is what limits count per source: the IPv4 address, or the /64
+// of an IPv6 address (one host can use a whole /64).
+func SourceKey(ip string) string {
+	p := net.ParseIP(ip)
+	if p == nil || p.To4() != nil {
+		return ip
+	}
+	return p.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
 
 const (
 	codeLabel   = "rigcontrol pair code"
@@ -150,10 +173,13 @@ type pendingReq struct {
 type Requests struct {
 	now func() time.Time
 
-	mu      sync.Mutex
-	seq     uint64
-	pending map[string]*pendingReq // by id
-	hits    map[string][]time.Time // request times by source address
+	mu          sync.Mutex
+	seq         uint64
+	pending     map[string]*pendingReq // by id
+	hits        map[string][]time.Time // request times by SourceKey
+	nonces      []time.Time            // host nonces issued in the last minute
+	abandoned   []time.Time            // streams dropped before their reveal
+	pausedUntil time.Time
 }
 
 // NewRequests returns an empty set using now as its clock.
@@ -161,12 +187,17 @@ func NewRequests(now func() time.Time) *Requests {
 	return &Requests{now: now, pending: map[string]*pendingReq{}, hits: map[string][]time.Time{}}
 }
 
-// Attempt counts one join request from ip and fails with ErrRateLimited when
-// ip made RequestsPerMinute of them in the last minute.
+// Attempt counts one join request from ip and fails with ErrPaused while
+// join requests are paused, ErrRateLimited when ip's source (SourceKey) made
+// RequestsPerMinute of them in the last minute.
 func (rs *Requests) Attempt(ip string) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	now := rs.now()
+	if now.Before(rs.pausedUntil) {
+		return ErrPaused
+	}
+	ip = SourceKey(ip)
 	for k, ts := range rs.hits {
 		kept := ts[:0]
 		for _, t := range ts {
@@ -187,6 +218,61 @@ func (rs *Requests) Attempt(ip string) error {
 	return nil
 }
 
+// IssueNonce counts one host nonce about to be sent. It fails with ErrPaused
+// while join requests are paused and with ErrBusy when NoncesPerMinute were
+// issued in the last minute.
+func (rs *Requests) IssueNonce() error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	now := rs.now()
+	if now.Before(rs.pausedUntil) {
+		return ErrPaused
+	}
+	rs.nonces = within(rs.nonces, now, time.Minute)
+	if len(rs.nonces) >= NoncesPerMinute {
+		return ErrBusy
+	}
+	rs.nonces = append(rs.nonces, now)
+	return nil
+}
+
+// Abandoned counts a stream that ended after its nonce, before the joiner's
+// reveal (what a relay trying codes does). It reports true when this one
+// paused join requests (MaxAbandoned within AbandonWindow).
+func (rs *Requests) Abandoned() bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	now := rs.now()
+	rs.abandoned = append(within(rs.abandoned, now, AbandonWindow), now)
+	if len(rs.abandoned) < MaxAbandoned || now.Before(rs.pausedUntil) {
+		return false
+	}
+	rs.pausedUntil = now.Add(PauseFor)
+	rs.abandoned = nil
+	return true
+}
+
+// PausedUntil is when paused join requests resume (zero when not paused).
+func (rs *Requests) PausedUntil() time.Time {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if !rs.now().Before(rs.pausedUntil) {
+		return time.Time{}
+	}
+	return rs.pausedUntil
+}
+
+// within keeps the times less than d before now.
+func within(ts []time.Time, now time.Time, d time.Duration) []time.Time {
+	kept := ts[:0]
+	for _, t := range ts {
+		if now.Sub(t) < d {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
 // Room reports whether a request from fingerprint fp at ip could be added
 // now (Add checks again).
 func (rs *Requests) Room(fp, ip string) error {
@@ -198,12 +284,13 @@ func (rs *Requests) Room(fp, ip string) error {
 
 func (rs *Requests) room(fp, ip string) error {
 	total, fromIP := 0, 0
+	ip = SourceKey(ip)
 	for _, p := range rs.pending {
 		if p.req.Fingerprint == fp {
 			continue // would be replaced
 		}
 		total++
-		if p.req.IP == ip {
+		if SourceKey(p.req.IP) == ip {
 			fromIP++
 		}
 	}

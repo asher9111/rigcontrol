@@ -45,7 +45,8 @@ type Nearby struct {
 	Group       string `json:"group"`     // its group CA fingerprint; "" when it is in no group
 	CAHolder    bool   `json:"ca_holder"` // it holds its group's CA key (can let PCs in)
 	// Main and MainFingerprint name the PC of its group that holds the CA
-	// key, when one was seen (itself when CAHolder): join requests go there.
+	// key, when one was seen whose certificate chains to that group's CA
+	// (itself when CAHolder and so verified): join requests by name go there.
 	Main            string    `json:"main,omitempty"`
 	MainFingerprint string    `json:"main_fingerprint,omitempty"`
 	LastSeen        time.Time `json:"last_seen"`
@@ -67,10 +68,11 @@ func (a *API) nearby() []Nearby {
 	}
 	a.mu.Unlock()
 	selfFP, mine := a.o.Trust.Fingerprint(), a.o.Trust.GroupFingerprint()
-	// The CA holder seen most recently for each group.
+	// The CA holder seen most recently for each group, among claimants whose
+	// certificate chains to the CA the group fingerprint names.
 	main := map[string]sighting{}
 	for _, s := range seen {
-		if s.b.Group != "" && s.b.CA && s.at.After(main[s.b.Group].at) {
+		if s.b.Group != "" && s.b.CA && discovery.InGroup(s.b) && s.at.After(main[s.b.Group].at) {
 			main[s.b.Group] = s
 		}
 	}
@@ -109,9 +111,11 @@ func (a *API) handleNearby(w http.ResponseWriter, r *http.Request) {
 }
 
 // joinTarget picks the nearby PC to ask. A fingerprint is an explicit pick
-// and is never replaced. A name (or address) names a PC; when that PC is in
-// a group whose CA holder was seen, the CA holder is asked instead (only it
-// can let PCs in), and the code event shows the user which PC that is.
+// and is never replaced. A name (or address) names a PC; when that PC does
+// not itself claim the CA key and is in a group whose CA holder was seen
+// (and proven a member of that group, see Nearby.Main), the CA holder is
+// asked instead (only it can let PCs in), and the code event shows the user
+// which PC that is.
 func (a *API) joinTarget(w http.ResponseWriter, machine, fp string) (Nearby, bool) {
 	rows := a.nearby()
 	var hits []Nearby
@@ -145,7 +149,7 @@ func (a *API) joinTarget(w http.ResponseWriter, machine, fp string) (Nearby, boo
 		return Nearby{}, false
 	}
 	t := hits[0]
-	if fp == "" && t.MainFingerprint != "" && t.MainFingerprint != t.Fingerprint {
+	if fp == "" && !t.CAHolder && t.MainFingerprint != "" && t.MainFingerprint != t.Fingerprint {
 		for _, n := range rows {
 			if n.Fingerprint == t.MainFingerprint {
 				return n, true
@@ -194,6 +198,9 @@ type errorDetail struct {
 	Message string `json:"message"`
 }
 
+var errNowCAHolder = errors.New("this PC now holds the CA key of its own group (it let another PC in while it waited); " +
+	"joining another group would discard it, so the join was declined; ask again with force to join anyway")
+
 // joinWait is a join this PC is making, by request id, for confirm/decline.
 type joinWait struct {
 	approved bool
@@ -231,15 +238,28 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		peerapi.WriteError(w, http.StatusBadRequest, peerapi.CodeBadRequest, "machine or fingerprint is required")
 		return
 	}
-	if a.o.Trust.IsCAHolder() && !req.Force {
+	switch {
+	case a.o.Trust.IsCAHolder() && !req.Force:
 		peerapi.WriteError(w, http.StatusConflict, peerapi.CodeExists,
 			"this machine holds the CA key of its own group; joining another group discards it (force to proceed)")
+		return
+	case a.o.Trust.IsMember() && !req.Force:
+		peerapi.WriteError(w, http.StatusConflict, CodeAlreadyInGroup,
+			"this PC is already in a group; joining another one leaves it (force to proceed)")
 		return
 	}
 	t, ok := a.joinTarget(w, req.Machine, req.Fingerprint)
 	if !ok {
 		return
 	}
+	a.mu.Lock()
+	a.joining++
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.joining--
+		a.mu.Unlock()
+	}()
 	auditNote(r, "host", t.Name)
 	auditNote(r, "host_fingerprint", t.Fingerprint)
 	// The join ends with the caller, at shutdown, or after the request's ten
@@ -281,6 +301,12 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		Confirm: func(hctx context.Context) (bool, error) {
 			select {
 			case ok := <-jw.answer:
+				// This PC may have become the main PC of a group of its own
+				// while it waited (it let another PC in): joining would
+				// discard that group's CA key.
+				if ok && a.o.Trust.IsCAHolder() && !req.Force {
+					return false, errNowCAHolder
+				}
 				return ok, nil
 			case <-hctx.Done():
 				return false, hctx.Err()
@@ -297,6 +323,8 @@ func (a *API) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 			outcome = string(pairing.Expired)
 		case errors.Is(err, peerapi.ErrJoinReplaced):
 			outcome = string(pairing.Replaced)
+		case errors.Is(err, errNowCAHolder):
+			err = &peerapi.Error{Status: http.StatusConflict, Code: peerapi.CodeExists, Message: errNowCAHolder.Error()}
 		case errors.Is(err, peerapi.ErrJoinDeclined), jw.declined():
 			outcome = "declined"
 		case a.ctx.Err() != nil:
@@ -413,12 +441,25 @@ func writeErrorHolder(w http.ResponseWriter, status int, code, msg, holder strin
 	peerapi.WriteJSON(w, status, errorBodyHolder{Error: errorDetail{Code: code, Message: msg}, CAHolder: holder})
 }
 
+// handlePairRequests lists the pending join requests. While join requests
+// are paused the X-Pair-Paused-Until header (and /local/self's
+// pair_paused_until) says until when (RFC 3339).
 func (a *API) handlePairRequests(w http.ResponseWriter, r *http.Request) {
 	list := []pairing.Request{}
 	if rs := a.o.Server.PairRequests; rs != nil {
 		list = rs.List()
 	}
+	if t := a.pairPausedUntil(); !t.IsZero() {
+		w.Header().Set("X-Pair-Paused-Until", t.UTC().Format(time.RFC3339))
+	}
 	peerapi.WriteJSON(w, http.StatusOK, list)
+}
+
+func (a *API) pairPausedUntil() time.Time {
+	if a.o.Server == nil || a.o.Server.PairRequests == nil {
+		return time.Time{}
+	}
+	return a.o.Server.PairRequests.PausedUntil()
 }
 
 // CAHolderName names a PC of this group that holds the CA key, from
@@ -450,7 +491,8 @@ func (a *API) CAHolderName() string {
 
 // handlePairAllow allows a pending join request. The body names the code
 // shown with it ({"code":"482913"}), so the PC allowed is the one whose code
-// the owner compared; a PC in no group creates its group first.
+// the owner compared. A PC in no group creates its group only once the
+// joiner confirms.
 func (a *API) handlePairAllow(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Code        string `json:"code"`
@@ -460,6 +502,14 @@ func (a *API) handlePairAllow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.PathValue("id")
+	a.mu.Lock()
+	joining := a.joining
+	a.mu.Unlock()
+	if joining > 0 {
+		peerapi.WriteError(w, http.StatusConflict, CodeJoinInProgress,
+			"this PC is itself asking to join another PC; finish or cancel that first")
+		return
+	}
 	pr, err := a.o.Server.PairRequests.Find(key)
 	if err != nil {
 		writeRequestError(w, key, err)
@@ -474,10 +524,6 @@ func (a *API) handlePairAllow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d, err := a.o.Server.DecidePairRequest(key, req.Code, pairing.Allowed)
-	if d.GroupCreated {
-		auditNote(r, "group_created", a.o.Name)
-		a.trustChanged()
-	}
 	if d.Request.ID != "" {
 		auditNote(r, "name", d.Request.Name)
 		auditNote(r, "fingerprint", d.Request.Fingerprint)
@@ -493,7 +539,7 @@ func (a *API) handlePairAllow(w http.ResponseWriter, r *http.Request) {
 	}
 	peerapi.WriteJSON(w, http.StatusOK, map[string]any{
 		"id": d.Request.ID, "name": d.Request.Name, "fingerprint": d.Request.Fingerprint, "state": d.Request.State,
-		"group": a.self().Group, "group_created": d.GroupCreated,
+		"group": a.self().Group,
 	})
 }
 

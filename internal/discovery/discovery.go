@@ -35,7 +35,10 @@ const (
 )
 
 const (
-	maxPacket   = 1400
+	maxPacket = 1400 // what older nodes accept: announcements, queries, legacy replies
+	// maxWanted bounds replies to queries with Want (they carry the group
+	// CA certificate; long names exceed maxPacket) and what is read.
+	maxWanted   = 4096
 	maxSkew     = 5 * time.Minute
 	defaultIntv = 30 * time.Second
 	maxFound    = 256
@@ -66,6 +69,35 @@ type Beacon struct {
 	// in no group or in the sender's group).
 	Group string `json:",omitempty"`
 	CA    bool   `json:",omitempty"`
+	// GroupCA is the DER of the group CA certificate, sent with Group so a
+	// querier can check that this sender's certificate chains to the group
+	// it claims (whose fingerprint is Group).
+	GroupCA []byte `json:",omitempty"`
+}
+
+// GroupInfo is what a node tells queriers about its group.
+type GroupInfo struct {
+	Group  string // CA key fingerprint; "" when in no group
+	CA     bool   // holds the CA key
+	CACert []byte // DER of the group CA certificate
+}
+
+// InGroup reports whether b's certificate chains to the group CA it carries
+// and that CA's key fingerprint is the Group it claims.
+func InGroup(b Beacon) bool {
+	if b.Group == "" || len(b.GroupCA) == 0 {
+		return false
+	}
+	ca, err := x509.ParseCertificate(b.GroupCA)
+	if err != nil || !ca.IsCA {
+		return false
+	}
+	pub, ok := ca.PublicKey.(ed25519.PublicKey)
+	if !ok || identity.Fingerprint(pub) != b.Group {
+		return false
+	}
+	cert, err := x509.ParseCertificate(b.Cert)
+	return err == nil && !cert.IsCA && identity.VerifyMember(cert, ca, nil) == nil
 }
 
 // WantGroup in a query's Packet.Want asks for Group and CA in the replies.
@@ -147,9 +179,9 @@ type Options struct {
 	// Self returns this node's signed announce packet (fresh Time), without
 	// Group and CA (see the package comment).
 	Self func() Packet
-	// Extra, when non-nil, gives Group and CA for replies to queries that
-	// want them.
-	Extra func() (group string, ca bool)
+	// Extra, when non-nil, gives Group, CA and GroupCA for replies to
+	// queries that want them.
+	Extra func() GroupInfo
 	// Key signs query packets (Self().Beacon with Kind "query").
 	Key ed25519.PrivateKey
 	// CACert is this machine's group CA; nil when it is in no group (every
@@ -293,16 +325,21 @@ func (o Options) replyPacket(q Beacon, want, member bool) Packet {
 	b.Time = time.Now()
 	b.Nonce = q.Nonce
 	if want && o.Extra != nil {
-		g, ca := o.Extra()
-		b.Group = g
-		b.CA = ca && g != "" && (member || SelfSigned(q))
+		g := o.Extra()
+		if g.Group != "" {
+			b.Group, b.GroupCA = g.Group, g.CACert
+			b.CA = g.CA && (member || SelfSigned(q))
+		}
 	}
 	return Sign(b, o.Key)
 }
 
-func send(c net.PacketConn, p Packet, targets []string) {
+func send(c net.PacketConn, p Packet, targets []string) { sendMax(c, p, targets, maxPacket) }
+
+// sendMax sends p unless its JSON is limit bytes or more.
+func sendMax(c net.PacketConn, p Packet, targets []string, limit int) {
 	data, err := json.Marshal(p)
-	if err != nil || len(data) >= maxPacket {
+	if err != nil || len(data) >= limit {
 		return
 	}
 	for _, t := range targets {
@@ -316,7 +353,7 @@ func send(c net.PacketConn, p Packet, targets []string) {
 
 func decode(buf []byte) (Packet, bool) {
 	var p Packet
-	if len(buf) >= maxPacket || json.Unmarshal(buf, &p) != nil {
+	if len(buf) >= maxWanted || json.Unmarshal(buf, &p) != nil {
 		return Packet{}, false
 	}
 	return p, true
@@ -399,7 +436,11 @@ func Run(ctx context.Context, o Options) error {
 			limiter = members
 		}
 		if b.Kind == KindQuery && limiter.take() {
-			send(conn, o.replyPacket(b, p.Want == WantGroup, member), []string{from.String()})
+			limit := maxPacket
+			if p.Want == WantGroup {
+				limit = maxWanted // a newer querier, which reads up to maxWanted
+			}
+			sendMax(conn, o.replyPacket(b, p.Want == WantGroup, member), []string{from.String()}, limit)
 		}
 	}
 }

@@ -50,7 +50,7 @@ type joinEvent struct {
 
 // startJoin opens POST /local/pair/join on n and returns its events as they
 // arrive (the channel closes when the stream ends), or the error reply.
-func startJoin(t *testing.T, n *testenv.Node, body map[string]string) (<-chan joinEvent, context.CancelFunc, error) {
+func startJoin(t *testing.T, n *testenv.Node, body map[string]any) (<-chan joinEvent, context.CancelFunc, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
@@ -83,7 +83,7 @@ func startJoin(t *testing.T, n *testenv.Node, body map[string]string) (<-chan jo
 
 func mustStartJoin(t *testing.T, n *testenv.Node, machine string) (<-chan joinEvent, context.CancelFunc) {
 	t.Helper()
-	ch, cancel, err := startJoin(t, n, map[string]string{"machine": machine})
+	ch, cancel, err := startJoin(t, n, map[string]any{"machine": machine})
 	if err != nil {
 		t.Fatalf("pair/join %s: %v", machine, err)
 	}
@@ -190,26 +190,22 @@ func TestEasyPairing_RequestAllow(t *testing.T) {
 		}
 	}
 	var res struct {
-		Name         string `json:"name"`
-		State        string `json:"state"`
-		GroupCreated bool   `json:"group_created"`
-		Group        struct {
-			Name     string `json:"name"`
-			CAHolder bool   `json:"ca_holder"`
-		} `json:"group"`
+		Name  string `json:"name"`
+		State string `json:"state"`
 	}
 	if err := desk.LocalJSON(http.MethodPost, allowPath, map[string]string{"code": strings.ReplaceAll(first.Code, " ", "")}, &res); err != nil {
 		t.Fatal(err)
 	}
-	if res.Name != "laptop" || res.State != "approved" || !res.GroupCreated || res.Group.Name != "desk" || !res.Group.CAHolder {
+	if res.Name != "laptop" || res.State != "approved" {
 		t.Fatalf("allow = %+v", res)
 	}
 	if ev := nextEvent(t, events); ev.Phase != "approved" {
 		t.Fatalf("after allow: %+v", ev)
 	}
-	// Nothing is issued until the laptop confirms.
-	if lap.Svc.Trust().IsMember() {
-		t.Fatal("laptop joined before confirming")
+	// Nothing is issued, and the desk makes no group, until the laptop
+	// confirms.
+	if lap.Svc.Trust().IsMember() || desk.Svc.Trust().IsMember() {
+		t.Fatal("membership or group made before the laptop confirmed")
 	}
 	if _, ok := desk.Svc.Peers().ByFingerprint(lap.Svc.Trust().Fingerprint()); ok {
 		t.Fatal("desk registered the laptop before it confirmed")
@@ -224,8 +220,9 @@ func TestEasyPairing_RequestAllow(t *testing.T) {
 	if last.Outcome != "allowed" || last.Group == nil || !last.Group.Member || last.Group.Name != "desk" {
 		t.Fatalf("last event %+v", last)
 	}
-	if !lap.Svc.Trust().CACert().Equal(desk.Svc.Trust().CACert()) || lap.Svc.Trust().IsCAHolder() {
-		t.Fatal("laptop is not a plain member of the desk's group")
+	if !lap.Svc.Trust().CACert().Equal(desk.Svc.Trust().CACert()) || lap.Svc.Trust().IsCAHolder() ||
+		!desk.Svc.Trust().IsCAHolder() || desk.Svc.Trust().CACert().Subject.CommonName != "desk" {
+		t.Fatal("laptop is not a plain member of the group the desk created")
 	}
 	if len(pending(t, desk)) != 0 {
 		t.Fatal("request still pending")
@@ -278,7 +275,7 @@ func TestEasyPairing_NotCAHolderAndNoRedirectOfExplicitPick(t *testing.T) {
 	lap.Sees(desk)
 	nas.Sees(lap) // nas has not heard the desk: it asks the laptop
 
-	_, _, err := startJoin(t, nas, map[string]string{"machine": "laptop"})
+	_, _, err := startJoin(t, nas, map[string]any{"machine": "laptop"})
 	if pe := asPE(err); pe == nil || pe.Status != http.StatusConflict || pe.Code != "not_ca_holder" ||
 		pe.CAHolder != "desk" || !strings.Contains(pe.Message, "desk") {
 		t.Fatalf("join via a member: %v", err)
@@ -298,7 +295,7 @@ func TestEasyPairing_NotCAHolderAndNoRedirectOfExplicitPick(t *testing.T) {
 		}
 	}
 	// An explicit pick by fingerprint is not redirected.
-	_, _, err = startJoin(t, nas, map[string]string{"fingerprint": lap.Svc.Trust().Fingerprint()})
+	_, _, err = startJoin(t, nas, map[string]any{"fingerprint": lap.Svc.Trust().Fingerprint()})
 	if pe := asPE(err); pe == nil || pe.Code != "not_ca_holder" {
 		t.Fatalf("join by the laptop's fingerprint: %v", err)
 	}
@@ -342,8 +339,8 @@ func TestEasyPairing_DeclineAfterAllow(t *testing.T) {
 	if ev := nextEvent(t, events); ev.Outcome != "declined" {
 		t.Fatalf("after decline: %+v", ev)
 	}
-	if lap.Svc.Trust().IsMember() || len(desk.Svc.Peers().All()) != 0 || len(pending(t, desk)) != 0 {
-		t.Fatal("declined join left something behind")
+	if lap.Svc.Trust().IsMember() || desk.Svc.Trust().IsMember() || len(desk.Svc.Peers().All()) != 0 || len(pending(t, desk)) != 0 {
+		t.Fatal("declined join changed something")
 	}
 }
 
@@ -408,7 +405,7 @@ func TestCLI_GroupJoinByNameAllowDeny(t *testing.T) {
 		}
 	}
 	out, errs, code := desk.RC("group", "allow", "laptop", "--code", strings.ReplaceAll(listed, " ", ""))
-	if code != 0 || !strings.Contains(out, "created group") || !strings.Contains(out, "allowed laptop") {
+	if code != 0 || !strings.Contains(out, "allowed laptop") {
 		t.Fatalf("allow: %d %s %s", code, out, errs)
 	}
 	r := result(lapDone)
@@ -452,5 +449,92 @@ func TestEasyPairing_HostShutdownEndsJoin(t *testing.T) {
 	ev := nextEvent(t, events)
 	if ev.Outcome != "error" || ev.Error == nil || ev.Error.Code != "shutting_down" {
 		t.Fatalf("after the desk stopped: %+v", ev)
+	}
+}
+
+// A PC already in a group asks to join another only with force.
+func TestEasyPairing_AlreadyInGroupNeedsForce(t *testing.T) {
+	ns := testenv.Group(t, "desk", "laptop")
+	lap := ns[1]
+	nas := testenv.StartNode(t, "nas")
+	lap.Sees(nas)
+	_, _, err := startJoin(t, lap, map[string]any{"machine": "nas"})
+	if pe := asPE(err); pe == nil || pe.Status != http.StatusConflict || pe.Code != "already_in_group" {
+		t.Fatalf("join from a member: %v", err)
+	}
+	if _, errs, code := lap.RC("group", "join", "nas", "--yes"); code != 1 || !strings.Contains(errs, "--force") {
+		t.Fatalf("rc group join from a member: %d %s", code, errs)
+	}
+	var self struct {
+		Group struct {
+			Member bool `json:"member"`
+		} `json:"group"`
+	}
+	if err := lap.LocalJSON(http.MethodGet, "/local/self", nil, &self); err != nil || !self.Group.Member {
+		t.Fatalf("self: %+v %v", self, err)
+	}
+	// With force the request goes out.
+	events, cancel, err := startJoin(t, lap, map[string]any{"machine": "nas", "force": true})
+	if err != nil {
+		t.Fatalf("join with force: %v", err)
+	}
+	defer cancel()
+	if ev := nextEvent(t, events); ev.Phase != "code" || ev.Host != "nas" {
+		t.Fatalf("join with force: %+v", ev)
+	}
+}
+
+// A PC that is itself asking to join cannot allow others; one that became a
+// CA holder while it waited declines its own join.
+func TestEasyPairing_AllowWhileJoiningAndCAHolderRecheck(t *testing.T) {
+	desk := testenv.StartNode(t, "desk")
+	lap := testenv.StartNode(t, "laptop")
+	nas := testenv.StartNode(t, "nas")
+	lap.Sees(desk)
+	desk.Sees(nas)
+
+	// desk asks nas while laptop asks desk: desk cannot allow meanwhile.
+	deskJoin, cancelDesk := mustStartJoin(t, desk, "nas")
+	nextEvent(t, deskJoin)
+	lapJoin, _ := mustStartJoin(t, lap, "desk")
+	first := nextEvent(t, lapJoin)
+	err := desk.LocalJSON(http.MethodPost, "/local/pair/requests/laptop/allow", map[string]string{"code": first.Code}, nil)
+	if pe := asPE(err); pe == nil || pe.Code != "join_in_progress" {
+		t.Fatalf("allow while joining: %v", err)
+	}
+	cancelDesk()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		err = desk.LocalJSON(http.MethodPost, "/local/pair/requests/laptop/allow", map[string]string{"code": first.Code}, nil)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("allow after the desk's own join ended: %v", err)
+		}
+	}
+	if ev := nextEvent(t, lapJoin); ev.Phase != "approved" {
+		t.Fatalf("after allow: %+v", ev)
+	}
+	// Meanwhile the laptop became the main PC of a group of its own.
+	if err := lap.LocalJSON(http.MethodPost, "/local/group/create", map[string]any{"name": "lapgroup"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := lap.LocalJSON(http.MethodPost, "/local/pair/join/"+first.ID+"/confirm", struct{}{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ev := nextEvent(t, lapJoin)
+	if ev.Outcome != "error" || ev.Error == nil || ev.Error.Code != "exists" {
+		t.Fatalf("confirm as a CA holder: %+v", ev)
+	}
+	if !lap.Svc.Trust().IsCAHolder() || lap.Svc.Trust().CACert().Subject.CommonName != "lapgroup" || desk.Svc.Trust().IsMember() {
+		t.Fatal("the laptop's own group was replaced, or the desk made a group")
+	}
+}
+
+// With --json, rc group join cannot ask; it needs --yes.
+func TestCLI_GroupJoinJSONNeedsYes(t *testing.T) {
+	lap := testenv.StartNode(t, "laptop")
+	if _, errs, code := lap.RC("group", "join", "desk", "--json"); code != 2 || !strings.Contains(errs, "--yes") {
+		t.Fatalf("join --json without --yes: %d %s", code, errs)
 	}
 }

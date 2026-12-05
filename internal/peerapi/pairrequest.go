@@ -43,6 +43,12 @@ import (
 // {"outcome":"error","error":{…}}. Nothing is signed or registered before the
 // joiner confirms.
 
+// codeWait is how long the joiner waits for the host's code after revealing
+// its nonce. The host answers at once; a relay trying host connections for a
+// matching code needs time, so it gets only as many tries as fit in here
+// (and in the host's nonce budget).
+var codeWait = 10 * time.Second
+
 const (
 	pairRequestPath = "/v1/pair/request"
 	revealTimeout   = 30 * time.Second // for the joiner's nonce after the host's
@@ -62,6 +68,8 @@ var (
 	ErrCodeMismatch = errors.New("the host computed another code for this connection (the connection is being relayed)")
 	// ErrWrongCode: Allow named another code than the request's.
 	ErrWrongCode = errors.New("the code does not match the join request")
+	// ErrNoCode: the host did not send its code soon after the reveal.
+	ErrNoCode = errors.New("the other PC did not answer with a code in time (the connection may be relayed); try again")
 )
 
 // PairPending is the request waiting on the host, with the code both ends
@@ -228,7 +236,7 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := reqs.Attempt(ip.String()); err != nil {
-		pairDeny(w, r, http.StatusTooManyRequests, CodeRateLimited, "too many join requests from this address; try again in a minute")
+		pairLimited(w, r, s.Self.Name, err)
 		return
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
@@ -279,6 +287,11 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := reqs.IssueNonce(); err != nil {
+		pairLimited(w, r, s.Self.Name, err)
+		return
+	}
+
 	// From here on the reply is the event stream.
 	done := make(chan struct{})
 	defer close(done)
@@ -311,24 +324,33 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 		_ = send(pairEvent{Outcome: "error", Error: &pairEventError{Status: status, Code: code, Message: msg}})
 	}
 
+	// abandoned counts a stream dropped after our nonce, before the reveal:
+	// what a relay trying host connections for a matching code does.
+	abandoned := func() {
+		noteAudit(r, "outcome", "abandoned before reveal")
+		if reqs.Abandoned() {
+			s.auditRelay(r, p, ip.String())
+		}
+	}
 	hostNonce := pairing.NewNonce()
 	if send(pairEvent{Phase: "nonce", Nonce: hostNonce}) != nil {
-		noteAudit(r, "outcome", "cancelled")
+		abandoned()
 		return
 	}
 	var reveal pairJoinerMsg
 	select {
 	case l := <-lines:
 		if l.err != nil {
-			noteAudit(r, "outcome", "cancelled")
+			abandoned()
 			return
 		}
 		reveal = l.m
 	case <-time.After(revealTimeout):
+		abandoned()
 		fail(http.StatusBadRequest, CodeBadRequest, "the joiner did not reveal its nonce")
 		return
 	case <-r.Context().Done():
-		noteAudit(r, "outcome", "cancelled")
+		abandoned()
 		return
 	case <-s.ending:
 		fail(http.StatusServiceUnavailable, CodeShuttingDown, s.Self.Name+" is shutting down")
@@ -412,12 +434,33 @@ func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 // pairConfirmed admits a joiner whose request the owner allowed and whose
-// user confirmed, exactly as pair/finish does, and sends the membership. If
-// it cannot be sent, a registry entry made for it is removed again.
+// user confirmed, exactly as pair/finish does, and sends the membership. A
+// machine in no group creates its group first (named after itself, as
+// `rc group create <its name>`): the first PC becomes the main PC only when a
+// join actually completes. If the membership cannot be sent, a registry entry
+// made for it is removed again.
 func (s *Server) pairConfirmed(r *http.Request, name, fp string, pub ed25519.PublicKey, listenPort int, send func(pairEvent) error, fail func(int, string, string)) {
 	if s.revoked(fp) {
 		fail(http.StatusForbidden, CodeRevoked, "this machine's key has been revoked from the group")
 		return
+	}
+	s.allowMu.Lock()
+	created := false
+	if !s.Trust.IsMember() {
+		if err := s.Trust.CreateGroup(s.Self.Name, false); err != nil && !errors.Is(err, trust.ErrAlreadyInGroup) {
+			s.allowMu.Unlock()
+			fail(http.StatusInternalServerError, CodeInternal, "could not create the group")
+			return
+		} else if err == nil {
+			created = true
+		}
+	}
+	s.allowMu.Unlock()
+	if created {
+		noteAudit(r, "group_created", s.Self.Name)
+		if s.OnGroupCreated != nil {
+			s.OnGroupCreated()
+		}
 	}
 	registered := false
 	if s.Peers != nil {
@@ -448,6 +491,32 @@ func (s *Server) pairConfirmed(r *http.Request, name, fp string, pub ed25519.Pub
 	noteAudit(r, "outcome", string(pairing.Allowed))
 }
 
+// pairLimited refuses a join request over a limit.
+func pairLimited(w http.ResponseWriter, r *http.Request, self string, err error) {
+	switch {
+	case errors.Is(err, pairing.ErrPaused):
+		pairDeny(w, r, http.StatusServiceUnavailable, CodeJoinPaused,
+			"join requests to "+self+" are paused for a few minutes: something on the network started and dropped several of them")
+	case errors.Is(err, pairing.ErrBusy):
+		pairDeny(w, r, http.StatusTooManyRequests, CodeRateLimited, "too many join requests to "+self+" right now; try again in a minute")
+	default:
+		pairDeny(w, r, http.StatusTooManyRequests, CodeRateLimited, "too many join requests from this address; try again in a minute")
+	}
+}
+
+// auditRelay records that join requests were paused because several were
+// dropped after the host's nonce, as a relay trying codes would.
+func (s *Server) auditRelay(r *http.Request, p Peer, ip string) {
+	if s.Audit == nil {
+		return
+	}
+	s.Audit.Write(audit.Event{
+		Time: time.Now().UTC(), Peer: p.Name, PeerFP: p.FP, Action: r.Pattern, Result: "paused",
+		Args: map[string]any{"warning": fmt.Sprintf("possible relay: %d join requests were dropped before revealing their nonce; join requests paused for %s",
+			pairing.MaxAbandoned, pairing.PauseFor), "ip": ip},
+	})
+}
+
 // auditWaiting records a join request as soon as it waits for the owner (the
 // request's own event is written when it ends).
 func (s *Server) auditWaiting(r *http.Request, p Peer, pr pairing.Request) {
@@ -462,16 +531,14 @@ func (s *Server) auditWaiting(r *http.Request, p Peer, pr pairing.Request) {
 
 // PairDecision is what DecidePairRequest did.
 type PairDecision struct {
-	Request      pairing.Request
-	GroupCreated bool // Allow made this machine the CA holder of a new group
+	Request pairing.Request
 }
 
 // DecidePairRequest answers the pending join request whose id, fingerprint or
 // name is key. Allowed needs code, the code shown for that request
-// (ErrWrongCode otherwise); a machine in no group first creates its group
-// (named after itself), a member without the CA key gets
-// trust.ErrNotCAHolder. The joiner then confirms on its own screen before
-// it is admitted. Unknown, ended or expired requests give
+// (ErrWrongCode otherwise); a member without the CA key gets
+// trust.ErrNotCAHolder. The joiner then confirms on its own screen before it
+// is admitted (and before a machine in no group creates its group). Unknown, ended or expired requests give
 // pairing.ErrUnknownRequest; allowing twice pairing.ErrNotWaiting.
 func (s *Server) DecidePairRequest(key, code string, o pairing.Outcome) (PairDecision, error) {
 	reqs := s.PairRequests
@@ -502,16 +569,7 @@ func (s *Server) DecidePairRequest(key, code string, o pairing.Outcome) (PairDec
 	if pr.State != pairing.StateWaiting {
 		return d, pairing.ErrNotWaiting
 	}
-	switch {
-	case !s.Trust.IsMember():
-		// The first PC needs no setup: it becomes the group's main PC when it
-		// first lets another PC in (as `rc group create <its name>`).
-		if err := s.Trust.CreateGroup(s.Self.Name, false); err != nil && !errors.Is(err, trust.ErrAlreadyInGroup) {
-			return d, fmt.Errorf("could not create the group: %w", err)
-		} else if err == nil {
-			d.GroupCreated = true
-		}
-	case !s.Trust.IsCAHolder():
+	if s.Trust.IsMember() && !s.Trust.IsCAHolder() {
 		return d, trust.ErrNotCAHolder
 	}
 	if err := reqs.Approve(pr.ID); err != nil {
@@ -530,7 +588,7 @@ type JoinHooks struct {
 	Approved func()
 	// Confirm runs (on its own goroutine) after Approved and blocks until
 	// this machine's user confirms (true) or declines (false); an error (or
-	// ctx ending) abandons the request. nil declines.
+	// ctx ending) declines too and is returned. nil declines.
 	Confirm func(ctx context.Context) (bool, error)
 }
 
@@ -638,7 +696,7 @@ func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string
 	}
 
 	var answer chan confirmAnswer
-	var declineTimer <-chan time.Time
+	var declineTimer, codeTimer <-chan time.Time
 	confirmed, declined := false, false
 	const (
 		stageNonce    = iota // waiting for the host's nonce
@@ -655,6 +713,7 @@ func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string
 			answer = nil
 			switch {
 			case a.err != nil:
+				out <- pairJoinerMsg{Decline: true} // best effort; the stream ends next
 				return peers.Peer{}, a.err
 			case a.ok:
 				confirmed = true
@@ -667,6 +726,8 @@ func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string
 			continue
 		case <-declineTimer:
 			return peers.Peer{}, ErrJoinDeclined
+		case <-codeTimer:
+			return peers.Peer{}, ErrNoCode
 		case <-ctx.Done():
 			return peers.Peer{}, ctx.Err()
 		}
@@ -690,10 +751,12 @@ func RequestJoin(ctx context.Context, st *trust.State, addr, hostFP, name string
 			}
 			out <- pairJoinerMsg{Nonce: joinerNonce}
 			stage, code = stageCode, c
+			codeTimer = time.After(codeWait)
 		case ev.Phase == "code" && stage == stageCode:
 			if ev.Code != code {
 				return peers.Peer{}, ErrCodeMismatch
 			}
+			codeTimer = nil
 			if hooks.Code != nil {
 				hooks.Code(PairPending{ID: ev.ID, Code: code, Expires: ev.Expires})
 			}

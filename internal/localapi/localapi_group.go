@@ -30,6 +30,10 @@ func (a *API) registerGroup() {
 	a.mux.Handle("POST /local/group/rekey", a.audited(a.handleRekey))
 }
 
+// GroupChanged is trustChanged for changes made outside the local API (a
+// join confirmed on a PC in no group created its group).
+func (a *API) GroupChanged() { a.trustChanged() }
+
 // trustChanged runs after the group CA changed: an open pairing window is
 // closed (its code belongs to the old group), connections made under the old
 // group are dropped and the node is told (e.g. to restart discovery).

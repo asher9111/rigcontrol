@@ -35,6 +35,11 @@ const (
 	CodeNotApproved = "not_approved"
 	// CodeNotWaiting: Allow on a request that was already allowed.
 	CodeNotWaiting = "not_waiting"
+	// CodeAlreadyInGroup: joining another group from a PC in a group,
+	// without force.
+	CodeAlreadyInGroup = "already_in_group"
+	// CodeJoinInProgress: Allow while this PC is itself asking to join.
+	CodeJoinInProgress = "join_in_progress"
 	// CodeAmbiguous: a name matches several PCs or join requests.
 	CodeAmbiguous = "ambiguous"
 )
@@ -83,6 +88,7 @@ type API struct {
 	verified map[string]time.Time // last beacon verification probe by fingerprint
 	syncing  map[string]bool      // revocation sync in flight by fingerprint
 	joins    map[string]*joinWait // joins this PC is making, by request id
+	joining  int                  // /local/pair/join requests in progress
 }
 
 // New returns the API; call Serve to accept connections.
@@ -210,7 +216,10 @@ type selfResp struct {
 	ExeSHA256 string      `json:"exe_sha256"` // hex SHA-256 of the running exe
 	Addr      string      `json:"addr"`       // the first of Addrs, else the listen address
 	Addrs     []string    `json:"addrs"`      // where other PCs can reach this node
-	Group     groupStatus `json:"group"`
+	Group     groupStatus `json:"group"`      // group.member: whether this PC is in a group
+	// PairPausedUntil is set while join requests to this PC are paused
+	// (several were dropped half-way, as a relay would).
+	PairPausedUntil *time.Time `json:"pair_paused_until,omitempty"`
 }
 
 // selfAddrs returns where other PCs can reach this node, best first, and the
@@ -237,7 +246,11 @@ func (a *API) self() selfResp {
 		g.Name = ca.Subject.CommonName
 	}
 	addr, addrs := a.selfAddrs()
-	return selfResp{Info: a.selfInfo(), ExeSHA256: a.o.Server.ExeSHA256(), Addr: addr, Addrs: addrs, Group: g}
+	out := selfResp{Info: a.selfInfo(), ExeSHA256: a.o.Server.ExeSHA256(), Addr: addr, Addrs: addrs, Group: g}
+	if t := a.pairPausedUntil(); !t.IsZero() {
+		out.PairPausedUntil = &t
+	}
+	return out
 }
 
 func (a *API) handleSelf(w http.ResponseWriter, r *http.Request) {

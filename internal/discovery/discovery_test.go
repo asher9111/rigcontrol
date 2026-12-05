@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -417,7 +418,7 @@ func TestRun_GroupOnlyInWantedReplies(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go Run(ctx, Options{ListenAddr: "127.0.0.1", Port: pb, Interval: time.Hour, Targets: []string{"127.0.0.1:1"},
-		Self: b.self, Key: b.id.Key, CACert: ca.Cert, Extra: func() (string, bool) { return "G", true }})
+		Self: b.self, Key: b.id.Key, CACert: ca.Cert, Extra: func() GroupInfo { return GroupInfo{Group: "G", CA: true} }})
 	time.Sleep(200 * time.Millisecond)
 
 	ask := func(n node, legacy bool) Beacon {
@@ -449,7 +450,7 @@ func TestRun_GroupOnlyInWantedReplies(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if a, err := (Options{Self: b.self, Key: b.id.Key, CACert: ca.Cert, Extra: func() (string, bool) { return "G", true }}).Answer(q); err != nil {
+		if a, err := (Options{Self: b.self, Key: b.id.Key, CACert: ca.Cert, Extra: func() GroupInfo { return GroupInfo{Group: "G", CA: true} }}).Answer(q); err != nil {
 			t.Fatal(err)
 		} else if ab, _ := a.Decode(); ab.Group != got.Group || ab.CA != got.CA {
 			t.Fatalf("Answer %+v differs from Run's reply %+v", ab, got)
@@ -474,5 +475,60 @@ func TestRun_GroupOnlyInWantedReplies(t *testing.T) {
 	}
 	if got := ask(member, true); got.Group != "" || got.CA {
 		t.Fatalf("legacy querier got %+v", got)
+	}
+}
+
+// A reply carries the group CA: a querier can check the sender is in the
+// group it claims. With the longest names the reply stays under the limit
+// for replies to queries that want it.
+func TestInGroup(t *testing.T) {
+	ca, _ := identity.NewCA(strings.Repeat("g", 64))
+	n := newNode(t, ca, strings.Repeat("a", 63))
+	gfp := identity.Fingerprint(ca.Cert.PublicKey.(ed25519.PublicKey))
+	b := n.beacon(time.Now())
+	b.Group, b.CA, b.GroupCA = gfp, true, ca.Cert.Raw
+	b.Nonce = "0123456789abcdef0123456789abcdef"
+	data, _ := json.Marshal(Sign(b, n.id.Key))
+	if len(data) >= maxWanted {
+		t.Fatalf("reply %d bytes", len(data))
+	}
+	if !InGroup(b) {
+		t.Fatal("member of its claimed group not recognised")
+	}
+	other, _ := identity.NewCA("other")
+	for name, f := range map[string]func(*Beacon){
+		"another CA": func(x *Beacon) { x.GroupCA = other.Cert.Raw },
+		"group of another CA": func(x *Beacon) {
+			x.Group = identity.Fingerprint(other.Cert.PublicKey.(ed25519.PublicKey))
+			x.GroupCA = other.Cert.Raw
+		},
+		"no CA":                func(x *Beacon) { x.GroupCA = nil },
+		"self-signed claimant": func(x *Beacon) { x.Cert = newNode(t, nil, "x").id.Cert.Raw },
+	} {
+		x := b
+		f(&x)
+		if InGroup(x) {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// A reply too big for older nodes (long names plus the group CA) still
+// reaches a querier that asked for it.
+func TestRun_LargeWantedReplyDelivered(t *testing.T) {
+	ca, _ := identity.NewCA(strings.Repeat("g", 64))
+	b := newNode(t, ca, strings.Repeat("b", 63))
+	q := newNode(t, nil, "asker")
+	gi := GroupInfo{Group: identity.Fingerprint(ca.Cert.PublicKey.(ed25519.PublicKey)), CA: true, CACert: ca.Cert.Raw}
+	pb := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go Run(ctx, Options{ListenAddr: "127.0.0.1", Port: pb, Interval: time.Hour, Targets: []string{"127.0.0.1:1"},
+		Self: b.self, Key: b.id.Key, CACert: ca.Cert, Extra: func() GroupInfo { return gi }})
+	time.Sleep(200 * time.Millisecond)
+	found, err := Query(ctx, Options{ListenAddr: "127.0.0.1", Targets: []string{"127.0.0.1:" + strconv.Itoa(pb)},
+		Self: q.self, Key: q.id.Key}, 500*time.Millisecond)
+	if err != nil || len(found) != 1 || !found[0].Beacon.CA || !InGroup(found[0].Beacon) {
+		t.Fatalf("found %+v %v", found, err)
 	}
 }

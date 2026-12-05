@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"regexp"
 	"testing"
@@ -336,5 +337,69 @@ func TestChannelCode_RelayCannotGrindWithoutJoinerNonce(t *testing.T) {
 	// revealed nonce against the commitment.
 	if CheckCommit(Commit(real), guess) {
 		t.Fatal("commitment accepted another nonce")
+	}
+}
+
+func TestRequests_IPv6CountedPer64(t *testing.T) {
+	rs, _ := newTestRequests()
+	if k := SourceKey("fe80::1:2:3:4"); k != SourceKey("fe80::9:9:9:9") || k == SourceKey("fe80:0:0:1::1") {
+		t.Fatalf("keys %q", k)
+	}
+	for i := 0; i < RequestsPerMinute; i++ {
+		if err := rs.Attempt(fmt.Sprintf("fe80::%x", i+1)); err != nil {
+			t.Fatalf("attempt %d: %v", i+1, err)
+		}
+	}
+	if err := rs.Attempt("fe80::ffff"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("another address in the same /64: %v", err)
+	}
+	addFrom(t, rs, "a", "a", "fe80::1")
+	addFrom(t, rs, "b", "b", "fe80::2")
+	if _, _, err := rs.Add(Request{Fingerprint: "c", IP: "fe80::3"}); !errors.Is(err, ErrTooManyFromIP) {
+		t.Fatalf("third from one /64: %v", err)
+	}
+}
+
+func TestRequests_NonceBudget(t *testing.T) {
+	rs, c := newTestRequests()
+	for i := 0; i < NoncesPerMinute; i++ {
+		if err := rs.IssueNonce(); err != nil {
+			t.Fatalf("nonce %d: %v", i+1, err)
+		}
+	}
+	if err := rs.IssueNonce(); !errors.Is(err, ErrBusy) {
+		t.Fatalf("over budget: %v", err)
+	}
+	c.t = c.t.Add(time.Minute)
+	if err := rs.IssueNonce(); err != nil {
+		t.Fatalf("after a minute: %v", err)
+	}
+}
+
+func TestRequests_PauseAfterAbandoned(t *testing.T) {
+	rs, c := newTestRequests()
+	rs.Abandoned()
+	c.t = c.t.Add(AbandonWindow) // the first one falls out of the window
+	if rs.Abandoned() || rs.Abandoned() {
+		t.Fatal("paused early")
+	}
+	if !rs.PausedUntil().IsZero() {
+		t.Fatal("paused")
+	}
+	if !rs.Abandoned() {
+		t.Fatal("third abandoned stream did not pause")
+	}
+	if got := rs.PausedUntil(); !got.Equal(c.t.Add(PauseFor)) {
+		t.Fatalf("paused until %v", got)
+	}
+	if err := rs.Attempt("192.168.0.5"); !errors.Is(err, ErrPaused) {
+		t.Fatalf("attempt while paused: %v", err)
+	}
+	if err := rs.IssueNonce(); !errors.Is(err, ErrPaused) {
+		t.Fatalf("nonce while paused: %v", err)
+	}
+	c.t = c.t.Add(PauseFor)
+	if err := rs.Attempt("192.168.0.5"); err != nil || !rs.PausedUntil().IsZero() {
+		t.Fatalf("after the pause: %v", err)
 	}
 }

@@ -32,6 +32,7 @@ const (
 	CodeTooManyRequests = "too_many_requests" // too many joiners waiting
 	CodeWrongCode       = "wrong_code"        // Allow named another code than the request's
 	CodeShuttingDown    = "shutting_down"     // the node is stopping
+	CodeJoinPaused      = "join_paused"       // join requests paused (possible relay)
 )
 
 type errorBody struct {

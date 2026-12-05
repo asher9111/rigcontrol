@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -153,7 +154,7 @@ func TestPairRequest_AllowThenConfirmAdmits(t *testing.T) {
 		t.Fatalf("allow with another code: %v", err)
 	}
 	d, err := allow(t, h, "joiner", strings.ReplaceAll(p.Code, " ", ""))
-	if err != nil || d.GroupCreated || d.Request.State != pairing.StateApproved {
+	if err != nil || d.Request.State != pairing.StateApproved {
 		t.Fatalf("allow = %+v %v", d, err)
 	}
 	a.isApproved(t)
@@ -372,30 +373,29 @@ func TestPairRequest_NotCAHolderRefusesUpFront(t *testing.T) {
 	}
 }
 
-// Two Allows at once on a PC in no group create one group for both.
-func TestPairRequest_ConcurrentAllowsOnGrouplessHost(t *testing.T) {
+// A PC in no group creates its group only when a joiner confirms; two
+// confirms at once give one group for both.
+func TestPairRequest_GrouplessHostCreatesGroupAtConfirm(t *testing.T) {
 	h := peertest.Outsider(t, "desk")
 	withRegistry(t, h)
+	created := make(chan struct{}, 4)
+	h.Server.OnGroupCreated = func() { created <- struct{}{} }
 	j1, j2 := peertest.Outsider(t, "lap1"), peertest.Outsider(t, "lap2")
 	a1, a2 := ask(t, j1, h, 0), ask(t, j2, h, 0)
 	p1, p2 := a1.waiting(t), a2.waiting(t)
-	var wg sync.WaitGroup
-	ds := make([]peerapi.PairDecision, 2)
-	errs := make([]error, 2)
-	for i, p := range []peerapi.PairPending{p1, p2} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ds[i], errs[i] = h.Server.DecidePairRequest(p.ID, p.Code, pairing.Allowed)
-		}()
+	for _, p := range []peerapi.PairPending{p1, p2} {
+		if _, err := allow(t, h, p.ID, p.Code); err != nil {
+			t.Fatal(err)
+		}
 	}
-	wg.Wait()
-	if errs[0] != nil || errs[1] != nil || ds[0].GroupCreated == ds[1].GroupCreated {
-		t.Fatalf("decisions %+v errors %v", ds, errs)
+	a1.isApproved(t)
+	a2.isApproved(t)
+	if h.Trust.IsMember() {
+		t.Fatal("Allow created the group before any joiner confirmed")
 	}
+	a1.answer <- true
+	a2.answer <- true
 	for _, a := range []*asking{a1, a2} {
-		a.isApproved(t)
-		a.answer <- true
 		if res := a.result(t); res.err != nil {
 			t.Fatal(res.err)
 		}
@@ -405,6 +405,113 @@ func TestPairRequest_ConcurrentAllowsOnGrouplessHost(t *testing.T) {
 	}
 	if cn := h.Trust.CACert().Subject.CommonName; cn != "desk" {
 		t.Errorf("group name %q", cn)
+	}
+	if len(created) != 1 {
+		t.Fatalf("OnGroupCreated called %d times", len(created))
+	}
+}
+
+// Declining leaves a PC in no group as it was.
+func TestPairRequest_GrouplessHostDeclineChangesNothing(t *testing.T) {
+	h := peertest.Outsider(t, "desk")
+	reg := withRegistry(t, h)
+	j := peertest.Outsider(t, "lap")
+	a := ask(t, j, h, 0)
+	p := a.waiting(t)
+	if _, err := allow(t, h, p.ID, p.Code); err != nil {
+		t.Fatal(err)
+	}
+	a.isApproved(t)
+	a.answer <- false
+	if res := a.result(t); !errors.Is(res.err, peerapi.ErrJoinDeclined) {
+		t.Fatalf("result %+v", res)
+	}
+	if h.Trust.IsMember() || j.Trust.IsMember() || len(reg.All()) != 0 {
+		t.Fatal("a declined join changed something")
+	}
+}
+
+// dropAfterNonce starts a join request from j to h, reads the host's nonce
+// and goes away without revealing its own (as a relay trying codes does).
+func dropAfterNonce(t *testing.T, j, h *peertest.Node) {
+	t.Helper()
+	c := j.RawClient(h)
+	pr, pw := io.Pipe()
+	go func() {
+		_ = json.NewEncoder(pw).Encode(map[string]any{"name": "joiner", "commit": pairing.Commit(pairing.NewNonce())})
+	}()
+	req, _ := http.NewRequestWithContext(ctx(t), http.MethodPost, c.Base+"/v1/pair/request", pr)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&ev); err != nil || ev["phase"] != "nonce" {
+		t.Fatalf("first event %v %v", ev, err)
+	}
+	resp.Body.Close()
+	pw.Close()
+}
+
+// Streams dropped after the host's nonce pause join requests and are
+// audited as a possible relay.
+func TestPairRequest_PausedAfterAbandonedStreams(t *testing.T) {
+	h := peertest.NewGroup(t, "holder")[0]
+	l, err := audit.Open(filepath.Join(t.TempDir(), "audit.log"), 1<<20, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	h.Server.Audit = l
+	j := peertest.Outsider(t, "joiner")
+	for i := 0; i < pairing.MaxAbandoned; i++ {
+		dropAfterNonce(t, j, h)
+	}
+	for deadline := time.Now().Add(5 * time.Second); h.Server.PairRequests.PausedUntil().IsZero(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("join requests not paused")
+		}
+	}
+	_, err = peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0, peerapi.JoinHooks{})
+	wantPeerError(t, err, http.StatusServiceUnavailable, peerapi.CodeJoinPaused, nil)
+	evs, _ := l.Read(time.Time{})
+	found := false
+	for _, e := range evs {
+		if e.Result == "paused" && strings.Contains(fmt.Sprint(e.Args["warning"]), "possible relay") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no possible-relay audit entry in %+v", evs)
+	}
+}
+
+// The joiner gives up when the host sends no code soon after the reveal.
+func TestPairRequest_JoinerWaitsBrieflyForCode(t *testing.T) {
+	defer peerapi.SetCodeWait(200 * time.Millisecond)()
+	silent := func(_ string, next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/pair/request" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			dec := json.NewDecoder(r.Body)
+			var m map[string]any
+			if dec.Decode(&m) != nil {
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"phase": "nonce", "nonce": pairing.NewNonce()})
+			http.NewResponseController(w).Flush()
+			_ = dec.Decode(&m)
+			<-r.Context().Done()
+		})
+	}
+	h := peertest.NewGroupWith(t, silent, "holder")[0]
+	j := peertest.Outsider(t, "joiner")
+	_, err := peerapi.RequestJoin(ctx(t), j.Trust, h.Addr, h.Trust.Fingerprint(), "joiner", 0, peerapi.JoinHooks{})
+	if !errors.Is(err, peerapi.ErrNoCode) {
+		t.Fatalf("err %v", err)
 	}
 }
 

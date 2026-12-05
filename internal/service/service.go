@@ -243,6 +243,7 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.api = localapi.New(opts)
 	s.server.OnPaired = s.api.OnPaired
 	s.server.CAHolderName = s.api.CAHolderName
+	s.server.OnGroupCreated = s.api.GroupChanged
 
 	s.http = newPeerHTTPServer(s.server.Mux, peerapi.ServerTLSConfig(s.trust))
 	guarded := netguard.WrapListener(peerLn, extra)
@@ -420,7 +421,7 @@ func (s *Service) discoveryOptions() discovery.Options {
 		},
 		Allow:    func(ip net.IP) bool { return netguard.Allowed(ip, s.extra) },
 		OnBeacon: s.api.OnBeacon,
-		Extra:    func() (string, bool) { return s.trust.GroupFingerprint(), s.trust.IsCAHolder() },
+		Extra:    s.groupInfo,
 	}
 }
 
@@ -438,6 +439,15 @@ func (s *Service) beacon() discovery.Packet {
 		Time:        time.Now(),
 		Cert:        id.Cert.Raw,
 	}, id.Key)
+}
+
+// groupInfo is what discovery replies tell queriers about this node's group.
+func (s *Service) groupInfo() discovery.GroupInfo {
+	g := discovery.GroupInfo{Group: s.trust.GroupFingerprint(), CA: s.trust.IsCAHolder()}
+	if ca := s.trust.CACert(); ca != nil {
+		g.CACert = ca.Raw
+	}
+	return g
 }
 
 // QueryPacket is the discovery query this node sends, and Answer the reply
