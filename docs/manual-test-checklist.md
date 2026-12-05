@@ -222,3 +222,39 @@ Build with `powershell -File build.ps1 -Version x.y.z`; use
     the viewer that folder can be deleted.
 66. [ ] Install again with the setup after 64. Expect: the PC is back in the
     group without `rc group join` (`rc machines` from another PC). `[2 PCs]`
+
+## 10. Easy pairing (click flow)
+
+Two PCs with RigControl installed, neither in a group (or the new one in none).
+
+67. [ ] Join: on the new PC's viewer, "RigControl PCs on your network" lists
+    the other PC with a Join button within ~10 s. Click Join. Expect: a
+    dialog "Asking <host> to let this PC in. Check that <host> shows the code
+    ..."; on the host a popup "<new PC> (<ip>) wants to join your PCs. Code
+    ...", with the same code. Allow. Expect: the new PC says "Done - this PC is
+    now in your group." and both viewers list each other within seconds; the
+    "on your network" section is gone on the new PC. `[2 PCs]`
+68. [ ] Deny: repeat 67 on a fresh PC and click Deny. Expect: "<host> said
+    no." on the joiner, no group change. `[2 PCs]`
+69. [ ] Expiry: send a request and answer nothing for 10 minutes. Expect: the
+    joiner says "No answer from <host> within 10 minutes." and the host's
+    popup disappears by itself. `[2 PCs]`
+70. [ ] Cancel: click Join, then Cancel. Expect: the popup on the host
+    disappears within a few seconds. `[2 PCs]`
+71. [ ] Closed viewer: close the host's viewer, click Join on the new PC,
+    wait a minute, open the host's viewer. Expect: the popup appears at once
+    with the same code. `[2 PCs]`
+72. [ ] Two requests at once (two new PCs): the popups appear one at a time;
+    answering one shows the next. `[3 PCs]`
+73. [ ] Allow on a PC that is in a group but is not its main PC (no CA key).
+    Expect: "Approve this on <main PC>, which manages your group." `[3 PCs]`
+74. [ ] Setup opens the viewer without admin rights: run the setup on a PC.
+    Expect: "RigControl Viewer is open."; in Task Manager > Details (add the
+    Elevated column) rc-viewer.exe says Elevated: No while the setup console
+    is still open.
+75. [ ] Click inside the setup console window, on the text and on empty
+    space, while it installs. Expect: the setup does not freeze; the steps
+    keep appearing, and Enter at the end closes it.
+76. [ ] Watch the setup install. Expect: the lines ("copied rc.exe ...",
+    "locked the data folder ...", "created the RigControl service ...")
+    appear one by one while it works, not all at once at the end.
