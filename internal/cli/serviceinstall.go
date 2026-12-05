@@ -90,16 +90,17 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := winsvc.InstallFromSetup(m, e, cfg, self, setupExe)
+			// Steps are printed as they happen: an install takes a while, and
+			// a silent console looks frozen.
+			out := cmd.OutOrStdout()
+			var progress func(string)
+			if !opts.JSON {
+				progress = func(s string) { fmt.Fprintln(out, "  "+s) }
+			}
+			res, err := winsvc.InstallWithProgress(m, e, cfg, self, setupExe, progress)
 			for _, l := range strings.Split(fwProblems.String(), "\n") {
 				if l = strings.TrimSpace(l); l != "" {
 					res.Warnings = append(res.Warnings, l)
-				}
-			}
-			out := cmd.OutOrStdout()
-			if !opts.JSON {
-				for _, s := range res.Steps {
-					fmt.Fprintln(out, "  "+s)
 				}
 			}
 			if err != nil {
@@ -124,9 +125,11 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 				})
 			}
 			fmt.Fprint(out, "\nRigControl is installed and running.\n"+
-				"What's next (in a new console, so rc is found on the PATH):\n"+
-				"  if this is your main PC:  rc group create\n"+
-				"  on every other PC:        run `rc group pair` on the main PC, then here: rc group join <main-pc> <code>\n")
+				"What's next: open RigControl Viewer (Start menu). On each further PC, click Join under\n"+
+				"\"RigControl PCs on your network\", compare the code, then click Allow on the other PC.\n"+
+				"The same from a console (a new one, so rc is found on the PATH):\n"+
+				"  rc group join <pc-name>, then rc group allow <name> on the other PC\n"+
+				"  for scripts or PCs with no screen: rc group create, rc group pair, rc group join <main-pc> <code>\n")
 			return nil
 		},
 	}

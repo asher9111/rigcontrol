@@ -1030,3 +1030,59 @@ func TestProgramFilesWarning(t *testing.T) {
 		t.Fatalf("status %+v", s)
 	}
 }
+
+// blockingFirewall stops Install inside EnsureFirewall until released.
+type blockingFirewall struct {
+	*fakeEnv
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (e *blockingFirewall) EnsureFirewall(port, discoveryPort int) {
+	close(e.reached)
+	<-e.release
+	e.fakeEnv.EnsureFirewall(port, discoveryPort)
+}
+
+func TestInstallWithProgress_StepsArriveBeforeInstallReturns(t *testing.T) {
+	_, m, e, cfg := setup(t)
+	be := &blockingFirewall{fakeEnv: e, reached: make(chan struct{}), release: make(chan struct{})}
+	steps := make(chan string, 32)
+	done := make(chan error, 1)
+	var res Result
+	go func() {
+		var err error
+		res, err = InstallWithProgress(m, be, cfg, `C:\Users\me\Downloads\rc.exe`, "", func(s string) { steps <- s })
+		done <- err
+	}()
+	select {
+	case <-be.reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("install never reached the firewall step")
+	}
+	// Install is still running, and the steps done so far have been reported.
+	select {
+	case err := <-done:
+		t.Fatalf("install returned early: %v", err)
+	default:
+	}
+	var early []string
+	for len(steps) > 0 {
+		early = append(early, <-steps)
+	}
+	if len(early) == 0 || !strings.HasPrefix(early[0], "copied rc.exe") || !slices.ContainsFunc(early, func(s string) bool { return strings.HasPrefix(s, "locked the data folder") }) {
+		t.Fatalf("steps before the firewall step: %q", early)
+	}
+	close(be.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var all []string
+	for len(steps) > 0 {
+		all = append(all, <-steps)
+	}
+	got := append(early, all...)
+	if !slices.Equal(got, res.Steps) {
+		t.Fatalf("progress %q != Result.Steps %q", got, res.Steps)
+	}
+}

@@ -105,9 +105,17 @@ type Result struct {
 	Warnings []string `json:"warnings"`
 	Exe      string   `json:"exe"`
 	DataDir  string   `json:"data_dir"`
+
+	progress func(step string) // told each step as soon as it is done
 }
 
-func (r *Result) step(format string, a ...any) { r.Steps = append(r.Steps, fmt.Sprintf(format, a...)) }
+func (r *Result) step(format string, a ...any) {
+	s := fmt.Sprintf(format, a...)
+	r.Steps = append(r.Steps, s)
+	if r.progress != nil {
+		r.progress(s)
+	}
+}
 
 // Install installs (or upgrades) the service from self, the running rc.exe.
 // It needs an elevated process. Nothing in the data folder except config.json
@@ -120,7 +128,14 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 // none): the setup is copied into the install dir as rc-setup.exe. Whenever
 // rc-setup.exe is there, RigControl is listed in Windows' Installed apps.
 func InstallFromSetup(m Manager, e Env, cfg config.Config, self, setupExe string) (Result, error) {
-	res := Result{Exe: filepath.Join(installDir, exeName), DataDir: cfg.DataDir, Steps: []string{}, Warnings: []string{}}
+	return InstallWithProgress(m, e, cfg, self, setupExe, nil)
+}
+
+// InstallWithProgress is InstallFromSetup that calls progress (if not nil)
+// with each step as soon as it is done, instead of leaving them to be read
+// from the Result at the end.
+func InstallWithProgress(m Manager, e Env, cfg config.Config, self, setupExe string, progress func(step string)) (Result, error) {
+	res := Result{progress: progress, Exe: filepath.Join(installDir, exeName), DataDir: cfg.DataDir, Steps: []string{}, Warnings: []string{}}
 	if !e.IsElevated() {
 		return res, ErrNeedAdmin
 	}

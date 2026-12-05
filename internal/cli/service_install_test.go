@@ -70,6 +70,7 @@ type fakeSystem struct {
 	copies                                  []string // "src -> dst"
 	appsEntry                               *winsvc.UninstallEntry
 	pfWarning                               string
+	onFirewall                              func() // called when the firewall step runs
 }
 
 func (e *fakeSystem) IsElevated() bool       { return e.elevated }
@@ -107,6 +108,9 @@ func (e *fakeSystem) RemoveFromSystemPath(string) error {
 func (e *fakeSystem) PathHas(string) bool        { return e.pathOK }
 func (e *fakeSystem) SecureDataDir(string) error { e.calls = append(e.calls, "acl"); return nil }
 func (e *fakeSystem) EnsureFirewall(int, int) {
+	if e.onFirewall != nil {
+		e.onFirewall()
+	}
 	if e.firewallMsg != "" {
 		io.WriteString(e.errw, e.firewallMsg+"\n")
 		return
@@ -463,5 +467,23 @@ func TestServiceStatus_ProgramFiles(t *testing.T) {
 	out.Reset()
 	if code := cli.Execute([]string{"--data-dir", dir, "service", "status"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "program files: ok") {
 		t.Fatalf("output:\n%s", out.String())
+	}
+}
+
+// Steps are printed as they happen, not all at the end.
+func TestServiceInstall_PrintsStepsAsTheyHappen(t *testing.T) {
+	m, e := &fakeSCM{}, &fakeSystem{elevated: true}
+	fakeServiceSystem(t, m, e)
+	var out, errb bytes.Buffer
+	var midway string
+	e.onFirewall = func() { midway = out.String() }
+	if code := cli.Execute([]string{"--data-dir", t.TempDir(), "service", "install"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if !strings.Contains(midway, "copied rc.exe") || strings.Contains(midway, "started the RigControl service") {
+		t.Fatalf("output while the firewall step ran:\n%s", midway)
+	}
+	if strings.Count(out.String(), "copied rc.exe") != 1 {
+		t.Fatalf("each step must be printed once:\n%s", out.String())
 	}
 }
