@@ -40,6 +40,7 @@ func (webviewWindow) Run(url, title string, w, h int) error {
 		return ErrNoRuntime
 	}
 	defer wv.Destroy()
+	hideWhenMinimised(wv) // best effort: the pages also treat a 0×0 viewport as hidden
 	wv.Navigate(url)
 	wv.Run()
 	return nil

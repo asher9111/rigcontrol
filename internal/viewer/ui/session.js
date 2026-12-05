@@ -1,7 +1,7 @@
 // Session window: one remote monitor live, with mouse and keyboard in Control mode.
 import { api, apiJSON, applyTheme } from './common.js';
 import { FrameParser, tileType } from './frames.js';
-import { scanFor } from './keys.js';
+import { scanFor, chordFor } from './keys.js';
 import { normXY, WheelAccumulator, buttonChanges } from './input.js';
 
 const $ = (id) => document.getElementById(id);
@@ -79,14 +79,14 @@ function renderStats() {
   $('stFps').textContent = (st.header ? Math.round(st.fpsNow) : '–') + ' fps';
   $('stRate').textContent = (st.header ? Math.round(st.kbpsNow) : '–') + ' kbit/s';
   $('stSize').textContent = st.header ? 'Monitor ' + (st.header.monitor + 1) + ' · ' + st.header.rect.w + '×' + st.header.rect.h : '–';
-  const lat = $('stLat');
+  const last = $('stLast');
   if (st.header && st.lastMsgAt) {
     const ms = now - st.lastMsgAt;
-    lat.textContent = 'updated ' + (ms / 1000).toFixed(1) + ' s ago';
-    lat.classList.toggle('slow', ms > SLOW_MS);
+    last.textContent = 'last update ' + (ms / 1000).toFixed(1) + ' s ago';
+    last.classList.toggle('slow', ms > SLOW_MS);
   } else {
-    lat.textContent = '–';
-    lat.classList.remove('slow');
+    last.textContent = '–';
+    last.classList.remove('slow');
   }
 }
 
@@ -359,6 +359,8 @@ cv.addEventListener('wheel', (e) => {
 cv.addEventListener('keydown', (e) => {
   if (!control()) return;
   e.preventDefault();
+  const chord = chordFor(e.code);
+  if (chord) { tap(chord); return; }
   const sc = scanFor(e.code);
   if (!sc) return;
   st.held.set(e.code, sc);
@@ -374,12 +376,16 @@ cv.addEventListener('keyup', (e) => {
 });
 cv.addEventListener('blur', releaseHeld);
 
-// pressKeys taps a chord on the rig: press in order, release in reverse.
+// tap presses [scan, ext] keys in order and releases them in reverse.
+function tap(scs) {
+  for (const sc of scs) send({ kind: 'keydown', scan: sc[0], ext: sc[1] });
+  for (const sc of [...scs].reverse()) send({ kind: 'keyup', scan: sc[0], ext: sc[1] });
+}
+
+// pressKeys taps a chord of KeyboardEvent codes on the rig (toolbar buttons).
 function pressKeys(codes) {
   if (!control() || !st.header) return;
-  const scs = codes.map(scanFor);
-  for (const sc of scs) send({ kind: 'keydown', scan: sc[0], ext: sc[1] });
-  for (const sc of scs.reverse()) send({ kind: 'keyup', scan: sc[0], ext: sc[1] });
+  tap(codes.map(scanFor));
   pump();
   cv.focus();
 }

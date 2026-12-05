@@ -13,7 +13,7 @@ const T = {
   KeyN: 0x31, KeyM: 0x32, Comma: 0x33, Period: 0x34, Slash: 0x35, ShiftRight: 0x36,
   NumpadMultiply: 0x37, AltLeft: 0x38, Space: 0x39, CapsLock: 0x3A,
   F1: 0x3B, F2: 0x3C, F3: 0x3D, F4: 0x3E, F5: 0x3F, F6: 0x40, F7: 0x41, F8: 0x42, F9: 0x43, F10: 0x44,
-  Pause: 0x45, ScrollLock: 0x46,
+  NumLock: 0x45, ScrollLock: 0x46,
   Numpad7: 0x47, Numpad8: 0x48, Numpad9: 0x49, NumpadSubtract: 0x4A, Numpad4: 0x4B, Numpad5: 0x4C,
   Numpad6: 0x4D, NumpadAdd: 0x4E, Numpad1: 0x4F, Numpad2: 0x50, Numpad3: 0x51, Numpad0: 0x52,
   NumpadDecimal: 0x53, IntlBackslash: 0x56, F11: 0x57, F12: 0x58, NumpadEqual: 0x59,
@@ -24,7 +24,7 @@ const T = {
 // Extended (E0-prefixed) keys.
 const E = {
   NumpadEnter: 0x1C, ControlRight: 0x1D, NumpadDivide: 0x35, PrintScreen: 0x37, AltRight: 0x38,
-  NumLock: 0x45, Home: 0x47, ArrowUp: 0x48, PageUp: 0x49, ArrowLeft: 0x4B, ArrowRight: 0x4D,
+  Home: 0x47, ArrowUp: 0x48, PageUp: 0x49, ArrowLeft: 0x4B, ArrowRight: 0x4D,
   End: 0x4F, ArrowDown: 0x50, PageDown: 0x51, Insert: 0x52, Delete: 0x53,
   MetaLeft: 0x5B, MetaRight: 0x5C, ContextMenu: 0x5D,
   OSLeft: 0x5B, OSRight: 0x5C, // older names for the Windows keys
@@ -36,6 +36,19 @@ const TABLE = new Map([
 ]);
 
 export const KEY_CODES = [...TABLE.keys()];
+
+// Keys that are a scan-code sequence rather than one key. Pause sends
+// E1 1D 45 on real hardware; through SendInput that is Ctrl + scan 0x45 (alone,
+// 0x45 is NumLock). Tap the chord on keydown; there is no break code to send.
+const CHORDS = new Map([
+  ['Pause', [[0x1D, false], [0x45, false]]],
+]);
+
+// chordFor returns the [scan, ext] presses of a chord key, or null.
+export function chordFor(code) {
+  const v = CHORDS.get(code);
+  return v ? v.map((k) => [k[0], k[1]]) : null;
+}
 
 // scanFor returns [scan, ext] for a KeyboardEvent.code, or null if unknown.
 export function scanFor(code) {

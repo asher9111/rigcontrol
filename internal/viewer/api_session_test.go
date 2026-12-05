@@ -8,6 +8,7 @@ import (
 	"image"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -369,5 +370,102 @@ func TestFrameTracker_SeesErrorEnd(t *testing.T) {
 		if tr.last != screen.TypeError {
 			t.Fatalf("step %d: last %q, want E", step, tr.last)
 		}
+	}
+}
+
+// countDesktop has a monitor layout that can change and counts Monitors calls
+// (the node's SysInfo asks it once per call).
+type countDesktop struct {
+	fakeDesktop
+	mu    sync.Mutex
+	mons  []desktop.Monitor
+	calls int
+}
+
+func (d *countDesktop) Monitors(context.Context) ([]desktop.Monitor, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls++
+	return append([]desktop.Monitor(nil), d.mons...), nil
+}
+
+func (d *countDesktop) set(mons []desktop.Monitor) { d.mu.Lock(); d.mons = mons; d.mu.Unlock() }
+func (d *countDesktop) n() int                     { d.mu.Lock(); defer d.mu.Unlock(); return d.calls }
+
+func TestSession_StreamErrorRefreshesRects(t *testing.T) {
+	var b bytes.Buffer
+	w := screen.NewWriter(&b)
+	_ = w.Header(screen.Header{Rect: image.Rect(0, 0, 1920, 1080)})
+	_ = w.Error("capture_failed", "the display layout changed")
+	fl := &fakeLive{stream: b.Bytes()}
+	cd := &countDesktop{mons: twoMonitors}
+	n := testenv.StartNode(t, "astrorig", service.WithDesktop(cd), service.WithLive(fl))
+	_, u, _, _ := startServer(t, n.Cfg, true)
+	base, cookie := session(t, u)
+	hdr := map[string]string{"Origin": base}
+	move := `{"monitor":0,"events":[{"kind":"move","nx":0,"ny":0}]}`
+
+	c0 := cd.n()
+	for i := 0; i < 2; i++ {
+		if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
+			t.Fatalf("%d %s", resp.StatusCode, body)
+		}
+	}
+	if got := cd.n() - c0; got != 1 {
+		t.Fatalf("%d SysInfo calls for two batches, want 1 (cached)", got)
+	}
+	cd.set([]desktop.Monitor{{Index: 0, Rect: desktop.Rect{X: 100, Y: 50, W: 1280, H: 720}, Primary: true}})
+	if resp, body := do(t, "GET", base+"/api/m/astrorig/stream?monitor=0", cookie, "", nil); resp.StatusCode != 200 || body != b.String() {
+		t.Fatalf("stream: %d %q", resp.StatusCode, body)
+	}
+	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	waitFor(t, "third move", func() bool { ins := fl.inputs(); return len(ins) == 1 && len(ins[0].events()) == 3 })
+	if ev := fl.inputs()[0].events()[2]; ev.X != 100 || ev.Y != 50 {
+		t.Fatalf("after the stream's 'E' the old rect was still used: %+v", ev)
+	}
+}
+
+func TestSession_KeyBatchesNeedNoRect(t *testing.T) {
+	fl := &fakeLive{}
+	_, base, cookie := liveServer(t, fl, &fakeClip{})
+	hdr := map[string]string{"Origin": base}
+	// Key events never depend on the monitor: a keyup must not get lost.
+	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, `{"monitor":99,"events":[{"kind":"keydown","scan":42},{"kind":"keyup","scan":42}]}`, hdr); resp.StatusCode != 200 {
+		t.Fatalf("key-only batch: %d %s", resp.StatusCode, body)
+	}
+	// With a monitor that can't be resolved, the pointer events go but the keys still do.
+	if resp, _ := do(t, "POST", base+"/api/m/astrorig/input", cookie, `{"monitor":99,"events":[{"kind":"move","nx":0,"ny":0},{"kind":"keyup","scan":30}]}`, hdr); resp.StatusCode != 400 {
+		t.Fatalf("mixed batch on a missing monitor: %d", resp.StatusCode)
+	}
+	waitFor(t, "3 key events", func() bool { ins := fl.inputs(); return len(ins) == 1 && len(ins[0].events()) == 3 })
+	want := []desktop.InputEvent{{Kind: "keydown", Scan: 42}, {Kind: "keyup", Scan: 42}, {Kind: "keyup", Scan: 30}}
+	for i, ev := range fl.inputs()[0].events() {
+		if ev != want[i] {
+			t.Fatalf("event %d = %+v, want %+v", i, ev, want[i])
+		}
+	}
+}
+
+func TestSession_SASRoute(t *testing.T) {
+	n := testenv.StartNode(t, "astrorig")
+	_, u, _, _ := startServer(t, n.Cfg, true)
+	base, cookie := session(t, u)
+	resp, body := do(t, "POST", base+"/api/m/astrorig/sas", cookie, "", map[string]string{"Origin": base})
+	if resp.StatusCode != 503 || !strings.Contains(body, `"not_service"`) || !strings.Contains(body, "Ctrl+Alt+Del needs the installed RigControl service on astrorig") {
+		t.Fatalf("not the service: %d %s", resp.StatusCode, body)
+	}
+	sent := make(chan struct{}, 1)
+	n2 := testenv.StartNode(t, "svcrig", service.WithSAS(func() error { sent <- struct{}{}; return nil }))
+	_, u2, _, _ := startServer(t, n2.Cfg, true)
+	base2, cookie2 := session(t, u2)
+	if resp, body := do(t, "POST", base2+"/api/m/svcrig/sas", cookie2, "", map[string]string{"Origin": base2}); resp.StatusCode != 200 {
+		t.Fatalf("service: %d %s", resp.StatusCode, body)
+	}
+	select {
+	case <-sent:
+	default:
+		t.Fatal("SAS not sent")
 	}
 }

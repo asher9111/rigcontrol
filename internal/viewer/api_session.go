@@ -285,36 +285,48 @@ type pageEvent struct {
 	Delta  int     `json:"delta"`
 }
 
-// toInput validates e and maps it onto rect.
-func (e pageEvent) toInput(rect desktop.Rect) (desktop.InputEvent, error) {
-	x, y := MapNormalized(e.NX, e.NY, rect)
+// pointer reports whether e is positioned (needs the monitor rect).
+func (e pageEvent) pointer() bool { return e.Kind != "keydown" && e.Kind != "keyup" }
+
+// validate checks e without needing the monitor.
+func (e pageEvent) validate() error {
 	switch e.Kind {
 	case "move":
-		return desktop.InputEvent{Kind: e.Kind, X: x, Y: y}, nil
 	case "mousedown", "mouseup":
 		switch e.Button {
 		case "left", "right", "middle":
 		default:
-			return desktop.InputEvent{}, fmt.Errorf("button must be left, right or middle, got %q", e.Button)
+			return fmt.Errorf("button must be left, right or middle, got %q", e.Button)
 		}
-		return desktop.InputEvent{Kind: e.Kind, X: x, Y: y, Button: e.Button}, nil
 	case "scroll":
 		if e.Delta == 0 || e.Delta < -100 || e.Delta > 100 {
-			return desktop.InputEvent{}, fmt.Errorf("scroll delta must be -100..100 and not 0, got %d", e.Delta)
+			return fmt.Errorf("scroll delta must be -100..100 and not 0, got %d", e.Delta)
 		}
-		return desktop.InputEvent{Kind: e.Kind, X: x, Y: y, Delta: e.Delta}, nil
 	case "keydown", "keyup":
 		if e.Scan == 0 {
-			return desktop.InputEvent{}, fmt.Errorf("%s needs a scan code", e.Kind)
+			return fmt.Errorf("%s needs a scan code", e.Kind)
 		}
-		return desktop.InputEvent{Kind: e.Kind, Scan: e.Scan, Ext: e.Ext}, nil
+	default:
+		return fmt.Errorf("unknown event kind %q", e.Kind)
 	}
-	return desktop.InputEvent{}, fmt.Errorf("unknown event kind %q", e.Kind)
+	return nil
+}
+
+// toInput maps a validated e onto rect (ignored for key events).
+func (e pageEvent) toInput(rect desktop.Rect) desktop.InputEvent {
+	if !e.pointer() {
+		return desktop.InputEvent{Kind: e.Kind, Scan: e.Scan, Ext: e.Ext}
+	}
+	x, y := MapNormalized(e.NX, e.NY, rect)
+	return desktop.InputEvent{Kind: e.Kind, X: x, Y: y, Button: e.Button, Delta: e.Delta}
 }
 
 // postInput maps a batch of page events to absolute input events and writes
 // them to the session's persistent node input stream (opened on first use).
-// A failed write closes that stream; the next batch opens a new one.
+// A failed write closes that stream; the next batch opens a new one. Key
+// events never wait on the monitor rect: when it can't be resolved, the
+// batch's pointer events are dropped but its keys still go (a lost keyup
+// would leave a key stuck on the rig).
 func (s *Server) postInput(w http.ResponseWriter, r *http.Request) {
 	m, ok := machineParam(w, r)
 	if !ok {
@@ -328,48 +340,58 @@ func (s *Server) postInput(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON")
 		return
 	}
+	pointers := false
+	for _, e := range in.Events {
+		if err := e.validate(); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		pointers = pointers || e.pointer()
+	}
 	ls := s.liveFor(m)
 	c := s.node.Client(m)
 	ls.wmu.Lock()
 	defer ls.wmu.Unlock()
-	rect, err := ls.rect(r.Context(), c, in.Monitor)
-	if errors.Is(err, errNoMonitor) {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
+	if r.Context().Err() != nil {
+		return // the page gave up on this batch: writing it now would reorder input
 	}
-	if err != nil {
-		WriteNodeErr(w, err)
-		return
+	var rect desktop.Rect
+	var rectErr error
+	if pointers {
+		rect, rectErr = ls.rect(r.Context(), c, in.Monitor)
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, e := range in.Events {
-		ev, err := e.toInput(rect)
+		if rectErr != nil && e.pointer() {
+			continue
+		}
+		_ = enc.Encode(e.toInput(rect)) // one JSON line each
+	}
+	if buf.Len() > 0 {
+		stream, err := ls.input(s.liveCtx, c)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+			WriteNodeErr(w, err)
 			return
 		}
-		_ = enc.Encode(ev) // one JSON line each
+		// A write stuck on a dead link is abandoned with the request.
+		stop := context.AfterFunc(r.Context(), func() { ls.drop(stream) })
+		_, err = stream.Write(buf.Bytes())
+		stop()
+		if err != nil {
+			ls.drop(stream)
+			WriteNodeErr(w, err)
+			return
+		}
 	}
-	if buf.Len() == 0 {
+	switch {
+	case errors.Is(rectErr, errNoMonitor):
+		writeErr(w, http.StatusBadRequest, "bad_request", rectErr.Error())
+	case rectErr != nil:
+		WriteNodeErr(w, rectErr)
+	default:
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
 	}
-	stream, err := ls.input(s.liveCtx, c)
-	if err != nil {
-		WriteNodeErr(w, err)
-		return
-	}
-	// A write stuck on a dead link is abandoned with the request.
-	stop := context.AfterFunc(r.Context(), func() { ls.drop(stream) })
-	_, err = stream.Write(buf.Bytes())
-	stop()
-	if err != nil {
-		ls.drop(stream)
-		WriteNodeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // postInputClose ends the session's input stream; the rig releases every
