@@ -308,22 +308,28 @@ accepting the first offer for 15 min — fully remote but anyone on the Wi-Fi co
    **482 913**, then click Allow there."
 4. The main PC's viewer pops up: "**LAPTOP** (192.168.0.23) wants to join your PCs. Code **482 913**.
    [Allow] [Deny]". If the main PC's viewer isn't open, the request waits up to 10 minutes and pops up when it opens.
-5. Allow → the laptop is in; both viewers list each other within seconds. Deny or 10 minutes → the laptop says so.
+5. Allow → the laptop asks "DESKTOP-EVR47A7 allowed this PC. Join its group? [Join] [Cancel]" (confirm on both
+   screens, Bluetooth-style; owner ruling after review) → the laptop is in; both viewers list each other within
+   seconds. Deny, Cancel or 10 minutes → nothing changes on either PC, and the laptop says so.
 6. The very first PC needs no step: it becomes the group's main PC automatically when it first approves a join.
 
 **How it works (my calls):**
-- Discovery announcements gain the node's group (CA fingerprint, empty if none) and name, so the viewer can list
-  "not in your group" PCs. LAN-only rules unchanged.
-- A new non-member peer route `POST /v1/pair/request` (LAN-only, rate-limited: one pending request per joiner key,
-  at most 5 pending on a host) opens the request over TLS with both PCs' self-signed identity certs. The 6-digit
-  code is derived from the TLS exporter of that connection (channel binding of both certs and the handshake), so a
-  machine in the middle would make the two screens show different codes. The outcome comes on the same TLS
-  connection: the response to the request is one long-lived stream (newline-delimited JSON) that first carries
-  the id, code and expiry, then the outcome with the membership (builder's change: a separate poll would run on
-  another connection than the one the code binds).
-- On Allow the host creates its group if it has none, then issues membership exactly like today's pair/join
-  (same certificates, revocation list, gossip); Deny/expiry deletes the request. Every request, Allow and Deny is
-  audited.
+- Discovery replies to queries gain the node's group (CA fingerprint, empty if none) and, for queriers in no group
+  or in the same group, whether it holds the CA key, so the viewer can list "not in your group" PCs by their main
+  PC. Periodic announcements keep the old field set (older nodes re-encode what they verify), and beacons are now
+  verified over the exact bytes received. LAN-only rules unchanged.
+- A new non-member peer route `POST /v1/pair/request` (LAN-only, rate-limited, one pending request per joiner key,
+  at most 2 per source address and 5 per host; refused up front by a member without the CA key, naming the main
+  PC) runs over TLS with both PCs' self-signed identity certs, as one full-duplex HTTP/2 stream of
+  newline-delimited JSON, so every step uses the connection the code is bound to. The joiner commits to a nonce,
+  the host sends its nonce, the joiner reveals its own; the 6-digit code is SHA-256 of the TLS exporter of that
+  connection and both nonces. A machine in the middle ends up with two connections and two codes, and the
+  commitment stops it from searching for TLS values that would make them equal.
+- Allow names the code the owner compared. It creates the host's group if it has none and marks the request
+  approved; the joiner's user confirms, and only then does the host issue membership exactly like today's
+  pair/join (same certificates, registry, OnPaired) on the same stream. Deny, Cancel or expiry deletes the request
+  with nothing registered. A name picks the PC's main PC; a pick by fingerprint is never redirected. Every request
+  (when it starts waiting and when it ends), Allow and Deny is audited.
 - Approval needs the host's local pipe (installing account or an elevated admin), like every other `rc` action.
   New local routes `/local/pair/requests` (+ allow/deny); CLI equivalents `rc group requests`,
   `rc group allow <name>`, `rc group deny <name>`.
