@@ -1,0 +1,370 @@
+package setup
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"rigcontrol/internal/winsvc"
+)
+
+// fake records what the setup asked the system to do. Nothing here runs a
+// program, elevates or touches Program Files: the install dir is a temp dir.
+type fake struct {
+	runs    [][]string // exe, then args
+	starts  [][]string
+	code    int   // exit code of every run
+	runErr  error // error of every run
+	onRun   func(exe string, args []string)
+	temps   []string       // dirs MkdirTemp made
+	fail    map[string]int // file name -> failures left (-1: always)
+	sleeps  int
+	out     bytes.Buffer
+	stdinRd bool // stdin was read
+}
+
+type stdin struct {
+	f *fake
+	r *strings.Reader
+}
+
+func (s *stdin) Read(p []byte) (int, error) { s.f.stdinRd = true; return s.r.Read(p) }
+
+func newFake(t *testing.T) (*fake, *System) {
+	t.Helper()
+	f := &fake{fail: map[string]int{}}
+	base := t.TempDir()
+	self := filepath.Join(t.TempDir(), "RigControl-Setup-1.2.3.exe")
+	if err := os.WriteFile(self, []byte("SETUP"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &System{
+		Version: "dev",
+		Payload: fstest.MapFS{
+			"README.txt":    {Data: []byte("placeholder")},
+			"rc.exe":        {Data: []byte("RC")},
+			"rc-viewer.exe": {Data: []byte("VIEWER")},
+		},
+		Self:       self,
+		InstallDir: filepath.Join(t.TempDir(), "RigControl"),
+		DataDir:    `C:\ProgramData\RigControl`,
+		MkdirTemp: func(pattern string) (string, error) {
+			d, err := os.MkdirTemp(base, pattern)
+			f.temps = append(f.temps, d)
+			return d, err
+		},
+		Run: func(exe string, args []string) (int, error) {
+			f.runs = append(f.runs, append([]string{exe}, args...))
+			if f.onRun != nil {
+				f.onRun(exe, args)
+			}
+			return f.code, f.runErr
+		},
+		Start: func(exe string, args []string) error {
+			f.starts = append(f.starts, append([]string{exe}, args...))
+			return nil
+		},
+		CopyFile: CopyFile,
+		Remove: func(p string) error {
+			if n, ok := f.fail[filepath.Base(p)]; ok && n != 0 {
+				f.fail[filepath.Base(p)] = n - 1
+				return errors.New("Access is denied.")
+			}
+			return os.Remove(p)
+		},
+		RemoveAll: os.RemoveAll,
+		Sleep:     func(time.Duration) { f.sleeps++ },
+		Stdin:     &stdin{f: f, r: strings.NewReader("\n")},
+		Stdout:    &f.out,
+		Stderr:    &f.out,
+	}
+	return f, s
+}
+
+func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func TestInstall_RunsRCServiceInstall(t *testing.T) {
+	f, s := newFake(t)
+	s.Version = "1.2.3"
+	var extracted map[string]string
+	f.onRun = func(exe string, _ []string) {
+		extracted = map[string]string{}
+		for _, n := range []string{"rc.exe", "rc-viewer.exe"} {
+			b, _ := os.ReadFile(filepath.Join(filepath.Dir(exe), n))
+			extracted[n] = string(b)
+		}
+	}
+	code := Run([]string{"--data-dir", `D:\rc data`}, s)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, f.out.String())
+	}
+	if len(f.runs) != 1 || len(f.temps) != 1 {
+		t.Fatalf("runs %q temps %q", f.runs, f.temps)
+	}
+	want := []string{filepath.Join(f.temps[0], "rc.exe"), "service", "install", "--data-dir", `D:\rc data`, "--setup-exe", s.Self}
+	if !slices.Equal(f.runs[0], want) {
+		t.Fatalf("run\n got %q\nwant %q", f.runs[0], want)
+	}
+	if extracted["rc.exe"] != "RC" || extracted["rc-viewer.exe"] != "VIEWER" {
+		t.Fatalf("extracted %q", extracted)
+	}
+	if exists(f.temps[0]) {
+		t.Fatal("temp folder left behind")
+	}
+	out := f.out.String()
+	if !strings.HasPrefix(out, "RigControl Setup 1.2.3\n") || !strings.HasSuffix(out, "Press Enter to close.") || !f.stdinRd {
+		t.Fatalf("output %q (stdin read %v)", out, f.stdinRd)
+	}
+}
+
+func TestInstall_ExitCodePassedThrough(t *testing.T) {
+	f, s := newFake(t)
+	f.code = 3
+	if code := Run(nil, s); code != 3 {
+		t.Fatalf("exit %d", code)
+	}
+	if exists(f.temps[0]) || !strings.Contains(f.out.String(), "Press Enter to close") {
+		t.Fatalf("temp kept or no pause: %q", f.out.String())
+	}
+	if !strings.Contains(f.out.String(), "did not finish") {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+func TestInstall_Quiet(t *testing.T) {
+	f, s := newFake(t)
+	if code := Run([]string{"--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if slices.Contains(f.runs[0], "--quiet") {
+		t.Fatalf("--quiet passed to rc.exe: %q", f.runs[0])
+	}
+	if f.stdinRd || strings.Contains(f.out.String(), "Press Enter") {
+		t.Fatalf("waited for Enter under --quiet: %q", f.out.String())
+	}
+}
+
+func TestInstall_NoPayload(t *testing.T) {
+	f, s := newFake(t)
+	s.Payload = fstest.MapFS{"README.txt": {Data: []byte("placeholder")}}
+	if code := Run(nil, s); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(f.out.String(), "this setup was built without its payload — run build.ps1") {
+		t.Fatalf("output %q", f.out.String())
+	}
+	if len(f.runs) != 0 || exists(f.temps[0]) {
+		t.Fatalf("runs %q, temp %q kept %v", f.runs, f.temps[0], exists(f.temps[0]))
+	}
+}
+
+func TestInstall_RunFailure(t *testing.T) {
+	f, s := newFake(t)
+	f.runErr = errors.New("exec: blocked")
+	if code := Run(nil, s); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(f.out.String(), "exec: blocked") || exists(f.temps[0]) {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+// --uninstall (from Installed apps) re-runs a temp copy, so the program folder
+// is not locked by the running rc-setup.exe, and returns at once.
+func TestUninstall_RelaunchesFromTemp(t *testing.T) {
+	f, s := newFake(t)
+	if code := Run([]string{"--uninstall", "--data-dir", `D:\rc`, "--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d\n%s", code, f.out.String())
+	}
+	if len(f.runs) != 0 || len(f.starts) != 1 || len(f.temps) != 1 {
+		t.Fatalf("runs %q starts %q temps %q", f.runs, f.starts, f.temps)
+	}
+	cp := filepath.Join(f.temps[0], "rc-setup.exe")
+	want := []string{cp, "--uninstall-from-temp", s.InstallDir, "--data-dir", `D:\rc`, "--quiet"}
+	if !slices.Equal(f.starts[0], want) {
+		t.Fatalf("start\n got %q\nwant %q", f.starts[0], want)
+	}
+	if b, err := os.ReadFile(cp); err != nil || string(b) != "SETUP" {
+		t.Fatalf("copy %q, %v", b, err)
+	}
+	if f.stdinRd {
+		t.Fatal("the first process waited for Enter")
+	}
+}
+
+// stageInstall fills the install dir with what install and updates leave
+// there.
+func stageInstall(t *testing.T, s *System, names ...string) {
+	t.Helper()
+	if err := os.MkdirAll(s.InstallDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if err := os.WriteFile(filepath.Join(s.InstallDir, n), []byte(n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+var allProgramFiles = []string{
+	"rc.exe", "rc-viewer.exe", "rc-setup.exe",
+	"rc.exe.old", "rc-viewer.exe.old", "rc.old.exe", "rc.failed.exe", "rc.trash.1733400000.exe",
+	"rc-123456.exe.tmp", "rc.new.exe", "rc.new.exe.part", "update.lock",
+}
+
+func TestUninstallFromTemp_RemovesProgramFolder(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, allProgramFiles...)
+	code := Run([]string{"--uninstall-from-temp", s.InstallDir}, s)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, f.out.String())
+	}
+	want := []string{filepath.Join(s.InstallDir, "rc.exe"), "service", "uninstall", "--from-setup"}
+	if len(f.runs) != 1 || !slices.Equal(f.runs[0], want) {
+		t.Fatalf("runs %q", f.runs)
+	}
+	if exists(s.InstallDir) {
+		left, _ := os.ReadDir(s.InstallDir)
+		t.Fatalf("program folder left: %v", left)
+	}
+	out := f.out.String()
+	for _, w := range []string{
+		"RigControl Setup",
+		`Your group membership and keys in C:\ProgramData\RigControl were kept`,
+		"removed " + s.InstallDir,
+		"Press Enter to close.",
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("output lacks %q:\n%s", w, out)
+		}
+	}
+	if strings.Contains(out, "warning") {
+		t.Fatalf("warnings:\n%s", out)
+	}
+}
+
+// The running setup that started this copy may still be exiting.
+func TestUninstallFromTemp_RetriesWhileSetupExits(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe", "rc-setup.exe")
+	f.fail["rc-setup.exe"] = 3
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if exists(s.InstallDir) || f.sleeps != 3 || strings.Contains(f.out.String(), "warning") {
+		t.Fatalf("dir kept %v, sleeps %d\n%s", exists(s.InstallDir), f.sleeps, f.out.String())
+	}
+}
+
+// An open viewer cannot be deleted: a warning, never a failed uninstall.
+func TestUninstallFromTemp_LockedFileIsAWarning(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe", "rc-viewer.exe", "rc-setup.exe")
+	f.fail["rc-viewer.exe"] = -1
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	out := f.out.String()
+	if !strings.Contains(out, "close RigControl Viewer, then delete "+s.InstallDir) {
+		t.Fatalf("output %q", out)
+	}
+	if exists(filepath.Join(s.InstallDir, "rc.exe")) || !exists(filepath.Join(s.InstallDir, "rc-viewer.exe")) {
+		t.Fatal("wrong files removed")
+	}
+	if f.sleeps == 0 || f.sleeps > 40 {
+		t.Fatalf("sleeps %d", f.sleeps)
+	}
+	if !strings.Contains(out, "were kept") || !strings.Contains(out, "Press Enter to close.") {
+		t.Fatalf("output %q", out)
+	}
+}
+
+// Only RigControl's own files are deleted.
+func TestUninstallFromTemp_ForeignFilesKept(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe", "notes.txt")
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if !exists(filepath.Join(s.InstallDir, "notes.txt")) || exists(filepath.Join(s.InstallDir, "rc.exe")) {
+		t.Fatal("wrong files removed")
+	}
+	if !strings.Contains(f.out.String(), s.InstallDir) || !strings.Contains(f.out.String(), "warning") {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+func TestUninstallFromTemp_UninstallFailsKeepsFiles(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe", "rc-setup.exe")
+	f.code = 1
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir}, s); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if !exists(filepath.Join(s.InstallDir, "rc.exe")) || !exists(filepath.Join(s.InstallDir, "rc-setup.exe")) {
+		t.Fatal("files removed after a failed uninstall")
+	}
+	if !strings.Contains(f.out.String(), "did not finish") || strings.Contains(f.out.String(), "were kept") {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+func TestUninstallFromTemp_MissingRC(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc-setup.exe")
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir}, s); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if len(f.runs) != 0 || !exists(filepath.Join(s.InstallDir, "rc-setup.exe")) {
+		t.Fatalf("runs %q", f.runs)
+	}
+	if !strings.Contains(f.out.String(), "repair") {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+func TestUninstallFromTemp_DataDirAndPurge(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe")
+	if code := Run([]string{"--uninstall-from-temp=" + s.InstallDir, "--data-dir=D:\\rc", "--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if want := []string{filepath.Join(s.InstallDir, "rc.exe"), "service", "uninstall", "--from-setup", `--data-dir=D:\rc`}; !slices.Equal(f.runs[0], want) {
+		t.Fatalf("run %q", f.runs[0])
+	}
+	if !strings.Contains(f.out.String(), `keys in D:\rc were kept`) {
+		t.Fatalf("output %q", f.out.String())
+	}
+
+	f, s = newFake(t)
+	stageInstall(t, s, "rc.exe")
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--purge", "--yes", "--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if strings.Contains(f.out.String(), "were kept") {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+func TestUsage(t *testing.T) {
+	f, s := newFake(t)
+	if code := Run([]string{"--uninstall-from-temp"}, s); code != 2 || len(f.runs)+len(f.starts) != 0 {
+		t.Fatalf("exit %d runs %q", code, f.runs)
+	}
+	f, s = newFake(t)
+	if code := Run([]string{"--help"}, s); code != 0 || !strings.Contains(f.out.String(), "--uninstall") || f.stdinRd {
+		t.Fatalf("exit %d output %q", code, f.out.String())
+	}
+}
+
+func TestInstallDirIsWinsvcs(t *testing.T) {
+	if InstallDir != winsvc.InstallDir {
+		t.Fatalf("%q != %q", InstallDir, winsvc.InstallDir)
+	}
+}
