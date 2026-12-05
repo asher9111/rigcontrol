@@ -20,6 +20,9 @@ func TestAdminOnlySDDL(t *testing.T) {
 	if err != nil || ctl&windows.SE_DACL_PROTECTED == 0 {
 		t.Fatalf("control %#x, %v: DACL not protected", ctl, err)
 	}
+	if o, _, err := sd.Owner(); err != nil || !o.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		t.Fatalf("owner %v, %v: want Administrators", o, err)
+	}
 	// Only SYSTEM and Administrators.
 	if s := sd.String(); strings.Contains(s, ";;;BU)") || strings.Contains(s, ";;;WD)") || strings.Contains(s, ";;;AU)") {
 		t.Fatalf("sddl %s", s)
@@ -74,4 +77,21 @@ func mustSD(t *testing.T, p string) *windows.SECURITY_DESCRIPTOR {
 		t.Fatal(err)
 	}
 	return sd
+}
+
+// The temp root comes from the API, not from %SystemRoot%, which the user
+// starting the setup could have changed.
+func TestSystemTempRoot(t *testing.T) {
+	win, err := windows.GetSystemWindowsDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SystemRoot", t.TempDir())
+	t.Setenv("TEMP", t.TempDir())
+	if got, want := systemTempRoot(), filepath.Join(win, "Temp"); !strings.EqualFold(got, want) {
+		t.Fatalf("systemTempRoot() = %q, want %q", got, want)
+	}
+	if s := NewSystem(nil, "1"); !strings.EqualFold(s.TempRoot, filepath.Join(win, "Temp")) {
+		t.Fatalf("NewSystem TempRoot %q", s.TempRoot)
+	}
 }

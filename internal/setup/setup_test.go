@@ -23,6 +23,12 @@ type fake struct {
 	runErr  error // error of every run
 	onRun   func(exe string, args []string)
 	temps   []string       // dirs MkdirTemp made
+	roots   []string       // the root each was made in
+	reboot  []string       // DeleteAtReboot paths, in order
+	busy    bool           // another setup holds the lock
+	locks   int            // Lock calls that succeeded, minus releases
+	locked  bool           // the lock was held during a Run
+	version string         // InstalledVersion
 	fail    map[string]int // file name -> failures left (-1: always)
 	sleeps  int
 	out     bytes.Buffer
@@ -54,13 +60,16 @@ func newFake(t *testing.T) (*fake, *System) {
 		Self:       self,
 		InstallDir: filepath.Join(t.TempDir(), "RigControl"),
 		DataDir:    `C:\ProgramData\RigControl`,
-		MkdirTemp: func(pattern string) (string, error) {
-			d, err := os.MkdirTemp(base, pattern)
+		TempRoot:   base,
+		MkdirTemp: func(root, pattern string) (string, error) {
+			d, err := os.MkdirTemp(root, pattern)
 			f.temps = append(f.temps, d)
+			f.roots = append(f.roots, root)
 			return d, err
 		},
 		Run: func(exe string, args []string) (int, error) {
 			f.runs = append(f.runs, append([]string{exe}, args...))
+			f.locked = f.locks > 0
 			if f.onRun != nil {
 				f.onRun(exe, args)
 			}
@@ -79,10 +88,22 @@ func newFake(t *testing.T) (*fake, *System) {
 			return os.Remove(p)
 		},
 		RemoveAll: os.RemoveAll,
-		Sleep:     func(time.Duration) { f.sleeps++ },
-		Stdin:     &stdin{f: f, r: strings.NewReader("\n")},
-		Stdout:    &f.out,
-		Stderr:    &f.out,
+		DeleteAtReboot: func(p string) error {
+			f.reboot = append(f.reboot, p)
+			return nil
+		},
+		Lock: func() (func(), error) {
+			if f.busy {
+				return nil, ErrAlreadyRunning
+			}
+			f.locks++
+			return func() { f.locks-- }, nil
+		},
+		InstalledVersion: func() string { return f.version },
+		Sleep:            func(time.Duration) { f.sleeps++ },
+		Stdin:            &stdin{f: f, r: strings.NewReader("\n")},
+		Stdout:           &f.out,
+		Stderr:           &f.out,
 	}
 	return f, s
 }
@@ -95,7 +116,7 @@ func TestInstall_RunsRCServiceInstall(t *testing.T) {
 	var extracted map[string]string
 	f.onRun = func(exe string, _ []string) {
 		extracted = map[string]string{}
-		for _, n := range []string{"rc.exe", "rc-viewer.exe"} {
+		for _, n := range []string{"rc.exe", "rc-viewer.exe", "rc-setup.exe"} {
 			b, _ := os.ReadFile(filepath.Join(filepath.Dir(exe), n))
 			extracted[n] = string(b)
 		}
@@ -107,12 +128,17 @@ func TestInstall_RunsRCServiceInstall(t *testing.T) {
 	if len(f.runs) != 1 || len(f.temps) != 1 {
 		t.Fatalf("runs %q temps %q", f.runs, f.temps)
 	}
-	want := []string{filepath.Join(f.temps[0], "rc.exe"), "service", "install", "--data-dir", `D:\rc data`, "--setup-exe", s.Self}
+	// The setup passes its copy in the protected temp folder, not the file
+	// it was started from.
+	want := []string{filepath.Join(f.temps[0], "rc.exe"), "service", "install", "--data-dir", `D:\rc data`, "--setup-exe", filepath.Join(f.temps[0], "rc-setup.exe")}
 	if !slices.Equal(f.runs[0], want) {
 		t.Fatalf("run\n got %q\nwant %q", f.runs[0], want)
 	}
-	if extracted["rc.exe"] != "RC" || extracted["rc-viewer.exe"] != "VIEWER" {
+	if extracted["rc.exe"] != "RC" || extracted["rc-viewer.exe"] != "VIEWER" || extracted["rc-setup.exe"] != "SETUP" {
 		t.Fatalf("extracted %q", extracted)
+	}
+	if f.roots[0] != s.TempRoot || !f.locked || f.locks != 0 {
+		t.Fatalf("temp root %q (want %q), locked during run %v, locks left %d", f.roots[0], s.TempRoot, f.locked, f.locks)
 	}
 	if exists(f.temps[0]) {
 		t.Fatal("temp folder left behind")
@@ -186,6 +212,9 @@ func TestUninstall_RelaunchesFromTemp(t *testing.T) {
 		t.Fatalf("runs %q starts %q temps %q", f.runs, f.starts, f.temps)
 	}
 	cp := filepath.Join(f.temps[0], "rc-setup.exe")
+	if f.roots[0] != s.TempRoot {
+		t.Fatalf("temp root %q", f.roots[0])
+	}
 	want := []string{cp, "--uninstall-from-temp", s.InstallDir, "--data-dir", `D:\rc`, "--quiet"}
 	if !slices.Equal(f.starts[0], want) {
 		t.Fatalf("start\n got %q\nwant %q", f.starts[0], want)
@@ -271,7 +300,7 @@ func TestUninstallFromTemp_LockedFileIsAWarning(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	out := f.out.String()
-	if !strings.Contains(out, "close RigControl Viewer, then delete "+s.InstallDir) {
+	if !strings.Contains(out, "rc-viewer.exe is still in use: close RigControl Viewer, then delete "+s.InstallDir) {
 		t.Fatalf("output %q", out)
 	}
 	if exists(filepath.Join(s.InstallDir, "rc.exe")) || !exists(filepath.Join(s.InstallDir, "rc-viewer.exe")) {
@@ -366,5 +395,180 @@ func TestUsage(t *testing.T) {
 func TestInstallDirIsWinsvcs(t *testing.T) {
 	if InstallDir != winsvc.InstallDir {
 		t.Fatalf("%q != %q", InstallDir, winsvc.InstallDir)
+	}
+}
+
+// A temp folder that cannot be deleted now is deleted at the next restart.
+func TestInstall_TempFolderDeletedAtReboot(t *testing.T) {
+	f, s := newFake(t)
+	s.RemoveAll = func(string) error { return errors.New("in use") }
+	if code := Run([]string{"--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	dir := f.temps[0]
+	if len(f.reboot) != 4 || f.reboot[3] != dir {
+		t.Fatalf("delete at reboot %q", f.reboot)
+	}
+	for _, p := range f.reboot[:3] {
+		if filepath.Dir(p) != dir {
+			t.Fatalf("delete at reboot %q", f.reboot)
+		}
+	}
+	if !strings.Contains(f.out.String(), "warning: could not delete the temporary folder "+dir) {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+// One setup at a time.
+func TestAlreadyRunning(t *testing.T) {
+	f, s := newFake(t)
+	f.busy = true
+	if code := Run([]string{"--quiet"}, s); code != 1 || len(f.runs) != 0 {
+		t.Fatalf("install: exit %d runs %q", code, f.runs)
+	}
+	if !strings.Contains(f.out.String(), "RigControl Setup is already running") || exists(f.temps[0]) {
+		t.Fatalf("output %q", f.out.String())
+	}
+
+	f, s = newFake(t)
+	f.busy = true
+	stageInstall(t, s, "rc.exe")
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 1 || len(f.runs) != 0 {
+		t.Fatalf("uninstall: exit %d runs %q", code, f.runs)
+	}
+	if !strings.Contains(f.out.String(), "RigControl Setup is already running") || !exists(filepath.Join(s.InstallDir, "rc.exe")) {
+		t.Fatalf("output %q", f.out.String())
+	}
+}
+
+func TestOlderVersion(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"0.3.0", "0.3.1", true},
+		{"0.3.1", "0.3.1", false},
+		{"0.4.0", "0.3.9", false},
+		{"0.10.0", "0.9.0", false},
+		{"1.0", "1.0.1", true},
+		{"v0.3.0", "0.3.1", true},
+		{"0.3.1-dev", "0.3.1", true},
+		{"0.3.1", "0.3.1-dev", false},
+		{"0.3.1-dev", "0.3.1-rc1", false},
+		{"dev", "0.3.1", false},
+		{"0.3.1", "dev", false},
+		{"0.3.1", "", false},
+		{"0.3.x", "0.4.0", false},
+	} {
+		if got := olderVersion(tc.a, tc.b); got != tc.want {
+			t.Errorf("olderVersion(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+// The installed rc-setup.exe (or an old setup) must not downgrade by accident.
+func TestInstall_RefusesOlderVersion(t *testing.T) {
+	f, s := newFake(t)
+	s.Version, f.version = "0.3.0", "0.3.2"
+	if code := Run([]string{"--quiet"}, s); code != 1 || len(f.runs) != 0 {
+		t.Fatalf("exit %d runs %q", code, f.runs)
+	}
+	if !strings.Contains(f.out.String(), "RigControl 0.3.2 is installed") || !strings.Contains(f.out.String(), "--force") {
+		t.Fatalf("output %q", f.out.String())
+	}
+
+	// --force installs it (and is not passed to rc.exe).
+	f, s = newFake(t)
+	s.Version, f.version = "0.3.0", "0.3.2"
+	if code := Run([]string{"--force", "--quiet"}, s); code != 0 || len(f.runs) != 1 || slices.Contains(f.runs[0], "--force") {
+		t.Fatalf("exit %d runs %q", code, f.runs)
+	}
+
+	// Same or newer, and dev builds, are never refused.
+	for _, v := range [][2]string{{"0.3.2", "0.3.2"}, {"0.4.0", "0.3.2"}, {"dev", "0.3.2"}, {"0.3.0", "dev"}} {
+		f, s = newFake(t)
+		s.Version, f.version = v[0], v[1]
+		if code := Run([]string{"--quiet"}, s); code != 0 {
+			t.Fatalf("setup %s over %s: exit %d\n%s", v[0], v[1], code, f.out.String())
+		}
+	}
+}
+
+// --uninstall-from-temp only ever empties RigControl's program folder.
+func TestUninstallFromTemp_OnlyTheProgramFolder(t *testing.T) {
+	f, s := newFake(t)
+	other := t.TempDir()
+	keep := filepath.Join(other, "rc.exe")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Run([]string{"--uninstall-from-temp", other, "--quiet"}, s); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if len(f.runs) != 0 || !exists(keep) || !strings.Contains(f.out.String(), "not RigControl's program folder") {
+		t.Fatalf("runs %q output %q", f.runs, f.out.String())
+	}
+	// Case and a trailing separator do not matter.
+	f, s = newFake(t)
+	stageInstall(t, s, "rc.exe")
+	if code := Run([]string{"--uninstall-from-temp", strings.ToUpper(s.InstallDir) + string(filepath.Separator), "--quiet"}, s); code != 0 && filepath.Separator == '\\' {
+		t.Fatalf("exit %d\n%s", code, f.out.String())
+	}
+}
+
+func TestUninstallFromTemp_RefusesLinkedFolder(t *testing.T) {
+	f, s := newFake(t)
+	target := t.TempDir()
+	keep := filepath.Join(target, "rc.exe")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirLink(t, target, s.InstallDir)
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if len(f.runs) != 0 || !exists(keep) || !strings.Contains(f.out.String(), "is a link") {
+		t.Fatalf("runs %q output %q", f.runs, f.out.String())
+	}
+}
+
+// The uninstall's temp copy has itself and its folder deleted at the next
+// restart; a setup run from anywhere else does not.
+func TestUninstallFromTemp_CopyDeletedAtReboot(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe")
+	dir := filepath.Join(s.TempRoot, "rigcontrol-uninstall-abc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.Self = filepath.Join(dir, "rc-setup.exe")
+	if err := os.WriteFile(s.Self, []byte("SETUP"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if want := []string{s.Self, dir}; !slices.Equal(f.reboot, want) {
+		t.Fatalf("delete at reboot %q, want %q", f.reboot, want)
+	}
+
+	f, s = newFake(t) // Self outside TempRoot
+	stageInstall(t, s, "rc.exe")
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 0 || len(f.reboot) != 0 {
+		t.Fatalf("exit %d, delete at reboot %q", code, f.reboot)
+	}
+}
+
+// The warning names the files that are still in use.
+func TestUninstallFromTemp_LockedFileNamed(t *testing.T) {
+	f, s := newFake(t)
+	stageInstall(t, s, "rc.exe", "rc-setup.exe")
+	f.fail["rc.exe"] = -1
+	if code := Run([]string{"--uninstall-from-temp", s.InstallDir, "--quiet"}, s); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	want := "warning: rc.exe is still in use: close the program using it, then delete " + s.InstallDir
+	if out := f.out.String(); !strings.Contains(out, want) || strings.Contains(out, "Viewer") {
+		t.Fatalf("output %q", out)
 	}
 }
