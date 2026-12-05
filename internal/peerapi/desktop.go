@@ -53,13 +53,9 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 // queryMonitor parses ?monitor (default -1: the whole desktop), answering 400
 // when it is not -1 or an index.
 func queryMonitor(w http.ResponseWriter, r *http.Request) (int, bool) {
-	v := r.URL.Query().Get("monitor")
-	if v == "" {
-		return -1, true
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < -1 {
-		WriteError(w, http.StatusBadRequest, CodeBadRequest, "monitor must be -1 or a monitor index")
+	n, err := desktop.MonitorFromQuery(r.URL.Query())
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 		return 0, false
 	}
 	return n, true

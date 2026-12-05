@@ -331,8 +331,19 @@ func shortcutScript(lnk, target string) string {
 // psQuote is s as a PowerShell single-quoted string.
 func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
+// powerShellPath is Windows PowerShell's full path under %SystemRoot%
+// (C:\Windows when unset), so no powershell.exe found earlier in PATH or in
+// the working folder is run in its place.
+func powerShellPath(getenv func(string) string) string {
+	root := getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, `System32\WindowsPowerShell\v1.0\powershell.exe`)
+}
+
 func runPowerShell(script string) error {
-	c := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	c := exec.Command(powerShellPath(os.Getenv), "-NoProfile", "-NonInteractive", "-Command", script)
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	if out, err := c.CombinedOutput(); err != nil {
 		return fmt.Errorf("powershell: %w: %s", err, strings.TrimSpace(string(out)))

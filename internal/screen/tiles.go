@@ -67,19 +67,43 @@ func Merge(a, b []image.Rectangle) []image.Rectangle {
 	return out
 }
 
-// Split cuts every rectangle into pieces no larger than max×max.
-func Split(rs []image.Rectangle, max int) []image.Rectangle {
-	if max <= 0 {
+// Regions groups dirty rectangles by block×block cell of bounds (aligned to
+// bounds.Min) and returns, per touched cell, the bounding box of its dirty
+// parts, clipped to bounds. Every region is at most block×block and regions
+// never overlap; a region may include unchanged tiles between changed ones.
+// Ordered by row then column.
+func Regions(dirty []image.Rectangle, bounds image.Rectangle, block int) []image.Rectangle {
+	if block <= 0 {
 		return nil
 	}
-	var out []image.Rectangle
-	for _, r := range rs {
-		for y := r.Min.Y; y < r.Max.Y; y += max {
-			for x := r.Min.X; x < r.Max.X; x += max {
-				out = append(out, image.Rect(x, y, min(x+max, r.Max.X), min(y+max, r.Max.Y)))
+	boxes := make(map[image.Point]image.Rectangle)
+	for _, r := range dirty {
+		r = r.Intersect(bounds)
+		if r.Empty() {
+			continue
+		}
+		cx0 := (r.Min.X - bounds.Min.X) / block
+		cy0 := (r.Min.Y - bounds.Min.Y) / block
+		cx1 := (r.Max.X - 1 - bounds.Min.X) / block
+		cy1 := (r.Max.Y - 1 - bounds.Min.Y) / block
+		for cy := cy0; cy <= cy1; cy++ {
+			for cx := cx0; cx <= cx1; cx++ {
+				cell := image.Rect(0, 0, block, block).Add(bounds.Min).Add(image.Pt(cx*block, cy*block))
+				part := r.Intersect(cell)
+				k := image.Pt(cx, cy)
+				if b, ok := boxes[k]; ok {
+					boxes[k] = b.Union(part)
+				} else {
+					boxes[k] = part
+				}
 			}
 		}
 	}
+	out := make([]image.Rectangle, 0, len(boxes))
+	for _, b := range boxes {
+		out = append(out, b)
+	}
+	sortRects(out)
 	return out
 }
 

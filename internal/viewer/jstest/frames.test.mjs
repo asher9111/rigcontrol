@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadUI } from './load.mjs';
 
-const { FrameParser, tileType } = await loadUI('frames.js');
+const { FrameParser, tileType, paintTiles } = await loadUI('frames.js');
 
 function msg(type, payload) {
   const b = new Uint8Array(5 + payload.length);
@@ -74,4 +74,28 @@ test('bad input throws', () => {
 test('tile types', () => {
   assert.equal(tileType(1), 'image/jpeg');
   assert.equal(tileType(2), 'image/png');
+});
+
+test('paintTiles draws decoded tiles, closes every bitmap and reports a failed decode', () => {
+  const bm = (id) => ({ id, closed: false, close() { this.closed = true; } });
+  const tiles = [{ x: 0, y: 0 }, { x: 256, y: 0 }, { x: 0, y: 256 }];
+  const a = bm('a'), c = bm('c');
+  const res = [{ status: 'fulfilled', value: a }, { status: 'rejected', reason: new Error('bad jpeg') }, { status: 'fulfilled', value: c }];
+  const drawn = [];
+  const draw = (b, x, y) => drawn.push([b.id, x, y]);
+  assert.equal(paintTiles(res, tiles, true, draw), false, 'a failed tile means the picture is incomplete');
+  assert.deepEqual(drawn, [['a', 0, 0], ['c', 0, 256]]);
+  assert.ok(a.closed && c.closed);
+
+  drawn.length = 0;
+  const ok = [{ status: 'fulfilled', value: bm('x') }];
+  assert.equal(paintTiles(ok, [{ x: 1, y: 2 }], true, draw), true);
+  assert.deepEqual(drawn, [['x', 1, 2]]);
+
+  // A stale frame is never drawn, and its failures do not matter.
+  drawn.length = 0;
+  const old = bm('o');
+  assert.equal(paintTiles([{ status: 'fulfilled', value: old }, res[1]], tiles, false, draw), true);
+  assert.deepEqual(drawn, []);
+  assert.ok(old.closed);
 });

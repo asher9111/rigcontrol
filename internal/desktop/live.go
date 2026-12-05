@@ -35,20 +35,9 @@ type Live interface {
 	ClipboardSet(ctx context.Context, text string) error
 }
 
-// Clipboard is the text clipboard behind Live (injectable for tests).
-type Clipboard interface {
-	Get() (string, error)
-	Set(text string) error
-}
-
 // CaptureOpener opens a capturer of monitor, whose virtual-desktop rect the
 // caller resolved (screen.OpenCapturer in production).
 type CaptureOpener func(monitor int, rect image.Rectangle) (screen.Capturer, error)
-
-type systemClipboard struct{}
-
-func (systemClipboard) Get() (string, error) { return clipboard.Get() }
-func (systemClipboard) Set(s string) error   { return clipboard.Set(s) }
 
 const (
 	defaultFPS = 10
@@ -215,7 +204,7 @@ func runInput(ctx context.Context, d Desktop, r io.Reader) error {
 type procLive struct {
 	d    Desktop
 	open CaptureOpener
-	clip Clipboard
+	clip clipboard.Text
 }
 
 func (l *procLive) Stream(ctx context.Context, o screen.Options) (io.ReadCloser, error) {
@@ -303,7 +292,7 @@ func (l *procLive) ClipboardSet(ctx context.Context, text string) error {
 
 // live is the in-process Live of the real screen, input and clipboard.
 func (l *Local) live() *procLive {
-	return &procLive{d: l, open: screen.OpenCapturer, clip: systemClipboard{}}
+	return &procLive{d: l, open: screen.OpenCapturer, clip: clipboard.System{}}
 }
 
 // Stream implements Live.

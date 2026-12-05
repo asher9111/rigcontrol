@@ -15,7 +15,8 @@ var ErrAccessLost = errors.New("screen: desktop duplication access lost")
 
 // errDXGIUnsuitable marks DXGI creation failures that retrying soon will
 // not fix: no output at the rect, a rotated output, a mode that does not
-// match the rect, a Windows without IDXGIOutput5.
+// match the rect, a Windows without IDXGIOutput5, duplication unsupported
+// or refused (DXGI_ERROR_UNSUPPORTED, E_ACCESSDENIED).
 var errDXGIUnsuitable = errors.New("screen: output unsuitable for DXGI duplication")
 
 const (
@@ -43,10 +44,14 @@ func OpenCapturer(monitor int, rect image.Rectangle) (Capturer, error) {
 // switching starts on DXGI. When DXGI cannot be created, or a DXGI Next
 // fails for any reason (ErrAccessLost at a desktop switch being the usual
 // one), it switches to GDI, which can always capture, and tries DXGI again
-// every dxgiRetry (dxgiRetryUnsuitable after an errDXGIUnsuitable creation
-// failure). The first image after opening or after any switch is reported
-// whole, because the viewer's picture may be stale. GDI errors are
-// returned. Not safe for concurrent use (like every Capturer).
+// every dxgiRetry (dxgiRetryUnsuitable after an errDXGIUnsuitable failure).
+// A retried DXGI capturer is only a trial until it delivers its first
+// image: GDI keeps running meanwhile and is closed only then, so a DXGI
+// that can be created but not used (the logon screen) costs neither a new
+// GDI capturer nor a whole-image resend. The first image after opening or
+// after any switch is reported whole, because the viewer's picture may be
+// stale. GDI errors are returned. Not safe for concurrent use (like every
+// Capturer).
 type switching struct {
 	newDXGI, newGDI capFactory
 	now             func() time.Time
@@ -54,6 +59,7 @@ type switching struct {
 	rect       image.Rectangle
 	cur        Capturer
 	onDXGI     bool
+	trial      Capturer      // DXGI capturer on probation while cur is GDI
 	lastTry    time.Time     // last DXGI creation attempt (or loss) while on GDI
 	retryAfter time.Duration // wait after lastTry before trying DXGI again
 	full       bool          // report the next image whole
@@ -96,6 +102,10 @@ func (s *switching) noteDXGIFailure(err error) {
 func (s *switching) Rect() image.Rectangle { return s.rect }
 
 func (s *switching) Close() error {
+	if s.trial != nil {
+		_ = s.trial.Close()
+		s.trial = nil
+	}
 	if s.cur == nil {
 		return nil
 	}
@@ -109,13 +119,11 @@ func (s *switching) Next(timeout time.Duration) (*image.RGBA, []image.Rectangle,
 		return nil, nil, errors.New("screen: capturer closed")
 	}
 	deadline := s.now().Add(timeout)
-	if !s.onDXGI && s.now().Sub(s.lastTry) >= s.retryAfter {
-		if c, err := s.newDXGI(); err == nil {
-			_ = s.cur.Close()
-			s.cur, s.onDXGI, s.full = c, true, true
-		} else {
-			s.noteDXGIFailure(err)
+	if !s.onDXGI {
+		if img, ok := s.tryDXGI(timeout); ok {
+			return img, DiffTiles(nil, img, diffTile), nil
 		}
+		timeout = max(deadline.Sub(s.now()), 0)
 	}
 	img, dirty, err := s.cur.Next(timeout)
 	if s.onDXGI && err != nil {
@@ -132,4 +140,35 @@ func (s *switching) Next(timeout time.Duration) (*image.RGBA, []image.Rectangle,
 		dirty = DiffTiles(nil, img, diffTile)
 	}
 	return img, dirty, nil
+}
+
+// tryDXGI runs the DXGI trial while on GDI, starting one when a retry is
+// due. ok means the trial delivered its first image and has replaced GDI;
+// otherwise GDI stays current and untouched (a failed trial is closed and
+// the retry wait restarts).
+func (s *switching) tryDXGI(timeout time.Duration) (img *image.RGBA, ok bool) {
+	if s.trial == nil {
+		if s.now().Sub(s.lastTry) < s.retryAfter {
+			return nil, false
+		}
+		c, err := s.newDXGI()
+		if err != nil {
+			s.noteDXGIFailure(err)
+			return nil, false
+		}
+		s.trial = c
+	}
+	img, _, err := s.trial.Next(timeout)
+	if err != nil {
+		_ = s.trial.Close()
+		s.trial = nil
+		s.noteDXGIFailure(err)
+		return nil, false
+	}
+	if img == nil {
+		return nil, false
+	}
+	_ = s.cur.Close()
+	s.cur, s.trial, s.onDXGI, s.full = s.trial, nil, true, false
+	return img, true
 }

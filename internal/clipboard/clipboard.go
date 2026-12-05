@@ -13,6 +13,23 @@ import (
 // accepts.
 const MaxBytes = 1 << 20
 
+// MaxJSONBody bounds a JSON body carrying one clipboard text: MaxBytes of
+// text, each byte JSON-escaped to at most 6 (a control character), plus the
+// envelope.
+const MaxJSONBody = 6*MaxBytes + 1024
+
+// Text is a text clipboard: System in production, a fake in tests.
+type Text interface {
+	Get() (string, error)
+	Set(text string) error
+}
+
+// System is this window station's clipboard (Get and Set) as a Text.
+type System struct{}
+
+func (System) Get() (string, error)  { return Get() }
+func (System) Set(text string) error { return Set(text) }
+
 var (
 	// ErrTooLarge is returned for clipboard text over MaxBytes.
 	ErrTooLarge = fmt.Errorf("clipboard: text is over the %d byte limit", MaxBytes)

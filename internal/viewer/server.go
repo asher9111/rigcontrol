@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"rigcontrol/internal/clipboard"
 	"rigcontrol/internal/config"
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/rpath"
@@ -33,7 +34,7 @@ type Options struct {
 	Settings    *Settings
 	Launch      Launcher
 	ThemeReader func() (light bool, err error) // nil = SystemThemeLight
-	Clipboard   LocalClipboard                 // nil = this PC's clipboard
+	Clipboard   clipboard.Text                 // nil = this PC's clipboard
 }
 
 // Server serves the viewer pages and API on 127.0.0.1.
@@ -70,7 +71,7 @@ func NewServer(o Options) (*Server, error) {
 		o.Launch = NewLauncher()
 	}
 	if o.Clipboard == nil {
-		o.Clipboard = systemClipboard{}
+		o.Clipboard = clipboard.System{}
 	}
 	tok := make([]byte, 32)
 	if _, err := rand.Read(tok); err != nil {

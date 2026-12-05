@@ -55,20 +55,49 @@ func TestDiffTiles_EdgeTiles(t *testing.T) {
 	}
 }
 
-func TestSplit_Max256(t *testing.T) {
-	got := Split([]image.Rectangle{image.Rect(0, 0, 600, 300), image.Rect(10, 10, 74, 74)}, 256)
-	if len(got) != 3*2+1 {
-		t.Fatalf("pieces = %d: %v", len(got), got)
+func TestRegions_GroupsByBlock(t *testing.T) {
+	bounds := image.Rect(0, 0, 600, 300)
+	got := Regions([]image.Rectangle{
+		image.Rect(0, 0, 64, 64), image.Rect(128, 64, 192, 128), // block (0,0): box 0,0-192,128
+		image.Rect(256, 0, 320, 64),    // block (1,0): one tile
+		image.Rect(576, 256, 600, 300), // block (2,1): clipped edge tile
+	}, bounds, 256)
+	want := []image.Rectangle{
+		image.Rect(0, 0, 192, 128),
+		image.Rect(256, 0, 320, 64),
+		image.Rect(576, 256, 600, 300),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
+func TestRegions_WholeImageAtMost256(t *testing.T) {
+	bounds := image.Rect(0, 0, 1920, 1080)
+	full := DiffTiles(nil, image.NewRGBA(bounds), 64)
+	got := Regions(full, bounds, 256)
+	if len(got) != 8*5 {
+		t.Fatalf("regions = %d, want 40", len(got))
 	}
 	area := 0
 	for _, r := range got {
-		if r.Dx() > 256 || r.Dy() > 256 {
-			t.Fatalf("too big: %v", r)
+		if r.Dx() > 256 || r.Dy() > 256 || !r.In(bounds) {
+			t.Fatalf("bad region %v", r)
 		}
 		area += r.Dx() * r.Dy()
 	}
-	if area != 600*300+64*64 {
-		t.Fatalf("area = %d", area)
+	if area != 1920*1080 {
+		t.Fatalf("area = %d (regions overlap or leave gaps)", area)
+	}
+	// A rectangle spanning blocks is cut at block borders.
+	if got := Regions([]image.Rectangle{image.Rect(200, 0, 300, 10)}, bounds, 256); len(got) != 2 ||
+		got[0] != image.Rect(200, 0, 256, 10) || got[1] != image.Rect(256, 0, 300, 10) {
+		t.Fatalf("spanning rect: %v", got)
 	}
 }
 

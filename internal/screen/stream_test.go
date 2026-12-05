@@ -364,14 +364,15 @@ func TestStream_SenderWriteErrorIsReturned(t *testing.T) {
 
 func TestStream_SlowWriterMergesDistinctRects(t *testing.T) {
 	// Frame 1 occupies the slow writer; captures 2..4 each dirty a
-	// different tile, and the next frame must carry all three.
-	base := solid(192, 64, color.RGBA{0, 0, 0, 255})
+	// different tile (in different 256 blocks, so they stay separate
+	// regions), and the next frame must carry all three.
+	base := solid(768, 64, color.RGBA{0, 0, 0, 255})
 	var steps []step
 	steps = append(steps, oneTile(base, image.Rect(0, 0, 64, 64)))
 	var last *image.RGBA
 	for i := 0; i < 3; i++ {
-		last = solid(192, 64, color.RGBA{uint8(10 + i), 0, 0, 255})
-		steps = append(steps, oneTile(last, image.Rect(i*64, 0, i*64+64, 64)))
+		last = solid(768, 64, color.RGBA{uint8(10 + i), 0, 0, 255})
+		steps = append(steps, oneTile(last, image.Rect(i*256, 0, i*256+64, 64)))
 	}
 	c := &scriptCap{rect: base.Bounds(), steps: steps}
 	s := &sink{slowF: 300 * time.Millisecond, started: make(chan struct{})}
@@ -493,5 +494,69 @@ func TestStream_EncodesImageGiven(t *testing.T) {
 		if img.Pix[0] != uint8(50*(i+1)) {
 			t.Errorf("image %d was modified: %d", i, img.Pix[0])
 		}
+	}
+}
+
+// A full-screen change is sent as at most one region per 256×256 block (not
+// one JPEG per 64×64 tile) and the regions reassemble into the image.
+func TestStream_FullScreenGroupedInto256Regions(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	for y := 0; y < 1080; y++ {
+		for x := 0; x < 1920; x++ {
+			o := img.PixOffset(x, y)
+			img.Pix[o], img.Pix[o+1], img.Pix[o+2], img.Pix[o+3] = uint8(x), uint8(y), uint8(x/256*16+y/256), 255
+		}
+	}
+	c := &scriptCap{rect: img.Bounds(), steps: []step{{img, DiffTiles(nil, img, diffTile), nil}}}
+	s := &sink{}
+	clk := newFakeClock()
+	r := start(c, opts10, s, clk)
+	clk.tick(t, 100*time.Millisecond)
+	waitFor(t, "frame", func() bool { return len(s.msgs(t)) >= 2 })
+	r.stop(t)
+	f := s.msgs(t)[1].Frame
+	if len(f.Tiles) > 40 {
+		t.Fatalf("tiles = %d, want <= 40", len(f.Tiles))
+	}
+	area := 0
+	for _, tl := range f.Tiles {
+		if tl.W > 256 || tl.H > 256 {
+			t.Fatalf("region %dx%d larger than 256", tl.W, tl.H)
+		}
+		area += tl.W * tl.H
+		dec, err := png.Decode(bytes.NewReader(tl.Data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []image.Point{{0, 0}, {tl.W - 1, tl.H - 1}, {tl.W / 2, tl.H / 3}} {
+			got := color.RGBAModel.Convert(dec.At(dec.Bounds().Min.X+p.X, dec.Bounds().Min.Y+p.Y))
+			want := img.RGBAAt(tl.X+p.X, tl.Y+p.Y)
+			if got != want {
+				t.Fatalf("tile at %d,%d pixel %v = %v, want %v", tl.X, tl.Y, p, got, want)
+			}
+		}
+	}
+	if area != 1920*1080 {
+		t.Fatalf("covered area = %d", area)
+	}
+}
+
+func TestStream_SinglePixelOneSmallRegion(t *testing.T) {
+	prev := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	cur := image.NewRGBA(prev.Bounds())
+	cur.Pix[cur.PixOffset(100, 70)] = 255
+	c := &scriptCap{rect: cur.Bounds(), steps: []step{{cur, DiffTiles(prev, cur, diffTile), nil}}}
+	s := &sink{}
+	clk := newFakeClock()
+	r := start(c, opts10, s, clk)
+	clk.tick(t, 100*time.Millisecond)
+	waitFor(t, "frame", func() bool { return len(s.msgs(t)) >= 2 })
+	r.stop(t)
+	f := s.msgs(t)[1].Frame
+	if len(f.Tiles) != 1 {
+		t.Fatalf("tiles = %d, want 1", len(f.Tiles))
+	}
+	if tl := f.Tiles[0]; tl.X != 64 || tl.Y != 64 || tl.W != 64 || tl.H != 64 {
+		t.Fatalf("region = %+v, want the 64x64 tile at 64,64", tl)
 	}
 }

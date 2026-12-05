@@ -12,7 +12,12 @@ import (
 )
 
 const (
-	diffTile      = 64
+	diffTile = 64
+	// regionMax is the largest encoded region: dirty tiles are grouped into
+	// one image per regionMax×regionMax block, so a full frame is a few dozen
+	// JPEGs instead of hundreds (each JPEG costs ~600 B of headers and one
+	// decode in the page).
+	regionMax     = 256
 	keepaliveIdle = 2 * time.Second
 	// maxNoDesktop is how many consecutive ticks without an input desktop
 	// (a desktop switch in progress) are tolerated before giving up.
@@ -194,7 +199,7 @@ func stream(ctx context.Context, c Capturer, o Options, w *Writer, cfg config) e
 
 func sendFrame(w *Writer, seq uint32, img *image.RGBA, dirty []image.Rectangle, q Quality) error {
 	f := Frame{Seq: seq}
-	for _, r := range dirty {
+	for _, r := range Regions(dirty, img.Bounds(), regionMax) {
 		t, err := EncodeTile(img, r, q)
 		if err != nil {
 			return err

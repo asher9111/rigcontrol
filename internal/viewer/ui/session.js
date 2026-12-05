@@ -1,6 +1,6 @@
 // Session window: one remote monitor live, with mouse and keyboard in Control mode.
 import { api, apiJSON, applyTheme } from './common.js';
-import { FrameParser, tileType } from './frames.js';
+import { FrameParser, tileType, paintTiles } from './frames.js';
 import { scanFor, chordFor } from './keys.js';
 import { normXY, WheelAccumulator, buttonChanges } from './input.js';
 
@@ -16,6 +16,7 @@ const BACKOFF_MIN = 1000, BACKOFF_MAX = 10000;
 const STALL_MS = 10000;       // no message for this long (keepalives come every 2 s): reconnect
 const SLOW_MS = 3000;         // latency shown as slow above this
 const MAX_PENDING_PAINTS = 2; // stop reading while more frames than this wait to be painted
+const DECODE_RESTART_MS = 5000; // at most one reconnect per this long after a tile failed to decode
 
 const cv = $('cv');
 const g = cv.getContext('2d', { alpha: false });
@@ -37,6 +38,7 @@ const st = {
   lastMsgAt: 0,
   paintChain: Promise.resolve(),
   pending: 0,
+  decodeRestartAt: -Infinity, // when a failed tile decode last forced a reconnect
   // stats window
   bytes: 0, painted: 0, statAt: performance.now(), fpsNow: 0, kbpsNow: 0,
   // input
@@ -204,6 +206,8 @@ function onHeader(h) {
 
 // onFrame decodes the tiles at once but paints frames strictly in arrival
 // order, never one older than the last painted, and never one of an older stream.
+// A tile that fails to decode leaves a stale region, so the stream is restarted
+// (the new one begins with a whole image), at most once per DECODE_RESTART_MS.
 function onFrame(f, att) {
   const decoded = Promise.allSettled(f.tiles.map((t) => createImageBitmap(new Blob([t.data], { type: tileType(t.fmt) }))));
   st.pending++;
@@ -211,12 +215,13 @@ function onFrame(f, att) {
     const res = await decoded;
     st.pending--;
     const fresh = att === st.att && f.seq > st.lastSeq;
-    res.forEach((r, i) => {
-      if (r.status !== 'fulfilled') return;
-      if (fresh) g.drawImage(r.value, f.tiles[i].x, f.tiles[i].y);
-      r.value.close();
-    });
+    const complete = paintTiles(res, f.tiles, fresh, (b, x, y) => g.drawImage(b, x, y));
     if (fresh) { st.lastSeq = f.seq; st.painted++; }
+    const now = performance.now();
+    if (!complete && !st.hidden && now - st.decodeRestartAt >= DECODE_RESTART_MS) {
+      st.decodeRestartAt = now;
+      startStream();
+    }
   });
 }
 

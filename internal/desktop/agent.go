@@ -29,9 +29,6 @@ const (
 	agentScreenshotMax = 256 << 20 // a 4K × 2 PNG is far smaller
 	agentThumbnailMax  = 16 << 20  // a 1920-wide JPEG is far smaller
 	agentErrorMax      = 64 << 10
-	// agentClipboardMax bounds a clipboard JSON body: MaxBytes of text, each
-	// byte escaped to at most 6.
-	agentClipboardMax  = 6*clipboard.MaxBytes + 1024
 	agentRectHeader    = "X-RC-Rect"
 	agentCodeNoDesktop = "no_desktop"
 	agentCodeBad       = "bad_request"
@@ -46,7 +43,7 @@ type AgentOptions struct {
 	// screen.OpenCapturer).
 	OpenCapturer CaptureOpener
 	// Clipboard backs /clipboard (default the system clipboard).
-	Clipboard Clipboard
+	Clipboard clipboard.Text
 }
 
 type clipboardBody struct {
@@ -156,7 +153,7 @@ func agentHandler(d Desktop, opts AgentOptions, live *handlerSet) http.Handler {
 		open = screen.OpenCapturer
 	}
 	if clip == nil {
-		clip = systemClipboard{}
+		clip = clipboard.System{}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /monitors", func(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +169,7 @@ func agentHandler(d Desktop, opts AgentOptions, live *handlerSet) http.Handler {
 		_ = json.NewEncoder(w).Encode(mons)
 	})
 	mux.HandleFunc("GET /screenshot", func(w http.ResponseWriter, r *http.Request) {
-		monitor, err := queryMonitor(r)
+		monitor, err := MonitorFromQuery(r.URL.Query())
 		if err != nil {
 			writeAgentError(w, err)
 			return
@@ -185,19 +182,13 @@ func agentHandler(d Desktop, opts AgentOptions, live *handlerSet) http.Handler {
 		writeImage(w, "image/png", png, rect)
 	})
 	mux.HandleFunc("GET /thumbnail", func(w http.ResponseWriter, r *http.Request) {
-		monitor, err := queryMonitor(r)
+		monitor, err := MonitorFromQuery(r.URL.Query())
 		if err != nil {
 			writeAgentError(w, err)
 			return
 		}
-		maxw := ThumbnailDefaultWidth
-		if v := r.URL.Query().Get("maxw"); v != "" {
-			if maxw, err = strconv.Atoi(v); err != nil {
-				writeAgentFailure(w, http.StatusBadRequest, agentCodeBad, "maxw must be a number")
-				return
-			}
-		}
-		if err := checkThumbnailWidth(maxw); err != nil {
+		maxw, err := ThumbnailWidthFromQuery(r.URL.Query())
+		if err != nil {
 			writeAgentError(w, err)
 			return
 		}
@@ -263,7 +254,7 @@ func agentHandler(d Desktop, opts AgentOptions, live *handlerSet) http.Handler {
 	})
 	mux.HandleFunc("PUT /clipboard", func(w http.ResponseWriter, r *http.Request) {
 		var b clipboardBody
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, agentClipboardMax)).Decode(&b); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, clipboard.MaxJSONBody)).Decode(&b); err != nil {
 			var tooBig *http.MaxBytesError
 			if errors.As(err, &tooBig) {
 				writeAgentError(w, clipboard.ErrTooLarge)
@@ -295,19 +286,6 @@ func agentHandler(d Desktop, opts AgentOptions, live *handlerSet) http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	return mux
-}
-
-// queryMonitor parses ?monitor= (default -1, the whole virtual desktop).
-func queryMonitor(r *http.Request) (int, error) {
-	v := r.URL.Query().Get("monitor")
-	if v == "" {
-		return -1, nil
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < -1 {
-		return 0, badRequest("monitor must be -1 or a monitor index")
-	}
-	return n, nil
 }
 
 func writeImage(w http.ResponseWriter, contentType string, data []byte, rect Rect) {
@@ -707,7 +685,7 @@ func (c *AgentClient) ClipboardGet(ctx context.Context) (string, error) {
 	}
 	defer done()
 	var b clipboardBody
-	if err := json.NewDecoder(io.LimitReader(resp.Body, agentClipboardMax)).Decode(&b); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, clipboard.MaxJSONBody)).Decode(&b); err != nil {
 		return "", transportError("clipboard: ", err)
 	}
 	if len(b.Text) > clipboard.MaxBytes {

@@ -51,7 +51,8 @@ func TestAgentStream_RoundTrip(t *testing.T) {
 	if fc := op.capturer(); fc == nil || op.monitor != 1 || op.rect != want {
 		t.Fatalf("agent opened monitor %d rect %v, want 1 %v", op.monitor, op.rect, want)
 	}
-	dirty := []image.Rectangle{image.Rect(0, 0, 64, 64), image.Rect(128, 64, 192, 128)}
+	// Tiles in different 256×256 blocks stay separate regions.
+	dirty := []image.Rectangle{image.Rect(0, 0, 64, 64), image.Rect(384, 320, 448, 384)}
 	op.capturer().frames <- fakeFrame{solid(1280, 1024, color.RGBA{200, 10, 10, 255}), dirty}
 	rd := screen.NewReader(rc)
 	checkStream(t, rd, want, 1, dirty)

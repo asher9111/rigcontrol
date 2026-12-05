@@ -21,9 +21,6 @@ import (
 )
 
 const (
-	// maxClipboardBody bounds a clipboard PUT: MaxBytes of text, JSON-escaped
-	// (a control character takes 6 bytes), plus the envelope.
-	maxClipboardBody = 6*clipboard.MaxBytes + 1024
 	maxThumbnailSize = 16 << 20
 	// inputCloseWait bounds how long InputStream.Close waits for the peer's
 	// answer once the body has ended.
@@ -194,7 +191,7 @@ func (s *Server) handleClipboardSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b clipboardBody
-	if err := decodeLimited(w, r, maxClipboardBody, &b); err != nil {
+	if err := decodeLimited(w, r, clipboard.MaxJSONBody, &b); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			writeLiveError(w, clipboard.ErrTooLarge)
@@ -225,18 +222,9 @@ func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	maxw := desktop.ThumbnailDefaultWidth
-	if v := r.URL.Query().Get("maxw"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			WriteError(w, http.StatusBadRequest, CodeBadRequest, "maxw must be a number")
-			return
-		}
-		maxw = n
-	}
-	if maxw < desktop.ThumbnailMinWidth || maxw > desktop.ThumbnailMaxWidth {
-		WriteError(w, http.StatusBadRequest, CodeBadRequest,
-			fmt.Sprintf("maxw must be %d to %d", desktop.ThumbnailMinWidth, desktop.ThumbnailMaxWidth))
+	maxw, err := desktop.ThumbnailWidthFromQuery(r.URL.Query())
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 		return
 	}
 	jpg, rect, err := d.Thumbnail(r.Context(), monitor, maxw)

@@ -13,31 +13,24 @@ import (
 	"sync"
 	"time"
 
-	"rigcontrol/internal/clipboard"
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/screen"
 )
 
 const (
-	// rectsMaxAge is how long a session trusts its cached monitor rects (R2).
+	// rectsMaxAge is how long a session trusts its cached monitor rects (R2)
+	// before refreshing them in the background.
 	rectsMaxAge = 30 * time.Second
+	// rectsRetry spaces background refreshes after a failed one.
+	rectsRetry = 5 * time.Second
 	// sysInfoTimeout bounds the SysInfo call that refreshes them.
 	sysInfoTimeout = 5 * time.Second
+	// maxHeaderPayload bounds the 'H' payload getStream decodes.
+	maxHeaderPayload = 4 << 10
 	// maxInputBatch bounds one POST /input body.
 	maxInputBatch = 1 << 20
 )
-
-// LocalClipboard is this PC's text clipboard (injectable for tests).
-type LocalClipboard interface {
-	Get() (string, error)
-	Set(text string) error
-}
-
-type systemClipboard struct{}
-
-func (systemClipboard) Get() (string, error) { return clipboard.Get() }
-func (systemClipboard) Set(s string) error   { return clipboard.Set(s) }
 
 // MapNormalized maps a position normalised to the monitor (0..1 each way,
 // clamped) to virtual-desktop pixels of r: 0 is the first pixel, 1 the last.
@@ -57,14 +50,22 @@ func scaleUnit(v float64, n int) int {
 // liveSession is the back end of one machine's session window: its
 // persistent node input stream and its cache of monitor rects.
 type liveSession struct {
+	bg context.Context // parent of background rect refreshes; ends with the server
+
 	// wmu serialises input batches, so events reach the node in order.
 	wmu sync.Mutex
+	// lastX, lastY are the last pointer position sent (hasPos: any sent);
+	// guarded by wmu.
+	lastX, lastY int
+	hasPos       bool
 
-	mu      sync.Mutex // guards the fields below
-	in      io.WriteCloser
-	mons    []desktop.Monitor
-	monsAt  time.Time // zero: refresh before the next use
-	closing bool      // the server is closing: open no more input streams
+	mu         sync.Mutex // guards the fields below
+	in         io.WriteCloser
+	mons       []desktop.Monitor
+	monsAt     time.Time // zero: refresh soon
+	refreshing bool      // a background refresh is running
+	triedAt    time.Time // start of the last background refresh
+	closing    bool      // the server is closing: open no more input streams
 }
 
 func (s *Server) registerSession() {
@@ -82,7 +83,7 @@ func (s *Server) liveFor(m string) *liveSession {
 	defer s.liveMu.Unlock()
 	ls := s.live[m]
 	if ls == nil {
-		ls = &liveSession{}
+		ls = &liveSession{bg: s.liveCtx}
 		s.live[m] = ls
 	}
 	return ls
@@ -150,24 +151,25 @@ func (ls *liveSession) input(ctx context.Context, c *peerapi.Client) (io.WriteCl
 
 var errNoMonitor = errors.New("no such monitor")
 
-// rect returns monitor's virtual-desktop rect from the cache, refreshing it
-// from the node's SysInfo when it is older than rectsMaxAge, was
-// invalidated, or does not know the monitor (R2).
+// rect returns monitor's virtual-desktop rect (R2). A monitor in the cache
+// is served from it at once — input never waits on the node — and a cache
+// older than rectsMaxAge, or invalidated, is refreshed in the background.
+// Only a monitor the cache does not know waits for the node's SysInfo.
 func (ls *liveSession) rect(ctx context.Context, c *peerapi.Client, monitor int) (desktop.Rect, error) {
 	ls.mu.Lock()
-	mons, at := ls.mons, ls.monsAt
-	ls.mu.Unlock()
-	cached, known := monitorAt(mons, monitor)
-	if known && !at.IsZero() && time.Since(at) < rectsMaxAge {
+	cached, known := monitorAt(ls.mons, monitor)
+	if known {
+		if ls.monsAt.IsZero() || time.Since(ls.monsAt) >= rectsMaxAge {
+			ls.refreshLocked(c, false)
+		}
+		ls.mu.Unlock()
 		return cached, nil
 	}
+	ls.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, sysInfoTimeout)
 	defer cancel()
 	info, err := c.SysInfo(ctx)
 	if err != nil {
-		if known {
-			return cached, nil // stale beats nothing; retried on the next batch
-		}
 		return desktop.Rect{}, err
 	}
 	ls.mu.Lock()
@@ -179,11 +181,48 @@ func (ls *liveSession) rect(ctx context.Context, c *peerapi.Client, monitor int)
 	return desktop.Rect{}, fmt.Errorf("%w: monitor %d (the PC has %d)", errNoMonitor, monitor, len(info.Monitors))
 }
 
-// invalidateRects makes the next batch re-read the monitor rects.
-func (ls *liveSession) invalidateRects() {
+// refreshLocked starts a background SysInfo that replaces the cached rects,
+// unless one is running or (without force) the last one started less than
+// rectsRetry ago. ls.mu must be held.
+func (ls *liveSession) refreshLocked(c *peerapi.Client, force bool) {
+	if ls.refreshing || ls.closing || (!force && time.Since(ls.triedAt) < rectsRetry) {
+		return
+	}
+	ls.refreshing, ls.triedAt = true, time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(ls.bg, sysInfoTimeout)
+		defer cancel()
+		info, err := c.SysInfo(ctx)
+		ls.mu.Lock()
+		defer ls.mu.Unlock()
+		ls.refreshing = false
+		if err == nil {
+			ls.mons, ls.monsAt = info.Monitors, time.Now()
+		}
+	}()
+}
+
+// invalidateRects marks the cached rects stale and refreshes them now, in
+// the background.
+func (ls *liveSession) invalidateRects(c *peerapi.Client) {
 	ls.mu.Lock()
 	ls.monsAt = time.Time{}
+	ls.refreshLocked(c, true)
 	ls.mu.Unlock()
+}
+
+// setRect records the rect a stream header reported for monitor: the exact
+// area the rig's capturer uses. The rest of the cache is left as it is.
+func (ls *liveSession) setRect(monitor int, r desktop.Rect) {
+	if monitor < 0 || monitor > 63 || r.W <= 0 || r.H <= 0 {
+		return
+	}
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	mons := make([]desktop.Monitor, max(len(ls.mons), monitor+1))
+	copy(mons, ls.mons) // never modify a slice SysInfo returned in place
+	mons[monitor].Index, mons[monitor].Rect = monitor, r
+	ls.mons = mons
 }
 
 // monitorAt looks monitor up by its index in Monitors order (R1).
@@ -195,20 +234,30 @@ func monitorAt(mons []desktop.Monitor, monitor int) (desktop.Rect, bool) {
 }
 
 // frameTracker follows message boundaries of an x-rc-frames byte stream to
-// know the type of the last message that started.
+// know the type of the last message that started, and hands every decoded
+// 'H' header to onHeader (when set).
 type frameTracker struct {
-	hdr  [5]byte
-	hn   int    // header bytes collected
-	left uint32 // payload bytes still to skip
-	last byte
+	hdr      [5]byte
+	hn       int    // header bytes collected
+	left     uint32 // payload bytes still to skip
+	last     byte
+	onHeader func(screen.Header)
+	collect  bool   // the current payload is an 'H' being collected
+	payload  []byte // the 'H' payload so far
 }
 
 func (t *frameTracker) feed(p []byte) {
 	for len(p) > 0 {
 		if t.left > 0 {
 			k := uint32(min(uint64(len(p)), uint64(t.left)))
+			if t.collect {
+				t.payload = append(t.payload, p[:k]...)
+			}
 			p = p[k:]
 			t.left -= k
+			if t.left == 0 {
+				t.endPayload()
+			}
 			continue
 		}
 		k := copy(t.hdr[t.hn:], p)
@@ -218,7 +267,23 @@ func (t *frameTracker) feed(p []byte) {
 			t.last = t.hdr[0]
 			t.left = binary.BigEndian.Uint32(t.hdr[1:])
 			t.hn = 0
+			t.collect = t.onHeader != nil && t.last == screen.TypeHeader && t.left <= maxHeaderPayload
+			t.payload = t.payload[:0]
+			if t.left == 0 {
+				t.endPayload()
+			}
 		}
+	}
+}
+
+func (t *frameTracker) endPayload() {
+	if !t.collect {
+		return
+	}
+	t.collect = false
+	var h screen.Header
+	if json.Unmarshal(t.payload, &h) == nil {
+		t.onHeader(h)
 	}
 }
 
@@ -244,11 +309,14 @@ func (s *Server) getStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.Close()
-	var tr frameTracker
+	ls := s.liveFor(m)
+	tr := frameTracker{onHeader: func(h screen.Header) {
+		ls.setRect(h.Monitor, desktop.Rect{X: h.Rect.Min.X, Y: h.Rect.Min.Y, W: h.Rect.Dx(), H: h.Rect.Dy()})
+	}}
 	defer func() {
 		if tr.last == screen.TypeError {
 			// capture failed or the display changed: re-read the rects.
-			s.liveFor(m).invalidateRects()
+			ls.invalidateRects(s.node.Client(m))
 		}
 	}()
 	w.Header().Set("Content-Type", desktop.FramesContentType)
@@ -325,8 +393,9 @@ func (e pageEvent) toInput(rect desktop.Rect) desktop.InputEvent {
 // them to the session's persistent node input stream (opened on first use).
 // A failed write closes that stream; the next batch opens a new one. Key
 // events never wait on the monitor rect: when it can't be resolved, the
-// batch's pointer events are dropped but its keys still go (a lost keyup
-// would leave a key stuck on the rig).
+// batch's keys still go and so do its mouseups, at the last pointer
+// position sent (a lost keyup or mouseup would leave a key or button held
+// on the rig); its other pointer events are dropped.
 func (s *Server) postInput(w http.ResponseWriter, r *http.Request) {
 	m, ok := machineParam(w, r)
 	if !ok {
@@ -363,10 +432,17 @@ func (s *Server) postInput(w http.ResponseWriter, r *http.Request) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, e := range in.Events {
-		if rectErr != nil && e.pointer() {
+		ev := e.toInput(rect)
+		switch {
+		case !e.pointer():
+		case rectErr == nil:
+			ls.lastX, ls.lastY, ls.hasPos = ev.X, ev.Y, true
+		case e.Kind == "mouseup" && ls.hasPos:
+			ev.X, ev.Y = ls.lastX, ls.lastY
+		default:
 			continue
 		}
-		_ = enc.Encode(e.toInput(rect)) // one JSON line each
+		_ = enc.Encode(ev) // one JSON line each
 	}
 	if buf.Len() > 0 {
 		stream, err := ls.input(s.liveCtx, c)

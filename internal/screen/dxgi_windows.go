@@ -99,6 +99,21 @@ func dxgiErr[T int32 | uint32](what string, code T) error {
 	}
 }
 
+// eAccessDenied is E_ACCESSDENIED, which go-d3d does not name.
+const eAccessDenied d3d.HRESULT = 0x80070005
+
+// creationErr is dxgiErr for the calls that set up a duplication, except
+// that results a retry in dxgiRetry will not fix — duplication unsupported
+// (e.g. a remote or basic-display session) or refused (E_ACCESSDENIED, as
+// on the secure desktop) — wrap errDXGIUnsuitable for the long back-off.
+func creationErr[T int32 | uint32](what string, code T) error {
+	switch hr := d3d.HRESULT(code); hr {
+	case d3d.DXGI_ERROR_UNSUPPORTED, eAccessDenied:
+		return fmt.Errorf("%w: %s: %v", errDXGIUnsuitable, what, hr)
+	}
+	return dxgiErr(what, code)
+}
+
 // open finds the output, creates a device on its adapter and starts the
 // duplication.
 func (s *dxgiSource) open() error {
@@ -140,7 +155,7 @@ func (s *dxgiSource) open() error {
 			return err
 		}
 		defer out1.Release()
-		if err := dxgiErr("DuplicateOutput", out1.DuplicateOutput(dxgiDev, &s.dup)); err != nil {
+		if err := creationErr("DuplicateOutput", out1.DuplicateOutput(dxgiDev, &s.dup)); err != nil {
 			s.dup = nil
 			return err
 		}
@@ -214,7 +229,7 @@ func (s *dxgiSource) createDevice(adapter *dxgi.IDXGIAdapter1) error {
 		uintptr(unsafe.Pointer(&s.device)),
 		uintptr(unsafe.Pointer(&level)),
 		uintptr(unsafe.Pointer(&s.ctx)))
-	if err := dxgiErr("D3D11CreateDevice", uint32(hr)); err != nil {
+	if err := creationErr("D3D11CreateDevice", uint32(hr)); err != nil {
 		s.device, s.ctx = nil, nil
 		return err
 	}

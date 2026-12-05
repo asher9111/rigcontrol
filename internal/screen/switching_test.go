@@ -103,6 +103,7 @@ func TestSwitching_FallsBackAndRecovers(t *testing.T) {
 	gdi := &fakeCap{rect: swRect, steps: []step{
 		{img: a, dirty: swPart},
 		{img: b, dirty: swPart},
+		{img: a, dirty: swPart},
 	}}
 	dxF := &factories{queue: []*fakeCap{dx1, dx2}}
 	gdiF := &factories{queue: []*fakeCap{gdi}}
@@ -134,12 +135,15 @@ func TestSwitching_FallsBackAndRecovers(t *testing.T) {
 		t.Fatalf("DXGI retried after %v: calls = %d", 1999*time.Millisecond, dxF.calls)
 	}
 
-	clk.advance(time.Millisecond) // 2 s after the fallback: DXGI is back
-	expectNext(t, c, nil, nil)    // dx2 had nothing yet ...
-	if dxF.calls != 2 || !gdi.closed {
-		t.Fatalf("DXGI calls = %d, GDI closed = %v; want 2, true", dxF.calls, gdi.closed)
+	clk.advance(time.Millisecond) // 2 s after the fallback: DXGI is tried
+	expectNext(t, c, a, swPart)   // dx2 had nothing yet: GDI keeps capturing ...
+	if dxF.calls != 2 || gdi.closed {
+		t.Fatalf("DXGI calls = %d, GDI closed = %v; want 2, false", dxF.calls, gdi.closed)
 	}
-	expectNext(t, c, b, swFull) // ... so its first image is still reported whole
+	expectNext(t, c, b, swFull) // ... until DXGI's first image, reported whole
+	if !gdi.closed || dxF.calls != 2 {
+		t.Fatalf("GDI closed = %v, DXGI calls = %d after DXGI delivered; want true, 2", gdi.closed, dxF.calls)
+	}
 	expectNext(t, c, a, swPart)
 
 	if err := c.Close(); err != nil {
@@ -244,5 +248,118 @@ func TestSwitching_NoCapturerAtAll(t *testing.T) {
 	clk := &testClock{t: time.Unix(1000, 0)}
 	if _, err := newSwitching((&factories{}).make, (&factories{}).make, clk.now); err == nil {
 		t.Fatal("newSwitching succeeded with both factories failing")
+	}
+}
+
+// At the logon screen DXGI can often be created but not used: the trial's
+// first Next fails. GDI must carry on undisturbed — same capturer, no
+// whole-image resend — instead of being rebuilt every retry.
+func TestSwitching_FailedDXGITrialKeepsGDI(t *testing.T) {
+	a := solid(128, 128, color.RGBA{1, 2, 3, 255})
+	b := solid(128, 128, color.RGBA{4, 5, 6, 255})
+	gdi := &fakeCap{rect: swRect, steps: []step{
+		{img: a, dirty: swPart},
+		{img: b, dirty: swPart},
+		{img: a, dirty: swPart},
+		{img: b, dirty: swPart},
+	}}
+	clk := &testClock{t: time.Unix(1000, 0)}
+	trial1 := &fakeCap{rect: swRect, steps: []step{{err: fmt.Errorf("acquire: %w", ErrAccessLost)}}}
+	trial2 := &fakeCap{rect: swRect, steps: []step{{err: errors.New("boom")}}}
+	// The failing trial used 30 ms of the 100 ms budget.
+	trial1.onNext = func() { clk.advance(30 * time.Millisecond) }
+	dxF := &factories{queue: []*fakeCap{trial1, trial2}}
+	gdiF := &factories{queue: []*fakeCap{gdi}}
+	// Start on GDI: the first DXGI creation fails.
+	c, err := newSwitching(func() (Capturer, error) { dxF.calls++; return nil, errors.New("secure desktop") },
+		gdiF.make, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.newDXGI = dxF.make // later creations succeed
+	expectNext(t, c, a, swFull)
+
+	clk.advance(dxgiRetry)
+	expectNext(t, c, b, swPart) // trial failed: GDI's own dirty tiles, not a whole image
+	if dxF.calls != 2 || !trial1.closed || gdi.closed || gdiF.calls != 1 {
+		t.Fatalf("DXGI calls = %d, trial closed = %v, GDI closed = %v, GDI calls = %d; want 2, true, false, 1",
+			dxF.calls, trial1.closed, gdi.closed, gdiF.calls)
+	}
+	if want := []time.Duration{100 * time.Millisecond, 70 * time.Millisecond}; !reflect.DeepEqual(gdi.timeouts, want) {
+		t.Fatalf("GDI timeouts = %v, want %v (the rest of the budget)", gdi.timeouts, want)
+	}
+
+	clk.advance(dxgiRetry - 31*time.Millisecond) // the failed trial restarted the 2 s wait
+	expectNext(t, c, a, swPart)
+	if dxF.calls != 2 {
+		t.Fatalf("DXGI retried too early: calls = %d", dxF.calls)
+	}
+	clk.advance(dxgiRetry)
+	expectNext(t, c, b, swPart)
+	if dxF.calls != 3 || !trial2.closed || gdi.closed || gdiF.calls != 1 {
+		t.Fatalf("2nd trial: DXGI calls = %d, trial closed = %v, GDI closed = %v, GDI calls = %d",
+			dxF.calls, trial2.closed, gdi.closed, gdiF.calls)
+	}
+}
+
+func TestSwitching_UnsuitableTrialBacksOff(t *testing.T) {
+	a := solid(128, 128, color.RGBA{1, 2, 3, 255})
+	gdi := &fakeCap{rect: swRect, steps: []step{{img: a, dirty: swPart}}}
+	trial := &fakeCap{rect: swRect, steps: []step{{err: fmt.Errorf("%w: access denied", errDXGIUnsuitable)}}}
+	calls := 0
+	mk := func() (Capturer, error) {
+		calls++
+		if calls == 2 {
+			return trial, nil
+		}
+		return nil, errors.New("fake: unavailable")
+	}
+	clk := &testClock{t: time.Unix(1000, 0)}
+	c, err := newSwitching(mk, (&factories{queue: []*fakeCap{gdi}}).make, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNext(t, c, a, swFull)
+	clk.advance(dxgiRetry)
+	c.Next(time.Millisecond)
+	if calls != 2 || !trial.closed {
+		t.Fatalf("calls = %d, trial closed = %v", calls, trial.closed)
+	}
+	clk.advance(dxgiRetryUnsuitable - time.Millisecond)
+	c.Next(time.Millisecond)
+	if calls != 2 {
+		t.Fatalf("retried before %v after an unsuitable trial: calls = %d", dxgiRetryUnsuitable, calls)
+	}
+	clk.advance(time.Millisecond)
+	c.Next(time.Millisecond)
+	if calls != 3 {
+		t.Fatalf("calls = %d after %v, want 3", calls, dxgiRetryUnsuitable)
+	}
+}
+
+func TestSwitching_CloseClosesPendingTrial(t *testing.T) {
+	gdi := &fakeCap{rect: swRect}
+	trial := &fakeCap{rect: swRect} // never delivers
+	calls := 0
+	mk := func() (Capturer, error) {
+		calls++
+		if calls == 2 {
+			return trial, nil
+		}
+		return nil, errors.New("fake: unavailable")
+	}
+	clk := &testClock{t: time.Unix(1000, 0)}
+	c, err := newSwitching(mk, (&factories{queue: []*fakeCap{gdi}}).make, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(dxgiRetry)
+	c.Next(time.Millisecond)
+	if trial.closed || gdi.closed {
+		t.Fatal("pending trial or GDI closed early")
+	}
+	c.Close()
+	if !trial.closed || !gdi.closed {
+		t.Fatalf("Close: trial closed = %v, GDI closed = %v", trial.closed, gdi.closed)
 	}
 }

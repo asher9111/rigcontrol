@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"rigcontrol/internal/clipboard"
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/screen"
@@ -152,7 +153,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 }
 
 // liveServer starts a node with fl and two monitors, and a viewer server on it.
-func liveServer(t *testing.T, fl *fakeLive, clip LocalClipboard) (*Server, string, *http.Cookie) {
+func liveServer(t *testing.T, fl *fakeLive, clip clipboard.Text) (*Server, string, *http.Cookie) {
 	t.Helper()
 	n := testenv.StartNode(t, "astrorig", service.WithDesktop(monDesktop{mons: twoMonitors}), service.WithLive(fl))
 	s, u, _, _ := startServerWith(t, n.Cfg, func(o *Options) { o.Clipboard = clip })
@@ -400,7 +401,7 @@ func TestSession_StreamErrorRefreshesRects(t *testing.T) {
 	fl := &fakeLive{stream: b.Bytes()}
 	cd := &countDesktop{mons: twoMonitors}
 	n := testenv.StartNode(t, "astrorig", service.WithDesktop(cd), service.WithLive(fl))
-	_, u, _, _ := startServer(t, n.Cfg, true)
+	s, u, _, _ := startServer(t, n.Cfg, true)
 	base, cookie := session(t, u)
 	hdr := map[string]string{"Origin": base}
 	move := `{"monitor":0,"events":[{"kind":"move","nx":0,"ny":0}]}`
@@ -414,10 +415,13 @@ func TestSession_StreamErrorRefreshesRects(t *testing.T) {
 	if got := cd.n() - c0; got != 1 {
 		t.Fatalf("%d SysInfo calls for two batches, want 1 (cached)", got)
 	}
-	cd.set([]desktop.Monitor{{Index: 0, Rect: desktop.Rect{X: 100, Y: 50, W: 1280, H: 720}, Primary: true}})
+	newRect := desktop.Rect{X: 100, Y: 50, W: 1280, H: 720}
+	cd.set([]desktop.Monitor{{Index: 0, Rect: newRect, Primary: true}})
 	if resp, body := do(t, "GET", base+"/api/m/astrorig/stream?monitor=0", cookie, "", nil); resp.StatusCode != 200 || body != b.String() {
 		t.Fatalf("stream: %d %q", resp.StatusCode, body)
 	}
+	// The 'E' starts a refresh in the background (input never waits on it).
+	waitFor(t, "rects refreshed after the stream's 'E'", func() bool { return cachedRect(s, "astrorig", 0) == newRect })
 	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
 		t.Fatalf("%d %s", resp.StatusCode, body)
 	}
@@ -467,5 +471,186 @@ func TestSession_SASRoute(t *testing.T) {
 	case <-sent:
 	default:
 		t.Fatal("SAS not sent")
+	}
+}
+
+// cachedRect is the session cache's rect for monitor (zero when unknown).
+func cachedRect(s *Server, m string, monitor int) desktop.Rect {
+	ls := s.liveFor(m)
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	r, _ := monitorAt(ls.mons, monitor)
+	return r
+}
+
+// blockDesktop's Monitors (asked by the node's SysInfo) blocks while gate is
+// set, and counts calls.
+type blockDesktop struct {
+	countDesktop
+	gmu  sync.Mutex
+	gate chan struct{}
+}
+
+func (d *blockDesktop) Monitors(ctx context.Context) ([]desktop.Monitor, error) {
+	d.gmu.Lock()
+	g := d.gate
+	d.gmu.Unlock()
+	d.mu.Lock()
+	d.calls++
+	d.mu.Unlock()
+	if g != nil {
+		select {
+		case <-g:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]desktop.Monitor(nil), d.mons...), nil
+}
+
+func (d *blockDesktop) setGate(g chan struct{}) { d.gmu.Lock(); d.gate = g; d.gmu.Unlock() }
+
+// A stale cached rect is served at once and refreshed in the background, one
+// refresh at a time: input never waits for a slow SysInfo.
+func TestSession_StaleRectRefreshesInBackground(t *testing.T) {
+	fl := &fakeLive{}
+	bd := &blockDesktop{countDesktop: countDesktop{mons: twoMonitors}}
+	n := testenv.StartNode(t, "astrorig", service.WithDesktop(bd), service.WithLive(fl))
+	s, u, _, _ := startServer(t, n.Cfg, true)
+	base, cookie := session(t, u)
+	hdr := map[string]string{"Origin": base}
+	move := `{"monitor":0,"events":[{"kind":"move","nx":0,"ny":0}]}`
+	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	c0 := bd.n()
+
+	ls := s.liveFor("astrorig")
+	ls.mu.Lock()
+	ls.monsAt = time.Now().Add(-rectsMaxAge - time.Second)
+	ls.mu.Unlock()
+	gate := make(chan struct{})
+	bd.setGate(gate)
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
+	for i := 0; i < 4; i++ {
+		start := time.Now()
+		if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
+			t.Fatalf("batch %d: %d %s", i, resp.StatusCode, body)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("batch %d waited %v for SysInfo", i, d)
+		}
+	}
+	waitFor(t, "background SysInfo", func() bool { return bd.n() == c0+1 })
+	time.Sleep(50 * time.Millisecond)
+	if got := bd.n() - c0; got != 1 {
+		t.Fatalf("%d SysInfo calls during one stale period, want 1", got)
+	}
+	// The refresh lands; later batches use the new layout.
+	newRect := desktop.Rect{X: 100, Y: 50, W: 1280, H: 720}
+	bd.set([]desktop.Monitor{{Index: 0, Rect: newRect, Primary: true}})
+	close(gate)
+	waitFor(t, "refreshed rect", func() bool { return cachedRect(s, "astrorig", 0) == newRect })
+	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	waitFor(t, "6 moves", func() bool { ins := fl.inputs(); return len(ins) == 1 && len(ins[0].events()) == 6 })
+	if ev := fl.inputs()[0].events()[5]; ev.X != 100 || ev.Y != 50 {
+		t.Fatalf("after the refresh: %+v", ev)
+	}
+	if got := bd.n() - c0; got != 1 {
+		t.Fatalf("%d SysInfo calls, want 1", got)
+	}
+}
+
+// The stream's 'H' header carries the exact rect the capturer uses; it
+// updates the session's cache without a SysInfo call.
+func TestSession_StreamHeaderUpdatesRect(t *testing.T) {
+	var b bytes.Buffer
+	w := screen.NewWriter(&b)
+	_ = w.Header(screen.Header{Rect: image.Rect(100, 50, 1380, 770), Monitor: 0})
+	_ = w.Keepalive()
+	fl := &fakeLive{stream: b.Bytes()}
+	cd := &countDesktop{mons: twoMonitors}
+	n := testenv.StartNode(t, "astrorig", service.WithDesktop(cd), service.WithLive(fl))
+	_, u, _, _ := startServer(t, n.Cfg, true)
+	base, cookie := session(t, u)
+	hdr := map[string]string{"Origin": base}
+	move := `{"monitor":0,"events":[{"kind":"move","nx":0,"ny":0}]}`
+	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	c0 := cd.n()
+	if resp, body := do(t, "GET", base+"/api/m/astrorig/stream?monitor=0", cookie, "", nil); resp.StatusCode != 200 || body != b.String() {
+		t.Fatalf("stream: %d %q", resp.StatusCode, body)
+	}
+	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, move, hdr); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	waitFor(t, "2 moves", func() bool { ins := fl.inputs(); return len(ins) == 1 && len(ins[0].events()) == 2 })
+	if ev := fl.inputs()[0].events()[1]; ev.X != 100 || ev.Y != 50 {
+		t.Fatalf("the header's rect was not used: %+v", ev)
+	}
+	if got := cd.n() - c0; got != 0 {
+		t.Fatalf("%d SysInfo calls, want 0", got)
+	}
+}
+
+// A mouseup must never be lost (a button would stay held on the rig): when
+// the monitor can't be resolved it is sent at the last pointer position.
+func TestSession_MouseupSurvivesUnknownMonitor(t *testing.T) {
+	fl := &fakeLive{}
+	_, base, cookie := liveServer(t, fl, &fakeClip{})
+	hdr := map[string]string{"Origin": base}
+	if resp, body := do(t, "POST", base+"/api/m/astrorig/input", cookie, `{"monitor":0,"events":[{"kind":"mousedown","nx":0.5,"ny":0.5,"button":"left"}]}`, hdr); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	if resp, _ := do(t, "POST", base+"/api/m/astrorig/input", cookie, `{"monitor":99,"events":[{"kind":"move","nx":0,"ny":0},{"kind":"mousedown","nx":0,"ny":0,"button":"right"},{"kind":"mouseup","nx":0,"ny":0,"button":"left"},{"kind":"keyup","scan":30}]}`, hdr); resp.StatusCode != 400 {
+		t.Fatalf("batch on a missing monitor: %d", resp.StatusCode)
+	}
+	want := []desktop.InputEvent{
+		{Kind: "mousedown", X: 960, Y: 540, Button: "left"},
+		{Kind: "mouseup", X: 960, Y: 540, Button: "left"},
+		{Kind: "keyup", Scan: 30},
+	}
+	waitFor(t, "3 events", func() bool { ins := fl.inputs(); return len(ins) == 1 && len(ins[0].events()) >= 3 })
+	got := fl.inputs()[0].events()
+	if len(got) != len(want) {
+		t.Fatalf("events %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("event %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestFrameTracker_DecodesHeaderAcrossReads(t *testing.T) {
+	var b bytes.Buffer
+	w := screen.NewWriter(&b)
+	want := screen.Header{Rect: image.Rect(-1920, 10, 0, 1090), Monitor: 1}
+	_ = w.Header(want)
+	_ = w.Frame(screen.Frame{Seq: 1, Tiles: []screen.Tile{{W: 1, H: 1, Format: screen.FormatJPEG, Data: []byte("HHHHH")}}})
+	_ = w.Keepalive()
+	for _, step := range []int{1, 2, 7, 1000} {
+		var got []screen.Header
+		tr := frameTracker{onHeader: func(h screen.Header) { got = append(got, h) }}
+		for p := b.Bytes(); len(p) > 0; p = p[min(step, len(p)):] {
+			tr.feed(p[:min(step, len(p))])
+		}
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("step %d: headers %+v, want [%+v]", step, got, want)
+		}
+		if tr.last != screen.TypeKeepalive {
+			t.Fatalf("step %d: last %q", step, tr.last)
+		}
 	}
 }

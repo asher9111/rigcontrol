@@ -455,13 +455,18 @@ func (s *Service) query(ctx context.Context) []discovery.Found {
 // newPeerHTTPServer is the peer API's HTTP server. Idle connections and slow
 // request headers are reaped; there is deliberately no ReadTimeout or
 // WriteTimeout, which would cut off long transfers and follow streams (an
-// open HTTP/2 stream keeps its connection from being idle).
+// open HTTP/2 stream keeps its connection from being idle). Instead, an
+// HTTP/2 connection that has been silent for 15 s is pinged and closed when
+// no answer comes within 10 s: a viewer whose link dropped (Wi-Fi off) is
+// noticed within ~25 s, which ends its live input stream so the rig
+// releases every key and button still held.
 func newPeerHTTPServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
 	return &http.Server{
 		Handler:           h,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		HTTP2:             &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
 		ErrorLog:          log.New(io.Discard, "", 0), // rejected handshakes are expected
 	}
 }

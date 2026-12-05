@@ -12,6 +12,21 @@ export function tileType(fmt) {
   return fmt === 2 ? 'image/png' : 'image/jpeg';
 }
 
+// paintTiles draws a frame's decoded tiles (res: Promise.allSettled results,
+// in tile order) when the frame is fresh, and closes every bitmap. It returns
+// false when a fresh frame had a tile that failed to decode: that region of
+// the picture is now stale, and only a new stream (which starts with a whole
+// image) fixes it.
+export function paintTiles(res, tiles, fresh, draw) {
+  let complete = true;
+  res.forEach((r, i) => {
+    if (r.status !== 'fulfilled') { complete = !fresh && complete; return; }
+    if (fresh) draw(r.value, tiles[i].x, tiles[i].y);
+    r.value.close();
+  });
+  return complete;
+}
+
 export class FrameParser {
   constructor() {
     this.hdr = new Uint8Array(5);
