@@ -89,6 +89,7 @@ type deps struct {
 	sas      func() error    // nil: Ctrl+Alt+Del answers not_service
 	updater  peerapi.Updater // nil: the real one, built in Start
 	exeSHA   func() string   // nil: update.OwnSHA
+	firewall func() bool     // nil: /local/self does not report the firewall
 }
 
 // Option customises Start.
@@ -124,6 +125,10 @@ func WithUpdater(u peerapi.Updater) Option { return func(d *deps) { d.updater = 
 // WithExeSHA replaces the running exe's SHA-256 that the node reports
 // (GET /v1/version, /local/self). Tests use it to fake an update's outcome.
 func WithExeSHA(f func() string) Option { return func(d *deps) { d.exeSHA = f } }
+
+// WithFirewallCheck sets what reports whether this PC's firewall rules for
+// RigControl are in place (service mode: firewall.Present), for /local/self.
+func WithFirewallCheck(f func() bool) Option { return func(d *deps) { d.firewall = f } }
 
 // newDeps applies options over the foreground defaults: sysinfo.New(),
 // desktop.NewLocal() (also the Live) and no Launcher.
@@ -235,6 +240,7 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	opts := localapi.Options{
 		Name: s.name, Trust: s.trust, Peers: s.peers, Server: s.server, Pool: s.pool,
 		Audit: s.audit, Addr: s.addr, Addrs: s.lanAddrs, DefaultPort: defaultPort(cfg.Port),
+		FirewallOK:    d.firewall,
 		OnTrustChange: s.trustChanged,
 	}
 	if cfg.DiscoveryPort != 0 {

@@ -1,5 +1,5 @@
 import { api, apiJSON, el, fmtBytes, fmtDuration, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
-import { formatCode, splitLines, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, pausedNote, newRequestIDs, endMessage, confirmQuestion } from './pairing.js';
+import { formatCode, splitLines, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, pausedNote, newRequestIDs, endMessage, confirmQuestion, searchHelp } from './pairing.js';
 
 const POLL_MS = 5000;
 const LOW_FREE = 0.1; // a disk with less than 10 % free turns amber
@@ -23,6 +23,9 @@ const st = {
   thumbUrl: '',
   busy: false,
   nearby: [],
+  nearbyOK: false,  // the last nearby refresh reached the node
+  nearbyRounds: 0,  // nearby refreshes that reached the node (searchHelp says "Looking" at first)
+  self: null,       // /api/self, for searchHelp (null = not known)
   member: null,     // this PC is in a group (null = not known yet)
   lastReq: 0,       // when join requests were last asked for
   seenReq: new Set(), // request ids already noticed (for the taskbar flash)
@@ -405,6 +408,16 @@ const isMember = () => (st.member === null ? st.machines.length > 1 : st.member)
 function renderNearby() {
   const box = $('nearby');
   const v = nearbyView(st.nearby, isMember());
+  // A PC in no group that has found no other PC says so, and what to check, rather than nothing.
+  if (!isMember() && v.joins.length === 0 && st.nearbyOK) {
+    const h = searchHelp(st.nearbyRounds, st.self);
+    box.hidden = false;
+    box.replaceChildren(
+      el('div', { class: 'lbl' }, 'RigControl PCs on your network'),
+      el('div', { class: 'nbsearch' }, h.title),
+      h.tips.length ? el('ul', { class: 'note nbtips' }, h.tips.map((t) => el('li', {}, t))) : null);
+    return;
+  }
   box.hidden = v.joins.length === 0 && v.notes.length === 0;
   if (box.hidden) { box.replaceChildren(); return; }
   box.replaceChildren(
@@ -420,13 +433,17 @@ async function refreshNearby() {
   if (document.hidden) return;
   await once('nearby', async () => {
     try {
-      st.member = !!(await apiJSON('GET', '/api/self')).group?.member;
-    } catch (e) { /* keep what was known */ }
+      st.self = await apiJSON('GET', '/api/self');
+      st.member = !!st.self.group?.member;
+    } catch (e) { st.self = null; /* keep what was known of member */ }
     try {
       st.nearby = await apiJSON('GET', '/api/nearby');
+      st.nearbyOK = true;
+      st.nearbyRounds++;
     } catch (e) {
       if (e.code === 'aborted') return;
       st.nearby = []; // not worth a status-line error: the PC list reports a node that is down
+      st.nearbyOK = false;
     }
     renderNearby();
   });

@@ -40,13 +40,48 @@ func (f *fake) adds() [][]string {
 	return a
 }
 
-func TestEnsureExistingRulesUntouched(t *testing.T) {
+func (f *fake) sets() [][]string {
+	var a [][]string
+	for _, c := range f.calls {
+		if c[3] == "set" {
+			a = append(a, c)
+		}
+	}
+	return a
+}
+
+// Rules from before 0.3.4 were Private-only: existing rules are set to every
+// network type (local subnet only), quietly.
+func TestEnsureWidensExistingRules(t *testing.T) {
 	f := &fake{existing: map[string]bool{"RigControl TCP 47800": true, "RigControl UDP 47801": true}}
 	f.install(t)
 	var out, errb bytes.Buffer
 	Ensure(47800, 47801, &out, &errb)
 	if len(f.adds()) != 0 || out.Len() != 0 || errb.Len() != 0 {
 		t.Fatalf("adds=%v out=%q err=%q", f.adds(), out.String(), errb.String())
+	}
+	want := [][]string{
+		{"netsh", "advfirewall", "firewall", "set", "rule", "name=RigControl TCP 47800", "new", "profile=any", "remoteip=localsubnet"},
+		{"netsh", "advfirewall", "firewall", "set", "rule", "name=RigControl UDP 47801", "new", "profile=any", "remoteip=localsubnet"},
+	}
+	got := f.sets()
+	if len(got) != len(want) {
+		t.Fatalf("sets = %q", got)
+	}
+	for i := range want {
+		if strings.Join(got[i], "|") != strings.Join(want[i], "|") {
+			t.Fatalf("set %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestEnsureWidenFailureWarns(t *testing.T) {
+	f := &fake{existing: map[string]bool{"RigControl TCP 47800": true}, addCode: 1, addOut: "boom"}
+	f.install(t)
+	var out, errb bytes.Buffer
+	Ensure(47800, 0, &out, &errb)
+	if !strings.Contains(errb.String(), "cannot update rule RigControl TCP 47800") || !strings.Contains(errb.String(), "boom") || out.Len() != 0 {
+		t.Fatalf("out=%q err=%q", out.String(), errb.String())
 	}
 }
 
@@ -56,12 +91,12 @@ func TestEnsureAddsMissingRules(t *testing.T) {
 	var out, errb bytes.Buffer
 	Ensure(47800, 47801, &out, &errb)
 	want := []string{"netsh", "advfirewall", "firewall", "add", "rule", "name=RigControl TCP 47800",
-		"dir=in", "action=allow", "protocol=TCP", "localport=47800", "profile=private", "remoteip=localsubnet"}
+		"dir=in", "action=allow", "protocol=TCP", "localport=47800", "profile=any", "remoteip=localsubnet"}
 	adds := f.adds()
 	if len(adds) != 1 || strings.Join(adds[0], "|") != strings.Join(want, "|") {
 		t.Fatalf("adds = %v", adds)
 	}
-	if out.String() != "firewall: added rule RigControl TCP 47800 (Private, local subnet)\n" || errb.Len() != 0 {
+	if out.String() != "firewall: added rule RigControl TCP 47800 (all networks, local subnet only)\n" || errb.Len() != 0 {
 		t.Fatalf("out=%q err=%q", out.String(), errb.String())
 	}
 }
@@ -140,8 +175,8 @@ func TestEnsureNotElevatedExistingRuleSilent(t *testing.T) {
 	elevated = func() bool { return false }
 	var errb bytes.Buffer
 	Ensure(47800, 0, &bytes.Buffer{}, &errb)
-	if errb.Len() != 0 {
-		t.Fatalf("err=%q", errb.String())
+	if errb.Len() != 0 || len(f.sets()) != 0 {
+		t.Fatalf("err=%q sets=%q", errb.String(), f.sets())
 	}
 }
 

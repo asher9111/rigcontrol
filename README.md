@@ -147,12 +147,14 @@ entry; if the old installation might still exist, `rc group revoke` it first.
 
 Nodes use TCP 47800 (the peer API) and UDP 47801 (discovery). `rc service
 install` adds the inbound rules `RigControl TCP 47800` and `RigControl UDP
-47801` (Private profile, local subnet only). You do not need to do anything.
+47801` (every network type, local subnet only: it works whether Windows calls
+your network Private or Public; nobody gets in without being paired). You do
+not need to do anything. If the viewer finds no other PC, it says what to check.
 If a rule is ever missing, `rc service status` shows it, and running
 `rc service install` again fixes it. Last resort, from an administrator console:
 
-    netsh advfirewall firewall add rule name="RigControl TCP 47800" dir=in action=allow protocol=TCP localport=47800 profile=private remoteip=localsubnet
-    netsh advfirewall firewall add rule name="RigControl UDP 47801" dir=in action=allow protocol=UDP localport=47801 profile=private remoteip=localsubnet
+    netsh advfirewall firewall add rule name="RigControl TCP 47800" dir=in action=allow protocol=TCP localport=47800 profile=any remoteip=localsubnet
+    netsh advfirewall firewall add rule name="RigControl UDP 47801" dir=in action=allow protocol=UDP localport=47801 profile=any remoteip=localsubnet
 
 ### Defender / SmartScreen
 

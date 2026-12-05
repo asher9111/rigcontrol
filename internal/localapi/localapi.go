@@ -64,6 +64,10 @@ type Options struct {
 	Addrs func() []string
 	// DefaultPort is used for addresses given without a port.
 	DefaultPort int
+	// FirewallOK, when non-nil, reports whether this PC's firewall rules for
+	// RigControl are in place; /local/self passes it on (checked at most
+	// once a minute) so the viewer can say why no other PC shows up.
+	FirewallOK func() bool
 	// Query, when non-nil, runs an active discovery query for /local/machines.
 	Query func(ctx context.Context) []discovery.Found
 	// OnTrustChange is called after the group CA changes (create, join,
@@ -89,13 +93,17 @@ type API struct {
 	syncing  map[string]bool      // revocation sync in flight by fingerprint
 	joins    map[string]*joinWait // joins this PC is making, by request id
 	joining  int                  // /local/pair/join requests in progress
+
+	now  func() time.Time // the clock (tests replace it)
+	fwAt time.Time        // when FirewallOK was last asked
+	fwOK bool             // its answer
 }
 
 // New returns the API; call Serve to accept connections.
 func New(o Options) *API {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &API{
-		o: o, mux: http.NewServeMux(), ctx: ctx, cancel: cancel,
+		o: o, mux: http.NewServeMux(), ctx: ctx, cancel: cancel, now: time.Now,
 		fresh: map[net.Conn]bool{}, seen: map[string]sighting{}, verified: map[string]time.Time{}, syncing: map[string]bool{},
 		joins: map[string]*joinWait{},
 	}
@@ -220,6 +228,31 @@ type selfResp struct {
 	// PairPausedUntil is set while join requests to this PC are paused
 	// (several were dropped half-way, as a relay would).
 	PairPausedUntil *time.Time `json:"pair_paused_until,omitempty"`
+	// FirewallOK says whether RigControl's firewall rules are in place;
+	// absent when not checked (not the installed service).
+	FirewallOK *bool `json:"firewall_ok,omitempty"`
+}
+
+// firewallEvery is how long a firewall check's answer is reused.
+const firewallEvery = time.Minute
+
+// firewallOK asks Options.FirewallOK, at most once per firewallEvery (it
+// runs netsh); nil when there is no check.
+func (a *API) firewallOK() *bool {
+	if a.o.FirewallOK == nil {
+		return nil
+	}
+	a.mu.Lock()
+	now := a.now()
+	ok, fresh := a.fwOK, !a.fwAt.IsZero() && now.Sub(a.fwAt) < firewallEvery
+	a.mu.Unlock()
+	if !fresh {
+		ok = a.o.FirewallOK() // outside the lock: netsh takes a while
+		a.mu.Lock()
+		a.fwOK, a.fwAt = ok, now
+		a.mu.Unlock()
+	}
+	return &ok
 }
 
 // selfAddrs returns where other PCs can reach this node, best first, and the
@@ -250,6 +283,7 @@ func (a *API) self() selfResp {
 	if t := a.pairPausedUntil(); !t.IsZero() {
 		out.PairPausedUntil = &t
 	}
+	out.FirewallOK = a.firewallOK()
 	return out
 }
 

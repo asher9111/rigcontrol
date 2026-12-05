@@ -11,7 +11,9 @@ item when the expected result happens.
    Expect: steps listed, no errors; `rc service status` says installed and
    answering; `rc` works from a new console on any folder (it is on the PATH).
 2. [ ] Firewall: `netsh advfirewall firewall show rule name=all | findstr RigControl`.
-   Expect: `RigControl TCP 47800` and `RigControl UDP 47801`, Private profile.
+   Expect: `RigControl TCP 47800` and `RigControl UDP 47801`, profiles
+   Domain,Private,Public, remote IP LocalSubnet. A PC updated from 0.3.3 or
+   older (Private only) shows the same after the service restarts.
 3. [ ] Join the group: main PC `rc group create`, `rc group pair`; rig
    `rc group join <main-ip> <code>`; then `rc machines`. `[2 PCs]`
    Expect: both machines online.
@@ -257,6 +259,17 @@ Two PCs with RigControl installed, neither in a group (or the new one in none).
     host's viewer shows "Join requests are paused until HH:MM - something on
     your network kept starting join requests and dropping them." (a wrong code
     in `rc group allow` is only refused, it does not pause). `[2 PCs]`
+67f. [ ] Nothing found: on a PC in no group, with no other RigControl PC on
+    the network (or the other one switched off), open the viewer. Expect:
+    "Looking for your other RigControl PCs..." for about 10 s, then "No other
+    RigControl PCs found yet - still looking." with what to check, including
+    this PC's address and version. Switch the other PC on: it appears with a
+    Join button within about 30 s. With the Wi-Fi off: "This PC isn't
+    connected to a network." Delete the rule `RigControl UDP 47801` and wait
+    a minute: the list starts with "Windows Firewall isn't open for
+    RigControl on this PC" (run the setup again to put it back). `[2 PCs]`
+67g. [ ] Public network: set this PC's network to Public in Windows Settings.
+    Expect: the PCs still see each other and connect. `[2 PCs]`
 68. [ ] Deny: repeat 67 on a fresh PC and click Deny. Expect: "<host> said
     no." on the joiner, no group change. `[2 PCs]`
 69. [ ] Expiry: send a request and answer nothing for 10 minutes. Expect: the

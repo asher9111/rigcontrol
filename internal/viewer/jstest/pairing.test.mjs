@@ -146,3 +146,47 @@ test('joinResult: a joiner that began managing its own group, and already_in_gro
   assert.equal(joinResult({ outcome: 'error', error: { code: 'exists', message: 'name taken' } }, 'desk').text, 'name taken');
   assert.equal(joinResult({ outcome: 'error', error: { code: 'already_in_group', message: 'x' } }, 'desk').text, 'This PC is already in a group.');
 });
+
+const { searchHelp, LOOKING_ROUNDS } = await loadUI('pairing.js');
+
+test('searchHelp says "Looking" before it has looked for long', () => {
+  const self = { version: '0.3.4', addrs: ['192.168.0.10:47800'], firewall_ok: true };
+  for (let r = 0; r < LOOKING_ROUNDS; r++) {
+    const h = searchHelp(r, self);
+    assert.match(h.title, /^Looking for your other RigControl PCs/);
+    assert.deepEqual(h.tips, []);
+  }
+  assert.match(searchHelp(LOOKING_ROUNDS, self).title, /^No other RigControl PCs found yet/);
+});
+
+test('searchHelp lists what to check, with this PC\'s address and version', () => {
+  const h = searchHelp(LOOKING_ROUNDS, { version: '0.3.4', addrs: ['[fe80::1]:47800', '192.168.0.10:47800'], firewall_ok: true });
+  assert.equal(h.title, 'No other RigControl PCs found yet \u2014 still looking.');
+  const all = h.tips.join('\n');
+  assert.match(all, /switched on, with RigControl installed/);
+  assert.match(all, /this one has 0\.3\.4/);
+  assert.match(all, /This PC\u2019s address is 192\.168\.0\.10;/); // the IPv4 one, without the port
+  assert.match(all, /Guest Wi-Fi/);
+  assert.match(all, /ESET, Kaspersky, Norton/);
+  assert.doesNotMatch(all, /Windows Firewall/);
+});
+
+test('searchHelp puts a missing firewall rule first', () => {
+  const h = searchHelp(LOOKING_ROUNDS, { version: '0.3.4', addrs: ['192.168.0.10:47800'], firewall_ok: false });
+  assert.equal(h.tips[0], 'Windows Firewall isn\u2019t open for RigControl on this PC. Run the RigControl setup again to fix it.');
+});
+
+test('searchHelp says when this PC has no network at all', () => {
+  const h = searchHelp(LOOKING_ROUNDS, { version: '0.3.4', addrs: [], firewall_ok: true });
+  assert.equal(h.title, 'This PC isn\u2019t connected to a network.');
+  assert.equal(h.tips.length, 1);
+  assert.match(h.tips[0], /home Wi-Fi or router/);
+});
+
+test('searchHelp without /api/self claims nothing it does not know', () => {
+  const h = searchHelp(LOOKING_ROUNDS, null);
+  assert.equal(h.title, 'No other RigControl PCs found yet \u2014 still looking.');
+  const all = h.tips.join('\n');
+  assert.doesNotMatch(all, /address is|this one has|Windows Firewall/);
+  assert.match(all, /same router/);
+});

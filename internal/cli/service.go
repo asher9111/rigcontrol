@@ -288,7 +288,11 @@ func loadConfig(opts *Options) (config.Config, error) {
 }
 
 func runService(ctx context.Context, cmd *cobra.Command, opts *Options, cfg config.Config, withFirewall bool) error {
-	svc, err := service.Start(ctx, cfg)
+	var so []service.Option
+	if withFirewall {
+		so = append(so, firewallCheck(cfg))
+	}
+	svc, err := service.Start(ctx, cfg, so...)
 	if err != nil {
 		return err
 	}
@@ -330,6 +334,12 @@ func serviceOptions(sup *winsvc.Supervisor) []service.Option {
 		service.WithLive(agent),
 		service.WithSAS(sas.Send),
 	}
+}
+
+// firewallCheck lets /local/self report whether cfg's firewall rules exist
+// (read-only: netsh show rule).
+func firewallCheck(cfg config.Config) service.Option {
+	return service.WithFirewallCheck(func() bool { return firewall.Present(cfg.Port, cfg.DiscoveryPort) })
 }
 
 // runAsService runs the node under the SCM. Stderr goes nowhere in service
@@ -382,7 +392,11 @@ func serveUnderSCM(opts *Options, withFirewall bool, lw io.Writer) error {
 	sup.ActiveSession = agentSession
 	start := func(ctx context.Context) (func() error, error) {
 		sup.Start(ctx)
-		svc, err := service.Start(ctx, cfg, serviceOptions(sup)...)
+		so := serviceOptions(sup)
+		if withFirewall {
+			so = append(so, firewallCheck(cfg))
+		}
+		svc, err := service.Start(ctx, cfg, so...)
 		if err != nil {
 			sup.Stop()
 			return nil, err

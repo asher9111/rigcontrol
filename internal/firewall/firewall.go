@@ -28,9 +28,13 @@ type rule struct {
 }
 
 // Ensure adds the inbound allow rules for the peer API (TCP port) and
-// discovery (UDP discoveryPort, skipped when 0) that are missing. Existing
-// rules are never modified. It never fails startup: problems are reported on
-// errw, and added rules on out.
+// discovery (UDP discoveryPort, skipped when 0) that are missing, for every
+// network type (Windows' Public/Private label does not matter: pairing and
+// certificates are what keep strangers out) but only from the local subnet.
+// Rules that exist are set to that scope again when elevated (rules from
+// before 0.3.4 were Private-only); a non-elevated console leaves them as they
+// are. It never fails startup: problems are reported on errw, and added rules
+// on out.
 func Ensure(port, discoveryPort int, out, errw io.Writer) {
 	if !supported || run == nil || port == 0 {
 		return
@@ -42,6 +46,9 @@ func Ensure(port, discoveryPort int, out, errw io.Writer) {
 			return
 		}
 		if exists {
+			if elevated == nil || elevated() {
+				widen(r, errw)
+			}
 			continue
 		}
 		if elevated != nil && !elevated() {
@@ -50,7 +57,7 @@ func Ensure(port, discoveryPort int, out, errw io.Writer) {
 		}
 		addOut, code, err := run("netsh", "advfirewall", "firewall", "add", "rule",
 			"name="+r.name, "dir=in", "action=allow", "protocol="+r.protocol,
-			fmt.Sprintf("localport=%d", r.port), "profile=private", "remoteip=localsubnet")
+			fmt.Sprintf("localport=%d", r.port), "profile="+profiles, "remoteip=localsubnet")
 		switch {
 		case err != nil:
 			fmt.Fprintf(errw, "firewall: cannot add rule %s: %v\n", r.name, err)
@@ -59,8 +66,24 @@ func Ensure(port, discoveryPort int, out, errw io.Writer) {
 		case code != 0:
 			fmt.Fprintf(errw, "firewall: cannot add rule %s: netsh exited %d: %s\n", r.name, code, strings.TrimSpace(string(addOut)))
 		default:
-			fmt.Fprintf(out, "firewall: added rule %s (Private, local subnet)\n", r.name)
+			fmt.Fprintf(out, "firewall: added rule %s (all networks, local subnet only)\n", r.name)
 		}
+	}
+}
+
+// profiles is the rules' network types: all of them.
+const profiles = "any"
+
+// widen sets an existing rule's scope to every network type, local subnet
+// only (idempotent; quiet unless it fails).
+func widen(r rule, errw io.Writer) {
+	out, code, err := run("netsh", "advfirewall", "firewall", "set", "rule", "name="+r.name,
+		"new", "profile="+profiles, "remoteip=localsubnet")
+	switch {
+	case err != nil:
+		fmt.Fprintf(errw, "firewall: cannot update rule %s: %v\n", r.name, err)
+	case code != 0:
+		fmt.Fprintf(errw, "firewall: cannot update rule %s: netsh exited %d: %s\n", r.name, code, strings.TrimSpace(string(out)))
 	}
 }
 

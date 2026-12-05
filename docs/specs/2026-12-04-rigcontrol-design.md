@@ -160,8 +160,12 @@ secure desktop and in some VMs). Multi-monitor aware.
 - Peer API: **HTTP/2 over mTLS on TCP 47800** (my call — stdlib, multiplexed, streaming bodies, easy
   resume via ranges). Port configurable.
 - **LAN-only**: the service refuses connections from non-private addresses (allows RFC1918, link-local,
-  loopback, plus an explicit allowlist in config). Installer adds a Windows Firewall rule scoped to
-  "Local subnet".
+  loopback, plus an explicit allowlist in config). Installer adds Windows Firewall rules scoped to
+  "Local subnet", for every network type (Domain, Private and Public: Windows' label for the network
+  does not matter, the pairing and certificates keep strangers out; rules from before 0.3.4 are widened
+  when the service starts). A viewer on a PC in no group that finds no other PC says "Looking..." for
+  about 10 s, then lists what to check in plain words (this PC's address and version, same router, guest
+  Wi-Fi, an antivirus firewall; first, when /local/self's `firewall_ok` is false, that the rules are missing).
 - Discovery: UDP broadcast on 47801; members answer with a beacon signed by their key (name, fingerprint,
   addresses, port, version). Unsigned / non-member beacons are shown only as "unpaired RigControl found".
 - Known peers cached in config with last-known address; `rc add <ip-or-host>` for networks where

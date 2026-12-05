@@ -129,3 +129,32 @@ export function endMessage(prev, machines, now) {
 export function confirmQuestion(host, code) {
   return 'Did you click Allow on ' + host + ' for code ' + formatCode(code) + '?';
 }
+
+// LOOKING_ROUNDS is how many nearby refreshes (10 s apart) say "Looking…" before searchHelp explains.
+export const LOOKING_ROUNDS = 2;
+
+const RSQ = String.fromCharCode(8217); // ’
+
+// searchHelp says what the "on your network" section shows while this PC, in no group, has found
+// no other RigControl PC: "Looking…" for the first rounds, then what to check, in plain words.
+// self is /api/self (null when unknown: then nothing is claimed about this PC).
+export function searchHelp(rounds, self) {
+  if (rounds < LOOKING_ROUNDS) return { title: 'Looking for your other RigControl PCs' + String.fromCharCode(8230), tips: [] };
+  const addrs = (self && self.addrs) || [];
+  if (self && addrs.length === 0) {
+    return { title: 'This PC isn' + RSQ + 't connected to a network.', tips: ['Connect it to your home Wi-Fi or router (a cable works too). RigControl keeps looking.'] };
+  }
+  const v4 = addrs.map((a) => a.replace(/:\d+$/, '')).find((h) => /^\d+\.\d+\.\d+\.\d+$/.test(h));
+  const tips = [];
+  if (self && self.firewall_ok === false) {
+    tips.push('Windows Firewall isn' + RSQ + 't open for RigControl on this PC. Run the RigControl setup again to fix it.');
+  }
+  tips.push('Is the other PC switched on, with RigControl installed? Use the same version on every PC' +
+    (self && self.version ? ' (this one has ' + self.version + ')' : '') + '.');
+  tips.push('Both PCs must be connected to the same router.' + (v4
+    ? ' This PC' + RSQ + 's address is ' + v4 + '; the other PC shows its own address here, and the first three numbers usually match.'
+    : ''));
+  tips.push('Guest Wi-Fi keeps devices apart: connect both PCs to your main Wi-Fi.');
+  tips.push('An antivirus with its own firewall (ESET, Kaspersky, Norton' + String.fromCharCode(8230) + ') can block RigControl: allow RigControl there.');
+  return { title: 'No other RigControl PCs found yet ' + DASH + ' still looking.', tips };
+}
