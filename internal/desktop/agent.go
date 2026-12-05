@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -52,6 +53,11 @@ type clipboardBody struct {
 	Text string `json:"text"`
 }
 
+// agentDrainTimeout bounds how long a stopping agent waits for its live
+// handlers (input sessions releasing held input, streams closing their
+// capturers).
+var agentDrainTimeout = 5 * time.Second
+
 // agentCallTimeout bounds each short AgentClient call, and the wait for the
 // response headers of a stream.
 var agentCallTimeout = 10 * time.Second
@@ -71,9 +77,14 @@ var agentCallTimeout = 10 * time.Second
 //
 // Errors are {"error":{"code","message"}}; code no_desktop is ErrNoDesktop,
 // too_large is clipboard.ErrTooLarge. The streams have no time limit.
+//
+// On return the live handlers have finished (at most agentDrainTimeout is
+// spent waiting): the process exits right after, and an input session must
+// first release what it holds, or a key pressed with SendInput stays down.
 func ServeAgent(ctx context.Context, ln net.Listener, d Desktop, opts AgentOptions) error {
+	var live handlerSet
 	srv := &http.Server{
-		Handler:           agentHandler(d, opts),
+		Handler:           agentHandler(d, opts, &live),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	stop := make(chan struct{})
@@ -86,13 +97,60 @@ func ServeAgent(ctx context.Context, ln net.Listener, d Desktop, opts AgentOptio
 		}
 	}()
 	err := srv.Serve(ln)
+	// Closing the connections ends the live handlers: their request
+	// contexts are cancelled and their reads and writes fail.
+	srv.Close()
+	live.wait(agentDrainTimeout)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
 }
 
-func agentHandler(d Desktop, opts AgentOptions) http.Handler {
+// handlerSet counts the running long-lived handlers so a stopping agent can
+// wait for them.
+type handlerSet struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{} // closed when n drops to 0
+}
+
+func (h *handlerSet) add() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.n == 0 {
+		h.idle = make(chan struct{})
+	}
+	h.n++
+}
+
+func (h *handlerSet) done() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.n--
+	if h.n == 0 {
+		close(h.idle)
+	}
+}
+
+// wait waits until no handler runs, or for at most timeout.
+func (h *handlerSet) wait(timeout time.Duration) {
+	h.mu.Lock()
+	idle := h.idle
+	busy := h.n > 0
+	h.mu.Unlock()
+	if !busy {
+		return
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-idle:
+	case <-t.C:
+	}
+}
+
+func agentHandler(d Desktop, opts AgentOptions, live *handlerSet) http.Handler {
 	open, clip := opts.OpenCapturer, opts.Clipboard
 	if open == nil {
 		open = screen.OpenCapturer
@@ -151,6 +209,8 @@ func agentHandler(d Desktop, opts AgentOptions) http.Handler {
 		writeImage(w, "image/jpeg", jpg, rect)
 	})
 	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+		live.add()
+		defer live.done()
 		o, err := StreamOptionsFromQuery(r.URL.Query())
 		if err != nil {
 			writeAgentError(w, err)
@@ -171,6 +231,8 @@ func agentHandler(d Desktop, opts AgentOptions) http.Handler {
 		_ = screen.Stream(r.Context(), c, o, screen.NewWriter(w))
 	})
 	mux.HandleFunc("POST /input/stream", func(w http.ResponseWriter, r *http.Request) {
+		live.add()
+		defer live.done()
 		rc := http.NewResponseController(w)
 		if err := rc.EnableFullDuplex(); err != nil {
 			writeAgentError(w, err)
@@ -413,11 +475,9 @@ func (c *AgentClient) open(ctx context.Context, method, path string, body io.Rea
 	if body != nil {
 		req.Header.Set("Content-Type", "application/x-ndjson")
 	}
-	var timedOut atomic.Bool
-	timer := time.AfterFunc(agentCallTimeout, func() { timedOut.Store(true); cancel() })
+	timer := time.AfterFunc(agentCallTimeout, cancel)
 	resp, err = c.hc.Do(req)
-	timer.Stop()
-	if timedOut.Load() {
+	if !timer.Stop() { // fired: ctx is cancelled
 		if err == nil {
 			resp.Body.Close()
 		}

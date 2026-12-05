@@ -156,7 +156,7 @@ func capture(ctx context.Context, monitor int) (*image.RGBA, Rect, error) {
 				return err
 			}
 			if monitor >= len(mons) {
-				return fmt.Errorf("desktop: monitor %d does not exist (have %d)", monitor, len(mons))
+				return badRequest("desktop: monitor %d does not exist (have %d)", monitor, len(mons))
 			}
 			rect = mons[monitor].Rect
 		}

@@ -27,6 +27,9 @@ type memDesktop struct {
 	thumbRect Rect
 	gotThumb  [2]int // monitor, maxw
 	inputs    []InputEvent
+	// releaseDelay slows keyup/mouseup down, so a test can tell whether
+	// someone waited for the release.
+	releaseDelay time.Duration
 }
 
 func (f *memDesktop) Monitors(context.Context) ([]Monitor, error) {
@@ -54,6 +57,12 @@ func (f *memDesktop) Thumbnail(_ context.Context, monitor, maxw int) ([]byte, Re
 }
 
 func (f *memDesktop) Input(_ context.Context, ev InputEvent) error {
+	if ev.Kind == "keyup" || ev.Kind == "mouseup" {
+		f.mu.Lock()
+		d := f.releaseDelay
+		f.mu.Unlock()
+		time.Sleep(d)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.inputs = append(f.inputs, ev)

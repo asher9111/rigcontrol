@@ -196,6 +196,37 @@ func TestAgentInputStream_OversizedLineEndsSession(t *testing.T) {
 	}
 }
 
+// When the agent is stopped (service stop or upgrade) it returns only after
+// live input sessions have released what they held: the process exits right
+// after, and a key left down by SendInput would stay down.
+func TestAgentStop_WaitsForInputRelease(t *testing.T) {
+	d := &memDesktop{releaseDelay: 300 * time.Millisecond}
+	op, clip := &fakeOpener{}, &fakeClipboard{}
+	name, done, cancel := startAgentWith(t, d, AgentOptions{OpenCapturer: op.open, Clipboard: clip})
+	c := NewAgentClient(pipeDialer(name))
+
+	w, err := c.InputStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, _ = io.WriteString(w, `{"kind":"keydown","scan":42}`+"\n")
+	d.waitEvents(t, 1)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeAgent = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("agent did not stop")
+	}
+	if got := d.events(); len(got) != 2 || got[1] != (InputEvent{Kind: "keyup", Scan: 42}) {
+		t.Fatalf("events when ServeAgent returned = %+v, want keydown and its release", got)
+	}
+}
+
 func TestAgentClipboard_GetSet(t *testing.T) {
 	name, _, clip := startLiveAgent(t, &memDesktop{})
 	c := NewAgentClient(pipeDialer(name))
@@ -308,5 +339,30 @@ func TestAgentStream_AgentLostIsNoDesktop(t *testing.T) {
 	}
 	if !errors.Is(err, ErrNoDesktop) {
 		t.Fatalf("read after the agent left = %v, want ErrNoDesktop", err)
+	}
+}
+
+// A stream waits at most agentCallTimeout for the agent's answer.
+func TestAgentStream_HeaderTimeout(t *testing.T) {
+	shortCallTimeout(t)
+	ln, name := testPipe(t)
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close() // accept, never answer
+		}
+	}()
+	c := NewAgentClient(pipeDialer(name))
+	start := time.Now()
+	_, err := c.Stream(context.Background(), screen.Options{FPS: 10})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stream err = %v, want a deadline error", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Stream took %s", d)
 	}
 }
