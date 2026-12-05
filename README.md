@@ -69,15 +69,17 @@ RigControl installed (above) and must be on the same network.
    (A PC that is already in a group is listed as "group of <its main PC>";
    Join then asks that main PC.)
 2. The new PC shows "Asking <main PC> to let this PC in. Check that <main PC>
-   shows the code **482 913**, then click Allow there."
+   shows the code **482 913** - click Allow there."
 3. On the main PC a window pops up: "**<new PC>** (192.168.1.23) wants to join
    your PCs. Code **482 913**." Check that the two codes are the same, then
    click **Allow** (or **Deny**). If the main PC's viewer is closed, the
    request waits for up to 10 minutes and pops up as soon as the viewer is
    opened. If the codes differ, click Deny.
-4. The new PC says "Done - this PC is now in your group." and both PCs list
-   each other within seconds. Deny, or no answer within 10 minutes, is also
-   reported on the new PC.
+4. The new PC now says "<main PC> approved. Does it still show the code
+   482 913?" Click **Yes, join** (or **No** to cancel). Then it says "Done -
+   this PC is now in your group." and both PCs list each other within
+   seconds. The main PC shows "Waiting for <new PC> to confirm..." until then.
+   Deny, a No, or no answer within 10 minutes is also reported on the new PC.
 
 The very first PC needs no set-up step: it becomes the group's main PC
 automatically when it first allows a PC in. Only the main PC (the one that

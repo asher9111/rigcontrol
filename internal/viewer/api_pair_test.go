@@ -101,7 +101,7 @@ func TestPair_JoinAllow(t *testing.T) {
 	if resp, _ := do(t, "POST", dbase+"/api/pair/requests/"+reqs[0].ID+"/allow", dcookie, "", nil); resp.StatusCode != 403 {
 		t.Fatalf("allow without Origin: %d", resp.StatusCode)
 	}
-	if resp, body := do(t, "POST", dbase+"/api/pair/requests/"+reqs[0].ID+"/allow", dcookie, "", hdr); resp.StatusCode != 200 {
+	if resp, body := do(t, "POST", dbase+"/api/pair/requests/"+reqs[0].ID+"/allow", dcookie, `{"code":"`+reqs[0].Code+`"}`, hdr); resp.StatusCode != 200 {
 		t.Fatalf("allow: %d %s", resp.StatusCode, body)
 	}
 	if ev := next(); ev.Outcome != "allowed" {
@@ -202,6 +202,18 @@ func TestPair_Validation(t *testing.T) {
 	r, body := do(t, "POST", base+"/api/pair/requests/nope/allow", cookie, "", hdr)
 	if r.StatusCode != 404 || !strings.Contains(body, `"error"`) {
 		t.Fatalf("unknown id: %d %s", r.StatusCode, body)
+	}
+	for _, a := range []string{"confirm", "decline"} {
+		if r, _ := do(t, "POST", base+"/api/pair/join/x/"+a, cookie, "", map[string]string{"Origin": "http://evil.test"}); r.StatusCode != 403 {
+			t.Fatalf("%s foreign origin: %d", a, r.StatusCode)
+		}
+		if r, _ := do(t, "GET", base+"/api/pair/join/x/"+a, cookie, "", nil); r.StatusCode != 405 {
+			t.Fatalf("GET %s: %d", a, r.StatusCode)
+		}
+		// Unknown id: the node's own answer comes through (never a viewer 2xx).
+		if r, body := do(t, "POST", base+"/api/pair/join/nope/"+a, cookie, "", hdr); r.StatusCode < 400 {
+			t.Fatalf("%s unknown id: %d %s", a, r.StatusCode, body)
+		}
 	}
 	if r, _ := do(t, "GET", base+"/api/pair/requests/x/allow", cookie, "", nil); r.StatusCode != 405 {
 		t.Fatalf("GET allow: %d", r.StatusCode)

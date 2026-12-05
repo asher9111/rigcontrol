@@ -37,6 +37,7 @@ export function joinResult(ev, host) {
     case 'denied': return { kind: 'no', text: h + ' said no.' };
     case 'expired': return { kind: 'no', text: 'No answer from ' + h + ' within 10 minutes.' };
     case 'replaced': return { kind: 'close', text: '' };
+    case 'declined': return { kind: 'no', text: 'Cancelled. This PC was not added.' };
     default: return { kind: 'error', text: (ev.error && ev.error.message) || 'Joining failed.' };
   }
 }
@@ -63,4 +64,16 @@ export function decideError(e) {
   }
   if (e && e.status === 404) return 'This request is gone (it expired or was withdrawn).';
   return (e && e.message) || 'That did not work.';
+}
+
+// requestView says what the host's popup shows for request r: 'ask' (Allow / Deny) or
+// 'waiting' (allowed here, the new PC has yet to confirm). waiting is the Set of ids
+// allowed from this window; the node's own state covers a popup opened afterwards.
+export function requestView(r, waiting) {
+  return r.state === 'approved' || (waiting && waiting.has(r.id)) ? 'waiting' : 'ask';
+}
+
+// joinedAlready reports whether machines (the PC list) holds the PC named name.
+export function joinedAlready(name, machines) {
+  return machines.some((m) => m.name === name);
 }

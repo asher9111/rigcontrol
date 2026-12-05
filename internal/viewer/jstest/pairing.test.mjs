@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadUI } from './load.mjs';
 
-const { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError } = await loadUI('pairing.js');
+const { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError, requestView, joinedAlready } = await loadUI('pairing.js');
 
 test('formatCode groups six digits', () => {
   assert.equal(formatCode('482913'), '482 913');
@@ -59,6 +59,22 @@ test('reconcileQueue does not bring back handled requests', () => {
 test('reconcileQueue keeps the order of the waiting ones when several arrive at once', () => {
   const q = reconcileQueue([], [R('late', '2026-01-01T00:09:00Z'), R('early', '2026-01-01T00:05:00Z')], new Set());
   assert.deepEqual(q.map((r) => r.id), ['early', 'late']);
+});
+
+test('declined closes with a plain note', () => {
+  assert.equal(joinResult({ outcome: 'declined' }, 'desk').kind, 'no');
+});
+
+test('requestView', () => {
+  assert.equal(requestView({ id: 'a', state: 'waiting' }, new Set()), 'ask');
+  assert.equal(requestView({ id: 'a' }, new Set()), 'ask');
+  assert.equal(requestView({ id: 'a', state: 'approved' }, new Set()), 'waiting');
+  assert.equal(requestView({ id: 'a', state: 'waiting' }, new Set(['a'])), 'waiting');
+});
+
+test('joinedAlready', () => {
+  assert.equal(joinedAlready('lap', [{ name: 'desk' }, { name: 'lap' }]), true);
+  assert.equal(joinedAlready('lap', []), false);
 });
 
 test('decideError', () => {

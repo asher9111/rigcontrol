@@ -1,5 +1,5 @@
 import { api, apiJSON, el, fmtBytes, fmtDuration, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
-import { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError } from './pairing.js';
+import { formatCode, splitLines, nearbyLabel, joinResult, reconcileQueue, decideError, requestView, joinedAlready } from './pairing.js';
 
 const POLL_MS = 5000;
 const LOW_FREE = 0.1; // a disk with less than 10 % free turns amber
@@ -26,7 +26,8 @@ const st = {
   joining: false,   // the join dialog is open
   reqQueue: [],     // incoming join requests waiting for an answer, newest last
   handled: new Set(), // request ids answered or dismissed here
-  reqShown: '',     // id of the request the popup shows
+  reqShown: '',     // id and view of the request the popup shows
+  waiting: new Set(), // requests allowed here, the new PC yet to confirm
 };
 let selTimer = 0;
 let ui = null; // parts of the detail panel for the selected PC
@@ -428,7 +429,25 @@ async function startJoin(n) {
   jdlg.addEventListener('close', () => { ctl.abort(); st.joining = false; renderNearby(); }, { once: true });
   jdlg.showModal();
 
-  let host = n.name, finished = false;
+  let host = n.name, finished = false, joinID = '', joinCode = '';
+  const answer = async (action, yes, no) => {
+    yes.disabled = no.disabled = true;
+    try {
+      await api('POST', '/api/pair/join/' + enc(joinID) + '/' + action, {});
+      body.replaceChildren(action === 'confirm' ? 'Joining\u2026' : 'Cancelling\u2026'); // the outcome follows on the stream
+      btns.replaceChildren(cancel);
+    } catch (e) {
+      yes.disabled = no.disabled = false;
+      body.replaceChildren(el('div', { class: 'err' }, e.message));
+    }
+  };
+  const askConfirm = () => {
+    const yes = el('button', { type: 'button', class: 'primary', onclick: () => answer('confirm', yes, no) }, 'Yes, join');
+    const no = el('button', { type: 'button', autofocus: true, onclick: () => answer('decline', yes, no) }, 'No');
+    body.replaceChildren(el('b', {}, host), ' approved. Does it still show the code ', el('b', {}, formatCode(joinCode)), '?');
+    btns.replaceChildren(no, yes);
+    no.focus();
+  };
   const finish = (res) => {
     finished = true;
     if (res.kind === 'close') { jdlg.close(); return; }
@@ -457,12 +476,17 @@ async function startJoin(n) {
       const got = splitLines(rest + dec.decode(value, { stream: true }));
       rest = got.rest;
       for (const ev of got.events) {
-        if (ev.host) host = ev.host;
         if (ev.outcome) { finish(joinResult(ev, host)); return; }
-        if (ev.code) {
+        if (ev.phase === 'code' || (!ev.phase && ev.code)) {
+          // Exactly the PC the code event names, never the one that was clicked.
+          host = ev.host || host;
+          joinID = ev.id || joinID;
+          joinCode = ev.code;
           body.replaceChildren(
             'Asking ' + host + ' to let this PC in. Check that ' + host + ' shows the code ',
-            el('b', {}, formatCode(ev.code)), ', then click Allow there.');
+            el('b', {}, formatCode(ev.code)), ' \u2014 click Allow there.');
+        } else if (ev.phase === 'approved') {
+          askConfirm();
         }
       }
     }
@@ -480,6 +504,14 @@ async function refreshRequests() {
     let list;
     try { list = await apiJSON('GET', '/api/pair/requests'); } catch (e) { return; }
     st.reqQueue = reconcileQueue(st.reqQueue, list, st.handled);
+    // A request waiting for the new PC's confirmation is done once the PC is in the list.
+    for (const q of st.reqQueue) {
+      if (requestView(q, st.waiting) === 'waiting' && joinedAlready(q.name, st.machines)) {
+        st.handled.add(q.id);
+        st.waiting.delete(q.id);
+      }
+    }
+    st.reqQueue = st.reqQueue.filter((q) => !st.handled.has(q.id));
     showRequest();
   });
 }
@@ -490,8 +522,17 @@ function showRequest() {
     if (st.reqShown) { st.reqShown = ''; rdlg.close(); }
     return;
   }
-  if (st.reqShown === cur.id) return;
-  st.reqShown = cur.id;
+  const view = requestView(cur, st.waiting);
+  if (st.reqShown === cur.id + ':' + view) return;
+  st.reqShown = cur.id + ':' + view;
+  if (view === 'waiting') {
+    rdlg.replaceChildren(
+      el('h2', { id: 'rdlgTitle' }, 'Almost there'),
+      el('div', {}, 'Waiting for ', el('b', {}, cur.name), ' to confirm\u2026'),
+      el('div', { class: 'btns' }, el('button', { type: 'button', autofocus: true, onclick: () => next(cur) }, 'Close')));
+    if (!rdlg.open) rdlg.showModal();
+    return;
+  }
   const msg = el('div', { class: 'err' });
   const allow = el('button', { type: 'button', class: 'primary', onclick: () => decide(cur, 'allow', msg, allow, deny) }, 'Allow');
   const deny = el('button', { type: 'button', autofocus: true, onclick: () => decide(cur, 'deny', msg, allow, deny) }, 'Deny');
@@ -513,9 +554,15 @@ async function decide(r, action, msg, allow, deny) {
   allow.disabled = deny.disabled = true;
   msg.textContent = '';
   try {
-    await api('POST', '/api/pair/requests/' + enc(r.id) + '/' + action, {}, undefined);
-    if (action === 'allow') { setStatus(r.name + ' is now in your group.', false); refreshMachines(); }
-    next(r);
+    await api('POST', '/api/pair/requests/' + enc(r.id) + '/' + action, action === 'allow' ? { code: r.code } : {});
+    if (action === 'allow') {
+      st.waiting.add(r.id); // the popup waits for the new PC to confirm
+      st.reqShown = '';
+      showRequest();
+      refreshRequests();
+    } else {
+      next(r);
+    }
   } catch (e) {
     if (e.status === 404 || e.code === 'not_ca_holder') {
       // Nothing more to do with this one here.

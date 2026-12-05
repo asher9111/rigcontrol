@@ -3,6 +3,7 @@ package viewer
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -16,6 +17,8 @@ func (s *Server) registerPair() {
 	s.mux.HandleFunc("/api/nearby", methods(map[string]http.HandlerFunc{"GET": s.getNearby}))
 	s.mux.HandleFunc("/api/pair/join", methods(map[string]http.HandlerFunc{"POST": s.postPairJoin}))
 	s.mux.HandleFunc("/api/pair/requests", methods(map[string]http.HandlerFunc{"GET": s.getPairRequests}))
+	s.mux.HandleFunc("/api/pair/join/{id}/confirm", methods(map[string]http.HandlerFunc{"POST": s.postJoinAnswer}))
+	s.mux.HandleFunc("/api/pair/join/{id}/decline", methods(map[string]http.HandlerFunc{"POST": s.postJoinAnswer}))
 	s.mux.HandleFunc("/api/pair/requests/{id}/allow", methods(map[string]http.HandlerFunc{"POST": s.postPairDecide}))
 	s.mux.HandleFunc("/api/pair/requests/{id}/deny", methods(map[string]http.HandlerFunc{"POST": s.postPairDecide}))
 }
@@ -92,11 +95,17 @@ func (s *Server) postPairJoin(w http.ResponseWriter, r *http.Request) {
 	s.passthrough(w, r, http.MethodPost, "/local/pair/join", b)
 }
 
+// validID reports whether id can be put in a node path.
+func validID(id string) bool {
+	return id != "" && len(id) <= 64 && !strings.ContainsAny(id, "/?#% ")
+}
+
 // postPairDecide answers a waiting join request: allow or deny, by the last
-// element of the URL.
+// element of the URL. Allow carries the code the owner saw on this PC
+// ({"code":"482913"}), which the node checks against the request's.
 func (s *Server) postPairDecide(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if id == "" || strings.ContainsAny(id, "/?#% ") || len(id) > 64 {
+	if !validID(id) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid request id")
 		return
 	}
@@ -104,5 +113,30 @@ func (s *Server) postPairDecide(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(r.URL.Path, "/allow") {
 		action = "allow"
 	}
-	s.passthrough(w, r, http.MethodPost, "/local/pair/requests/"+id+"/"+action, []byte("{}"))
+	var in struct {
+		Code string `json:"code"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON")
+			return
+		}
+	}
+	b, _ := json.Marshal(map[string]string{"code": in.Code})
+	s.passthrough(w, r, http.MethodPost, "/local/pair/requests/"+id+"/"+action, b)
+}
+
+// postJoinAnswer is this PC's answer to the host's approval: confirm (the
+// code still matches) or decline.
+func (s *Server) postJoinAnswer(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(id) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid request id")
+		return
+	}
+	action := "decline"
+	if strings.HasSuffix(r.URL.Path, "/confirm") {
+		action = "confirm"
+	}
+	s.passthrough(w, r, http.MethodPost, "/local/pair/join/"+id+"/"+action, []byte("{}"))
 }

@@ -231,9 +231,14 @@ Two PCs with RigControl installed, neither in a group (or the new one in none).
     the other PC with a Join button within ~10 s. Click Join. Expect: a
     dialog "Asking <host> to let this PC in. Check that <host> shows the code
     ..."; on the host a popup "<new PC> (<ip>) wants to join your PCs. Code
-    ...", with the same code. Allow. Expect: the new PC says "Done - this PC is
-    now in your group." and both viewers list each other within seconds; the
-    "on your network" section is gone on the new PC. `[2 PCs]`
+    ...", with the same code. Allow. Expect: the host's popup says "Waiting for
+    <new PC> to confirm..."; the new PC asks "<host> approved. Does it still
+    show the code ...?" Click Yes, join. Expect: "Done - this PC is now in
+    your group.", the host's popup closes and both viewers list each other
+    within seconds; the "on your network" section is gone on the new PC.
+    `[2 PCs]`
+67a. [ ] Decline: repeat 67 but click No on the new PC. Expect: "Cancelled.
+    This PC was not added."; no group change on either PC. `[2 PCs]`
 68. [ ] Deny: repeat 67 on a fresh PC and click Deny. Expect: "<host> said
     no." on the joiner, no group change. `[2 PCs]`
 69. [ ] Expiry: send a request and answer nothing for 10 minutes. Expect: the
