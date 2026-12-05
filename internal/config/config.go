@@ -109,10 +109,16 @@ var load = Load
 // the defaults (which still find the control pipe) are returned with
 // unreadable set.
 func Resolve(dataDir, pipe string) (cfg Config, unreadable bool, err error) {
+	return ResolveWith(load, dataDir, pipe)
+}
+
+// ResolveWith is Resolve reading the file with read instead of Load (a seam
+// for callers that test the unreadable case).
+func ResolveWith(read func(dataDir string) (Config, error), dataDir, pipe string) (cfg Config, unreadable bool, err error) {
 	if dataDir == "" {
 		dataDir = Default().DataDir
 	}
-	cfg, err = load(dataDir)
+	cfg, err = read(dataDir)
 	if errors.Is(err, fs.ErrPermission) {
 		cfg = Default()
 		cfg.DataDir = dataDir

@@ -1,6 +1,7 @@
 package viewer
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 
@@ -22,6 +23,13 @@ func (n *Node) Client(machine string) *peerapi.Client {
 		base += "/m/" + url.PathEscape(machine)
 	}
 	return &peerapi.Client{Base: base, HTTP: n.hc}
+}
+
+// Resolve resolves a machine name or alias to its canonical name and fingerprint.
+func (n *Node) Resolve(ctx context.Context, machine string) (localapi.Resolved, error) {
+	var r localapi.Resolved
+	err := n.Client("").Do(ctx, http.MethodGet, "/local/resolve?machine="+url.QueryEscape(machine), nil, &r)
+	return r, err
 }
 
 // Close drops idle pipe connections.

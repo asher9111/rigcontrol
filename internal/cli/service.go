@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -269,22 +268,12 @@ func warnConfigUnreadable(opts *Options, msg string) {
 // loadConfig reads config.json from --data-dir (default: RC_DATA_DIR or the
 // built-in data directory) and applies --pipe.
 func loadConfig(opts *Options) (config.Config, error) {
-	dir := opts.DataDir
-	if dir == "" {
-		dir = config.Default().DataDir
+	cfg, unreadable, err := config.ResolveWith(readConfig, opts.DataDir, opts.Pipe)
+	if err != nil {
+		return cfg, err
 	}
-	cfg, err := readConfig(dir)
-	if errors.Is(err, fs.ErrPermission) {
-		// Not readable by this user (a locked-down data folder): the
-		// defaults still find the control pipe.
-		cfg = config.Default()
-		cfg.DataDir = dir
+	if unreadable {
 		warnConfigUnreadable(opts, "config.json is not readable by this account; using defaults")
-	} else if err != nil {
-		return cfg, fmt.Errorf("config: %w", err)
-	}
-	if opts.Pipe != "" {
-		cfg.Pipe = opts.Pipe
 	}
 	return cfg, nil
 }

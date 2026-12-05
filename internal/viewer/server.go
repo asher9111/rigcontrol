@@ -92,6 +92,7 @@ func NewServer(o Options) (*Server, error) {
 	s.mux.HandleFunc("/api/open", methods(map[string]http.HandlerFunc{"POST": s.postOpen}))
 	s.registerMain()
 	s.registerSession()
+	s.registerFiles()
 	return s, nil
 }
 

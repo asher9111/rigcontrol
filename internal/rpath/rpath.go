@@ -72,3 +72,9 @@ func Sanitize(s string) string {
 	}
 	return out
 }
+
+// Path is a path on a named machine.
+type Path struct {
+	Machine string
+	Path    string
+}
