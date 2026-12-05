@@ -24,7 +24,11 @@ type webviewWindow struct{}
 func NewWindow() Window { return webviewWindow{} }
 
 func (webviewWindow) Run(url, title string, w, h int) error {
-	data := filepath.Join(os.Getenv("LOCALAPPDATA"), "RigControl", "webview2")
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base, _ = os.UserCacheDir()
+	}
+	data := filepath.Join(base, "RigControl", "webview2")
 	wv := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:    false,
 		DataPath: data,

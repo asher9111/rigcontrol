@@ -36,7 +36,7 @@ func run(args []string) int {
 		kind, title, path, w, h = "files", "Files — RigControl", "/files.html", 1000, 700
 	}
 
-	cfg, err := viewer.LoadConfig(*dataDir, *pipe)
+	cfg, _, err := viewer.LoadConfig(*dataDir, *pipe)
 	if err != nil {
 		viewer.ShowError("RigControl Viewer", "config: "+err.Error())
 		return 1
@@ -47,7 +47,7 @@ func run(args []string) int {
 		return 1
 	}
 	if r, ok := settings.Snapshot().Windows[kind]; ok && r.W > 0 && r.H > 0 {
-		w, h = r.W, r.H
+		w, h = clamp(r.W, 400, 7680), clamp(r.H, 300, 4320)
 	}
 	srv, err := viewer.NewServer(viewer.Options{Cfg: cfg, Settings: settings})
 	if err != nil {
@@ -72,3 +72,5 @@ func run(args []string) int {
 	}
 	return 0
 }
+
+func clamp(v, lo, hi int) int { return min(max(v, lo), hi) }

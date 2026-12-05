@@ -27,18 +27,7 @@ func (n *Node) Client(machine string) *peerapi.Client {
 // Close drops idle pipe connections.
 func (n *Node) Close() { n.hc.CloseIdleConnections() }
 
-// LoadConfig resolves the node configuration like the CLI: dataDir, else
-// RC_DATA_DIR, else the built-in default; pipe overrides the config's pipe.
-func LoadConfig(dataDir, pipe string) (config.Config, error) {
-	if dataDir == "" {
-		dataDir = config.Default().DataDir
-	}
-	cfg, err := config.Load(dataDir)
-	if err != nil {
-		return cfg, err
-	}
-	if pipe != "" {
-		cfg.Pipe = pipe
-	}
-	return cfg, nil
+// LoadConfig resolves the node configuration exactly like the CLI.
+func LoadConfig(dataDir, pipe string) (cfg config.Config, unreadable bool, err error) {
+	return config.Resolve(dataDir, pipe)
 }

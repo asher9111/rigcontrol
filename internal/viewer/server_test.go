@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -60,7 +61,7 @@ func session(t *testing.T, startURL string) (base string, cookie *http.Cookie) {
 	}
 	resp.Body.Close()
 	for _, c := range resp.Cookies() {
-		if c.Name == "rcv" {
+		if strings.HasPrefix(c.Name, "rcv_") {
 			cookie = c
 		}
 	}
@@ -122,30 +123,73 @@ func TestServer_TokenURLSetsCookie(t *testing.T) {
 	if !strings.HasPrefix(u, "http://127.0.0.1:") || !strings.Contains(u, "/?t=") {
 		t.Fatalf("start URL %q", u)
 	}
+	pu, _ := url.Parse(u)
 	resp, err := noRedirect().Get(u + "&x=1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 302 {
-		t.Fatalf("status %d", resp.StatusCode)
+	if resp.StatusCode != 302 || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("status %d cache %q", resp.StatusCode, resp.Header.Get("Cache-Control"))
 	}
 	if loc := resp.Header.Get("Location"); loc != "/?x=1" {
 		t.Fatalf("Location %q", loc)
 	}
 	var c *http.Cookie
 	for _, k := range resp.Cookies() {
-		if k.Name == "rcv" {
-			c = k
-		}
+		c = k
 	}
-	if c == nil || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || len(c.Value) != 64 {
+	if c == nil || c.Name != "rcv_"+pu.Port() || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || len(c.Value) != 64 {
 		t.Fatalf("cookie %+v", c)
 	}
-	base, cookie := session(t, u)
-	resp2, body := do(t, "GET", base+"/", cookie, "", nil)
+	// The token is consumed by the first exchange.
+	if r2, _ := do(t, "GET", u, nil, "", nil); r2.StatusCode != 403 {
+		t.Fatalf("token reuse: %d", r2.StatusCode)
+	}
+	resp2, body := do(t, "GET", "http://"+pu.Host+"/", c, "", nil)
 	if resp2.StatusCode != 200 || !strings.Contains(body, "RigControl") {
 		t.Fatalf("index: %d %s", resp2.StatusCode, body)
+	}
+}
+
+func TestServer_TwoServersShareCookieJar(t *testing.T) {
+	_, u1, _, _ := startServer(t, config.Config{}, true)
+	_, u2, _, _ := startServer(t, config.Config{}, true)
+	jar, _ := cookiejar.New(nil)
+	hc := &http.Client{Jar: jar}
+	for _, u := range []string{u1, u2} {
+		resp, err := hc.Get(u) // follows the 302 with the cookie
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: %d", u, resp.StatusCode)
+		}
+	}
+	for _, u := range []string{u1, u2} {
+		pu, _ := url.Parse(u)
+		resp, err := hc.Get("http://" + pu.Host + "/api/theme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("after both handshakes %s: %d", pu.Host, resp.StatusCode)
+		}
+	}
+}
+
+func TestServer_APIErrorsAreJSON(t *testing.T) {
+	_, u, _, _ := startServer(t, config.Config{}, true)
+	base, cookie := session(t, u)
+	resp, body := do(t, "GET", base+"/api/nope", cookie, "", nil)
+	if resp.StatusCode != 404 || !strings.Contains(body, `"error"`) {
+		t.Fatalf("unknown route: %d %s", resp.StatusCode, body)
+	}
+	resp, body = do(t, "DELETE", base+"/api/theme", cookie, "", map[string]string{"Origin": base})
+	if resp.StatusCode != 405 || !strings.Contains(body, `"error"`) {
+		t.Fatalf("wrong method: %d %s", resp.StatusCode, body)
 	}
 }
 
@@ -184,6 +228,10 @@ func TestTheme_FollowsSystem(t *testing.T) {
 		st.Apply("dark", "", 0)
 		if g := get(); g != "dark" {
 			t.Fatalf("explicit dark: got %s", g)
+		}
+		st.Apply("light", "", 0)
+		if g := get(); g != "light" {
+			t.Fatalf("explicit light: got %s", g)
 		}
 	}
 }

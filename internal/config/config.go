@@ -4,6 +4,8 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -92,4 +94,30 @@ func (c Config) Save() error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(c.DataDir, fileName), b, 0o644)
+}
+
+// load is a seam for tests.
+var load = Load
+
+// Resolve reads the node configuration the way the CLI does: dataDir, else
+// RC_DATA_DIR or the built-in data directory; pipe, when set, overrides the
+// config's pipe. When config.json exists but this account may not read it,
+// the defaults (which still find the control pipe) are returned with
+// unreadable set.
+func Resolve(dataDir, pipe string) (cfg Config, unreadable bool, err error) {
+	if dataDir == "" {
+		dataDir = Default().DataDir
+	}
+	cfg, err = load(dataDir)
+	if errors.Is(err, fs.ErrPermission) {
+		cfg = Default()
+		cfg.DataDir = dataDir
+		unreadable, err = true, nil
+	} else if err != nil {
+		return cfg, false, fmt.Errorf("config: %w", err)
+	}
+	if pipe != "" {
+		cfg.Pipe = pipe
+	}
+	return cfg, unreadable, nil
 }

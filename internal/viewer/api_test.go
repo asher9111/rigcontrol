@@ -55,11 +55,21 @@ func TestAPI_OpenLaunches(t *testing.T) {
 	if resp, _ := do(t, "POST", base+"/api/open", cookie, `{"window":"session"}`, hdr); resp.StatusCode != 400 {
 		t.Fatalf("session without machine: %d", resp.StatusCode)
 	}
+	if resp, _ := do(t, "POST", base+"/api/open", cookie, `{"window":"session","machine":"../x"}`, hdr); resp.StatusCode != 400 {
+		t.Fatalf("bad machine: %d", resp.StatusCode)
+	}
+	for _, h := range []map[string]string{nil, {"Origin": "http://evil.test"}} {
+		if resp, _ := do(t, "POST", base+"/api/open", cookie, `{"window":"files"}`, h); resp.StatusCode != 403 {
+			t.Fatalf("origin %v: %d", h, resp.StatusCode)
+		}
+	}
 	if len(fl.args) != 2 {
 		t.Fatalf("launches: %v", fl.args)
 	}
 	if a := fl.args[0]; len(a) < 2 || a[0] != "--session" || a[1] != "astrorig" {
 		t.Fatalf("args %v", a)
+	} else if strings.Join(a[2:], " ") != "--data-dir "+n.Cfg.DataDir+" --pipe "+n.Cfg.Pipe {
+		t.Fatalf("data-dir/pipe not passed through: %v", a)
 	}
 	if a := fl.args[1]; a[0] != "--files" {
 		t.Fatalf("args %v", a)

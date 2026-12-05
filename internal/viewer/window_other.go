@@ -2,10 +2,13 @@
 
 package viewer
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrNoRuntime is returned where no window can be shown.
-var ErrNoRuntime = errors.New("rc-viewer runs on Windows only")
+var ErrNoRuntime = fmt.Errorf("rc-viewer runs on Windows only: %w", errors.ErrUnsupported)
 
 type noWindow struct{}
 

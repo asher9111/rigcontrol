@@ -14,16 +14,17 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"rigcontrol/internal/config"
 	"rigcontrol/internal/peerapi"
+	"rigcontrol/internal/rpath"
 )
 
 //go:embed ui
 var uiFS embed.FS
-
-const cookieName = "rcv"
 
 // Options configures a Server.
 type Options struct {
@@ -35,13 +36,15 @@ type Options struct {
 
 // Server serves the viewer pages and API on 127.0.0.1.
 type Server struct {
-	o     Options
-	node  *Node
-	token string
-	host  string // 127.0.0.1:<port>, set by Start
-	ln    net.Listener
-	srv   *http.Server
-	mux   *http.ServeMux
+	o      Options
+	node   *Node
+	token  string
+	host   string      // 127.0.0.1:<port>, set by Start
+	cookie string      // rcv_<port>: one name per server, since windows share a cookie jar
+	used   atomic.Bool // the start token has been exchanged
+	ln     net.Listener
+	srv    *http.Server
+	mux    *http.ServeMux
 }
 
 // NewServer builds a server; call Start to listen.
@@ -69,11 +72,13 @@ func NewServer(o Options) (*Server, error) {
 	}
 	s := &Server{o: o, node: NewNode(o.Cfg), token: hex.EncodeToString(tok), mux: http.NewServeMux()}
 	s.mux.Handle("/", http.FileServer(http.FS(sub)))
-	s.mux.HandleFunc("GET /api/settings", s.getSettings)
-	s.mux.HandleFunc("PUT /api/settings", s.putSettings)
-	s.mux.HandleFunc("GET /api/theme", s.getTheme)
-	s.mux.HandleFunc("GET /api/machines", s.getMachines)
-	s.mux.HandleFunc("POST /api/open", s.postOpen)
+	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeErr(w, http.StatusNotFound, "not_found", "unknown API route")
+	})
+	s.mux.HandleFunc("/api/settings", methods(map[string]http.HandlerFunc{"GET": s.getSettings, "PUT": s.putSettings}))
+	s.mux.HandleFunc("/api/theme", methods(map[string]http.HandlerFunc{"GET": s.getTheme}))
+	s.mux.HandleFunc("/api/machines", methods(map[string]http.HandlerFunc{"GET": s.getMachines}))
+	s.mux.HandleFunc("/api/open", methods(map[string]http.HandlerFunc{"POST": s.postOpen}))
 	return s, nil
 }
 
@@ -94,6 +99,7 @@ func (s *Server) Start() (string, error) {
 	}
 	s.ln = ln
 	s.host = ln.Addr().String()
+	s.cookie = "rcv_" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 	s.srv = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = s.srv.Serve(ln) }()
 	return "http://" + s.host + "/?t=" + s.token, nil
@@ -119,28 +125,49 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if t := r.URL.Query().Get("t"); t != "" {
-		if !tokenEq(t, s.token) {
-			writeErr(w, http.StatusForbidden, "forbidden", "bad token")
+		if !tokenEq(t, s.token) || !s.used.CompareAndSwap(false, true) {
+			writeErr(w, http.StatusForbidden, "forbidden", "bad or already used token")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		w.Header().Set("Cache-Control", "no-store")
+		http.SetCookie(w, &http.Cookie{Name: s.cookie, Value: s.token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		q := r.URL.Query()
 		q.Del("t")
 		u := url.URL{Path: r.URL.Path, RawQuery: q.Encode()}
 		http.Redirect(w, r, u.String(), http.StatusFound)
 		return
 	}
-	c, err := r.Cookie(cookieName)
+	c, err := r.Cookie(s.cookie)
 	if err != nil || !tokenEq(c.Value, s.token) {
 		writeErr(w, http.StatusForbidden, "forbidden", "missing or wrong session cookie")
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" && o != "http://"+s.host {
+	o := r.Header.Get("Origin")
+	if (o != "" || (r.Method != http.MethodGet && r.Method != http.MethodHead)) && o != "http://"+s.host {
 		writeErr(w, http.StatusForbidden, "forbidden", "foreign origin")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	s.mux.ServeHTTP(w, r)
+}
+
+// methods dispatches by HTTP method; others get a JSON 405.
+func methods(m map[string]http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h, ok := m[r.Method]; ok {
+			h(w, r)
+			return
+		}
+		allow := ""
+		for k := range m {
+			if allow != "" {
+				allow += ", "
+			}
+			allow += k
+		}
+		w.Header().Set("Allow", allow)
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	}
 }
 
 func tokenEq(a, b string) bool {
@@ -237,7 +264,10 @@ func (s *Server) postOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	var args []string
 	switch {
-	case in.Window == "session" && in.Machine != "":
+	case in.Window == "session" && !rpath.ValidName(in.Machine):
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid machine name")
+		return
+	case in.Window == "session":
 		args = []string{"--session", in.Machine}
 	case in.Window == "files":
 		args = []string{"--files"}

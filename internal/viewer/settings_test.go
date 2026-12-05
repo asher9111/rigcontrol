@@ -12,7 +12,7 @@ func TestSettings_RoundTripAndCorruptFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Theme != "system" || s.Quality != "balanced" || s.FPS != 10 {
+	if s.Snapshot().Theme != "system" || s.Snapshot().Quality != "balanced" || s.Snapshot().FPS != 10 {
 		t.Fatalf("defaults: %+v", s.Snapshot())
 	}
 	s.Apply("dark", "sharp", 20)
@@ -41,5 +41,27 @@ func TestSettings_RoundTripAndCorruptFile(t *testing.T) {
 	}
 	if b, err := os.ReadFile(p + ".bak"); err != nil || string(b) != "{not json" {
 		t.Fatalf(".bak: %q %v", b, err)
+	}
+}
+
+func TestSettings_SaveMergesOtherWindows(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "viewer.json")
+	a, _ := LoadSettings(p)
+	b, _ := LoadSettings(p)
+	a.Apply("dark", "", 0)
+	b.Apply("", "sharp", 0)
+	b.SetWindow("files", Rect{W: 500, H: 400})
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := LoadSettings(p)
+	if g := c.Snapshot(); g.Theme != "dark" || g.Quality != "sharp" || g.Windows["files"].W != 500 {
+		t.Fatalf("merge lost a change: %+v", g)
+	}
+	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(p), "*.tmp")); len(m) != 0 {
+		t.Fatalf("temp files left: %v", m)
 	}
 }
