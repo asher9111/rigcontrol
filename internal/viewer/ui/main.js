@@ -409,10 +409,11 @@ function renderNearby() {
   if (box.hidden) { box.replaceChildren(); return; }
   box.replaceChildren(
     el('div', { class: 'lbl' }, 'RigControl PCs on your network'),
-    v.joins.map((n) => el('div', { class: 'nb' },
+    // replaceChildren does not flatten arrays (el does): spread them.
+    ...v.joins.map((n) => el('div', { class: 'nb' },
       el('span', { class: 'nm' }, el('b', {}, n.name), el('small', {}, nearbyDetail(n))),
       el('button', { type: 'button', 'aria-label': 'Join ' + n.name + ' (' + nearbyDetail(n) + ')', disabled: st.joining, onclick: () => startJoin(n) }, 'Join'))),
-    v.notes.map((t) => el('div', { class: 'note nbnote' }, t)));
+    ...v.notes.map((t) => el('div', { class: 'note nbnote' }, t)));
 }
 
 async function refreshNearby() {
