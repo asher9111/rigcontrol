@@ -185,6 +185,21 @@ func (s *State) CACert() *x509.Certificate {
 	return s.ca.Cert
 }
 
+// GroupFingerprint is the fingerprint of the group CA key ("" when not in a
+// group); discovery announces it.
+func (s *State) GroupFingerprint() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.ca == nil {
+		return ""
+	}
+	pub, ok := s.ca.Cert.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return ""
+	}
+	return identity.Fingerprint(pub)
+}
+
 // IsMember reports whether the machine belongs to a group.
 func (s *State) IsMember() bool {
 	s.mu.RLock()

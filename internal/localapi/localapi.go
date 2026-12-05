@@ -31,6 +31,17 @@ const (
 	CodeUnknownMachine = "unknown_machine"
 	CodeUnreachable    = "unreachable"
 	CodeWrongMachine   = "wrong_machine"
+	// CodeNotApproved: confirm before the other PC allowed the join.
+	CodeNotApproved = "not_approved"
+	// CodeNotWaiting: Allow on a request that was already allowed.
+	CodeNotWaiting = "not_waiting"
+	// CodeAlreadyInGroup: joining another group from a PC in a group,
+	// without force.
+	CodeAlreadyInGroup = "already_in_group"
+	// CodeJoinInProgress: Allow while this PC is itself asking to join.
+	CodeJoinInProgress = "join_in_progress"
+	// CodeAmbiguous: a name matches several PCs or join requests.
+	CodeAmbiguous = "ambiguous"
 )
 
 // logf reports background problems (stderr).
@@ -76,6 +87,8 @@ type API struct {
 	seen     map[string]sighting  // discovery beacons by fingerprint
 	verified map[string]time.Time // last beacon verification probe by fingerprint
 	syncing  map[string]bool      // revocation sync in flight by fingerprint
+	joins    map[string]*joinWait // joins this PC is making, by request id
+	joining  int                  // /local/pair/join requests in progress
 }
 
 // New returns the API; call Serve to accept connections.
@@ -84,6 +97,7 @@ func New(o Options) *API {
 	a := &API{
 		o: o, mux: http.NewServeMux(), ctx: ctx, cancel: cancel,
 		fresh: map[net.Conn]bool{}, seen: map[string]sighting{}, verified: map[string]time.Time{}, syncing: map[string]bool{},
+		joins: map[string]*joinWait{},
 	}
 	a.mux.HandleFunc("GET /local/self", a.handleSelf)
 	a.mux.HandleFunc("GET /local/machines", a.handleMachines)
@@ -92,6 +106,7 @@ func New(o Options) *API {
 	a.mux.Handle("POST /local/peers/rename", a.audited(a.handlePeersRename))
 	a.mux.Handle("POST /local/peers/forget", a.audited(a.handlePeersForget))
 	a.registerGroup()
+	a.registerPair()
 	a.mux.HandleFunc("/m/{machine}/{rest...}", a.handleMachine)
 	a.srv = &http.Server{
 		Handler:           a.mux,
@@ -201,7 +216,10 @@ type selfResp struct {
 	ExeSHA256 string      `json:"exe_sha256"` // hex SHA-256 of the running exe
 	Addr      string      `json:"addr"`       // the first of Addrs, else the listen address
 	Addrs     []string    `json:"addrs"`      // where other PCs can reach this node
-	Group     groupStatus `json:"group"`
+	Group     groupStatus `json:"group"`      // group.member: whether this PC is in a group
+	// PairPausedUntil is set while join requests to this PC are paused
+	// (several were dropped half-way, as a relay would).
+	PairPausedUntil *time.Time `json:"pair_paused_until,omitempty"`
 }
 
 // selfAddrs returns where other PCs can reach this node, best first, and the
@@ -228,7 +246,11 @@ func (a *API) self() selfResp {
 		g.Name = ca.Subject.CommonName
 	}
 	addr, addrs := a.selfAddrs()
-	return selfResp{Info: a.selfInfo(), ExeSHA256: a.o.Server.ExeSHA256(), Addr: addr, Addrs: addrs, Group: g}
+	out := selfResp{Info: a.selfInfo(), ExeSHA256: a.o.Server.ExeSHA256(), Addr: addr, Addrs: addrs, Group: g}
+	if t := a.pairPausedUntil(); !t.IsZero() {
+		out.PairPausedUntil = &t
+	}
+	return out
 }
 
 func (a *API) handleSelf(w http.ResponseWriter, r *http.Request) {
@@ -328,8 +350,22 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	return s.ResponseWriter.Write(b)
 }
 
+// Unwrap lets http.ResponseController reach Flush (streamed replies).
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+type auditNotesKey struct{}
+
+// auditNote adds k=v to the audit event of the /local request being served
+// (no-op when it is not audited). Never pass secrets.
+func auditNote(r *http.Request, k string, v any) {
+	if m, ok := r.Context().Value(auditNotesKey{}).(map[string]any); ok {
+		m[k] = v
+	}
+}
+
 // audited records a /local/* change (caller, JSON arguments without secrets,
-// status) in the node's audit log.
+// the {id} path value, notes added with auditNote, status) in the node's
+// audit log.
 func (a *API) audited(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a.o.Audit == nil {
@@ -346,10 +382,21 @@ func (a *API) audited(h http.HandlerFunc) http.Handler {
 				}
 			}
 		}
+		notes := map[string]any{}
+		r = r.WithContext(context.WithValue(r.Context(), auditNotesKey{}, notes))
 		sw := &statusRecorder{ResponseWriter: w}
 		h(sw, r)
 		if sw.status == 0 {
 			sw.status = http.StatusOK
+		}
+		if id := r.PathValue("id"); id != "" {
+			notes["id"] = id
+		}
+		if len(notes) > 0 && args == nil {
+			args = map[string]any{}
+		}
+		for k, v := range notes {
+			args[k] = v
 		}
 		a.o.Audit.Write(audit.Event{
 			Time: time.Now().UTC(), Peer: caller(r), Action: r.Pattern,

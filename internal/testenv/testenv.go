@@ -184,6 +184,16 @@ func GroupWith(t *testing.T, opts func(name string) []service.Option, names ...s
 	return nodes
 }
 
+// Sees makes n record other's reply to n's discovery query as if it had
+// arrived from loopback (discovery is off in tests). Call it again after
+// other's group changes.
+func (n *Node) Sees(other *Node) {
+	n.t.Helper()
+	rep, err := other.Svc.Answer(n.Svc.QueryPacket())
+	must(n.t, err)
+	must(n.t, n.Svc.Observe(rep, net.IPv4(127, 0, 0, 1)))
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

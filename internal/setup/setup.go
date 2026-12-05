@@ -91,7 +91,14 @@ type System struct {
 	// set only when it could not be run.
 	Run func(exe string, args []string) (code int, err error)
 	// Start starts exe on this console and does not wait for it.
-	Start     func(exe string, args []string) error
+	Start func(exe string, args []string) error
+	// Console makes this console safe to click in (a click in a console with
+	// QuickEdit on freezes the program until a key is pressed) and returns
+	// what puts it back; nil = nothing to do.
+	Console func() (restore func())
+	// OpenViewer starts exe (rc-viewer.exe) with args for the user who is
+	// logged in at this PC, not elevated like this setup, and does not wait.
+	OpenViewer func(exe string, args []string) error
 	CopyFile  func(src, dst string) error
 	Remove    func(path string) error // a file or an empty folder
 	RemoveAll func(dir string) error
@@ -156,6 +163,11 @@ func Run(args []string, s *System) int {
 		return 2
 	}
 	var code int
+	// The console is left alone only where the program carries on in the
+	// same console after this one exits (uninstall relaunches a copy).
+	if s.Console != nil && !o.help && (o.fromTemp != "" || !o.uninstall) {
+		defer s.Console()()
+	}
 	switch {
 	case o.help:
 		fmt.Fprint(s.Stdout, usage)
@@ -242,6 +254,9 @@ func install(o options, s *System) int {
 	if code != 0 {
 		fmt.Fprintf(s.Stdout, "\nSetup did not finish (see the messages above).\n")
 		return code
+	}
+	if !o.quiet {
+		openViewer(o, s)
 	}
 	fmt.Fprintf(s.Stdout, "\nTo update RigControl later, run a newer setup; to remove it, use Windows Settings > Apps > Installed apps.\n")
 	return 0
@@ -590,4 +605,41 @@ func CopyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// viewerArgs are the flags of o.pass that tell the viewer which node to talk
+// to: the setup's --data-dir and --pipe, so a custom install is reached.
+func viewerArgs(pass []string) []string {
+	var out []string
+	for i := 0; i < len(pass); i++ {
+		a := pass[i]
+		for _, f := range []string{"--data-dir", "--pipe"} {
+			switch {
+			case a == f && i+1 < len(pass):
+				out = append(out, f, pass[i+1])
+				i++
+			case strings.HasPrefix(a, f+"="):
+				out = append(out, f, strings.TrimPrefix(a, f+"="))
+			}
+		}
+	}
+	return out
+}
+
+// openViewer opens RigControl Viewer for the logged-in user, so the owner
+// can add this PC to a group with clicks. A failure only costs a hint.
+func openViewer(o options, s *System) {
+	hint := func() {
+		fmt.Fprintln(s.Stdout, "\nOpen RigControl Viewer from the Start menu to add this PC to your group.")
+	}
+	if s.OpenViewer == nil {
+		hint()
+		return
+	}
+	if err := s.OpenViewer(filepath.Join(s.InstallDir, viewerExe), viewerArgs(o.pass)); err != nil {
+		fmt.Fprintf(s.Stderr, "warning: could not open RigControl Viewer: %v\n", err)
+		hint()
+		return
+	}
+	fmt.Fprintln(s.Stdout, "\nRigControl Viewer is open.")
 }

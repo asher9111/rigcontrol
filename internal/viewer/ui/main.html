@@ -18,7 +18,18 @@
   .tm button[aria-pressed=true] { background: var(--accent); color: var(--accentText); border-color: var(--accent); }
 
   .body { flex: 1; display: flex; min-height: 0; }
-  .list { width: 210px; flex: none; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; }
+  .side { width: 210px; flex: none; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .list { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .nearby { flex: none; max-height: 45%; overflow-y: auto; border-top: 1px solid var(--line); padding: 8px 10px; }
+  .nearby .lbl { margin-bottom: 6px; }
+  .nb { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; }
+  .nb .nm { min-width: 0; }
+  .nb small { color: var(--muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nbnote { padding: 4px 0; }
+  .pairnote { padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); color: var(--warn); }
+  dialog .okmsg { color: var(--ok); font-weight: 600; }
+  .nb button { flex: none; background: var(--accent); color: var(--accentText); border: 1px solid var(--accent); border-radius: 6px; padding: 3px 12px; }
+  .nb button:disabled { opacity: .45; cursor: default; }
   .row { width: 100%; text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--line2); border-left: 3px solid transparent;
          padding: 8px 10px 8px 7px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
   .row:focus-visible { outline-offset: -2px; }
@@ -65,12 +76,14 @@
   dialog h2 { margin: 0 0 8px; font-size: 15px; }
   dialog .btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; flex-wrap: wrap; }
   dialog .btns button { background: var(--btn); border: 1px solid var(--btnLine); border-radius: 6px; padding: 6px 12px; }
+  dialog .btns button.primary { background: var(--accent); color: var(--accentText); border-color: var(--accent); }
+  dialog .code { font-size: 26px; font-weight: 600; letter-spacing: .08em; text-align: center; margin: 10px 0; user-select: text; }
   dialog .btns button.danger { background: var(--dangerBg); color: var(--dangerText); border-color: var(--dangerBg); }
   dl.info { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; user-select: text; }
   dl.info dt { color: var(--muted); }
   dl.info dd { margin: 0; }
 
-  @media (max-width: 640px) { .body { flex-direction: column; } .list { width: auto; max-height: 40%; border-right: 0; border-bottom: 1px solid var(--line); } .shot { width: 100%; } }
+  @media (max-width: 640px) { .body { flex-direction: column; } .side { width: auto; max-height: 50%; border-right: 0; border-bottom: 1px solid var(--line); } .shot { width: 100%; } }
 </style>
 </head>
 <body>
@@ -78,12 +91,18 @@
     <span>RigControl</span>
     <span class="tm" id="themeSwitch" role="group" aria-label="Theme"></span>
   </div>
+  <div class="pairnote" id="pairnote" role="status" hidden></div>
   <div class="body">
-    <div class="list" id="list" role="listbox" aria-label="PCs"></div>
+    <div class="side">
+      <div class="list" id="list" role="listbox" aria-label="PCs"></div>
+      <div class="nearby" id="nearby" hidden></div>
+    </div>
     <div class="detail" id="detail" aria-live="off"></div>
   </div>
   <div class="status" id="status" role="status"></div>
   <dialog id="dlg" aria-labelledby="dlgTitle"></dialog>
+  <dialog id="jdlg" aria-labelledby="jdlgTitle"></dialog>
+  <dialog id="rdlg" aria-labelledby="rdlgTitle"></dialog>
   <script type="module" src="main.js"></script>
 </body>
 </html>

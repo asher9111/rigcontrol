@@ -154,3 +154,12 @@ Rulings made during the Plan 3 build, then reviewer findings judged minor.
 - The work-folder final-path check is strict: Program Files reached via subst/mapped drive would make the setup stop.
 - `finalPath` uses a fixed 32768-unit buffer.
 
+## Easy pairing deferred
+
+- A LAN device can keep join requests paused (3 dropped requests every ~10 min) or use up the 20-a-minute nonce budget: denial of service only, accepted; the pause is in memory and `rc group pair`/`join <ip> <code>` keep working.
+- Drops counted during a pause can re-trigger the next pause early.
+- A revoked but unexpired member could still be shown as the proven main PC to a group-less querier (no revocation list there); only CLI name picks redirect.
+- A request approved before this PC started its own join, then both confirmed at the same moment, could still cross (very unlikely).
+- Hidden-window polling may slow to ~1/min after 5 min (Chromium throttling); main window flash relies on document.hidden only.
+- `nearby()` labels a row "group of <main>" from the row's own unverified Group claim; the verified main PC's own row reads "in another group".
+

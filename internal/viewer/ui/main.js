@@ -1,4 +1,5 @@
 import { api, apiJSON, el, fmtBytes, fmtDuration, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
+import { formatCode, splitLines, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, pausedNote, newRequestIDs, endMessage, confirmQuestion } from './pairing.js';
 
 const POLL_MS = 5000;
 const LOW_FREE = 0.1; // a disk with less than 10 % free turns amber
@@ -7,6 +8,8 @@ const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
 
 const SELECT_DEBOUNCE_MS = 250;
+const NEARBY_MS = 10000;   // PCs on the network
+const REQUESTS_MS = 3000;  // join requests from other PCs
 
 const st = {
   machines: [],
@@ -19,6 +22,17 @@ const st = {
   note: '',
   thumbUrl: '',
   busy: false,
+  nearby: [],
+  member: null,     // this PC is in a group (null = not known yet)
+  lastReq: 0,       // when join requests were last asked for
+  seenReq: new Set(), // request ids already noticed (for the taskbar flash)
+  shownRow: null,   // the request the popup shows, as last polled
+  ending: false,    // the popup shows how a request ended
+  joining: false,   // the join dialog is open
+  reqQueue: [],     // incoming join requests waiting for an answer, newest last
+  handled: new Set(), // request ids answered or dismissed here
+  reqShown: '',     // id and view of the request the popup shows
+  waiting: new Set(), // requests allowed here, the new PC yet to confirm
 };
 let selTimer = 0;
 let ui = null; // parts of the detail panel for the selected PC
@@ -376,6 +390,293 @@ function confirmPower(name, action) {
     el('div', { class: 'btns' }, go, el('button', { type: 'button', autofocus: true, onclick: () => dlg.close() }, 'Cancel')));
 }
 
+/* ---------- easy pairing (spec 7.2) ---------- */
+
+const jdlg = $('jdlg');
+const rdlg = $('rdlg');
+const HIDDEN_REQUESTS_MS = 10000; // join requests are still looked for while the window is minimised
+const ELLIPSIS = '\u2026';
+
+// Is this PC in a group? From /api/self; until that is known, a PC list with other PCs in it says yes.
+const isMember = () => (st.member === null ? st.machines.length > 1 : st.member);
+
+// PCs on the network. A PC in no group gets a Join button per PC found (it names the PC's address and
+// key, so the exact PC that will be asked is visible); a PC in a group only gets a note about new PCs.
+function renderNearby() {
+  const box = $('nearby');
+  const v = nearbyView(st.nearby, isMember());
+  box.hidden = v.joins.length === 0 && v.notes.length === 0;
+  if (box.hidden) { box.replaceChildren(); return; }
+  box.replaceChildren(
+    el('div', { class: 'lbl' }, 'RigControl PCs on your network'),
+    v.joins.map((n) => el('div', { class: 'nb' },
+      el('span', { class: 'nm' }, el('b', {}, n.name), el('small', {}, nearbyDetail(n))),
+      el('button', { type: 'button', 'aria-label': 'Join ' + n.name + ' (' + nearbyDetail(n) + ')', disabled: st.joining, onclick: () => startJoin(n) }, 'Join'))),
+    v.notes.map((t) => el('div', { class: 'note nbnote' }, t)));
+}
+
+async function refreshNearby() {
+  if (document.hidden) return;
+  await once('nearby', async () => {
+    try {
+      st.member = !!(await apiJSON('GET', '/api/self')).group?.member;
+    } catch (e) { /* keep what was known */ }
+    try {
+      st.nearby = await apiJSON('GET', '/api/nearby');
+    } catch (e) {
+      if (e.code === 'aborted') return;
+      st.nearby = []; // not worth a status-line error: the PC list reports a node that is down
+    }
+    renderNearby();
+  });
+}
+
+// startJoin asks nearby PC n (by its key, not its name) to let this PC in and follows the answer on one
+// stream that may stay open for 10 minutes (so: no timeout, unlike api()).
+async function startJoin(n) {
+  if (st.joining) return;
+  st.joining = true;
+  renderNearby();
+  const ctl = new AbortController();
+  const body = el('div', {}, 'Contacting ' + n.name + ' (' + nearbyDetail(n) + ')' + ELLIPSIS);
+  const cancel = el('button', { type: 'button', autofocus: true, onclick: () => jdlg.close() }, 'Cancel');
+  const btns = el('div', { class: 'btns' }, cancel);
+  jdlg.replaceChildren(el('h2', { id: 'jdlgTitle' }, 'Join ' + n.name), body, btns);
+  jdlg.addEventListener('close', () => { ctl.abort(); st.joining = false; renderNearby(); }, { once: true });
+  jdlg.showModal();
+
+  let host = n.name, finished = false, joinID = '', joinCode = '', answered = false;
+  // Once this PC has answered, Esc must not abort the stream: the main PC may
+  // already be admitting it, and an abort would leave a half-finished join.
+  const noEsc = (e) => { if (answered && !finished) e.preventDefault(); };
+  jdlg.addEventListener('cancel', noEsc);
+  jdlg.addEventListener('close', () => jdlg.removeEventListener('cancel', noEsc), { once: true });
+  const answer = async (action, yes, no) => {
+    answered = true;
+    yes.disabled = no.disabled = true;
+    try {
+      await api('POST', '/api/pair/join/' + enc(joinID) + '/' + action, {});
+      // The outcome follows on the stream. No Cancel from here: the answer is given.
+      body.replaceChildren(action === 'confirm' ? 'Joining' + ELLIPSIS : 'Cancelling' + ELLIPSIS);
+      btns.replaceChildren();
+    } catch (e) {
+      answered = false;
+      yes.disabled = no.disabled = false;
+      body.replaceChildren(el('div', { class: 'err' }, e.message));
+    }
+  };
+  const askConfirm = () => {
+    const yes = el('button', { type: 'button', class: 'primary', onclick: () => answer('confirm', yes, no) }, 'Yes, join');
+    const no = el('button', { type: 'button', autofocus: true, onclick: () => answer('decline', yes, no) }, 'No');
+    body.replaceChildren(confirmQuestion(host, joinCode));
+    btns.replaceChildren(no, yes);
+    no.focus();
+  };
+  const finish = (res) => {
+    finished = true;
+    if (res.kind === 'close') { jdlg.close(); return; }
+    body.replaceChildren(res.text);
+    body.className = res.kind === 'error' ? 'err' : '';
+    btns.replaceChildren(el('button', { type: 'button', class: 'primary', autofocus: true, onclick: () => jdlg.close() }, 'OK'));
+    btns.querySelector('button').focus();
+    if (res.kind === 'done') { refreshMachines(); refreshNearby(); }
+  };
+  try {
+    const resp = await fetch('/api/pair/join', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fingerprint: n.fingerprint }), signal: ctl.signal,
+    });
+    if (!resp.ok) {
+      let err = {};
+      try { err = (await resp.json()).error || {}; } catch (e) { /* not JSON */ }
+      finish({ kind: 'error', text: err.code === 'already_in_group' ? 'This PC is already in a group.' : err.message || 'Could not ask ' + n.name + ' (' + resp.status + ').' });
+      return;
+    }
+    const rd = resp.body.getReader();
+    const dec = new TextDecoder();
+    let rest = '';
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      const got = splitLines(rest + dec.decode(value, { stream: true }));
+      rest = got.rest;
+      for (const ev of got.events) {
+        if (ev.outcome) { finish(joinResult(ev, host)); return; }
+        if (ev.phase === 'code') {
+          // Exactly the PC the code event names.
+          host = ev.host || host;
+          joinID = ev.id || joinID;
+          joinCode = ev.code;
+          body.replaceChildren(
+            'Asking ' + host + ' to let this PC in. Check that ' + host + ' shows the code ',
+            el('b', {}, formatCode(ev.code)), ' \u2014 click Allow there.');
+        } else if (ev.phase === 'approved') {
+          askConfirm();
+        }
+      }
+    }
+    if (!finished) finish({ kind: 'error', text: 'The answer from ' + host + ' was cut off. Try again.' });
+  } catch (e) {
+    if (ctl.signal.aborted) return;
+    finish({ kind: 'error', text: 'The viewer lost its connection to RigControl.' });
+  }
+}
+
+// Incoming requests: one popup at a time, oldest first.
+function renderPause(until) {
+  const t = pausedNote(until, Date.now());
+  const box = $('pairnote');
+  box.hidden = !t;
+  box.textContent = t;
+}
+
+function pollRequests() {
+  if (document.hidden && Date.now() - st.lastReq < HIDDEN_REQUESTS_MS) return;
+  refreshRequests();
+}
+
+async function refreshRequests() {
+  await once('requests', async () => {
+    let list, pausedUntil;
+    st.lastReq = Date.now();
+    try {
+      const resp = await api('GET', '/api/pair/requests');
+      pausedUntil = resp.headers.get('X-Pair-Paused-Until') || '';
+      list = await resp.json();
+    } catch (e) { return; }
+    renderPause(pausedUntil);
+    // A new request while the window is minimised: flash its taskbar button.
+    if (newRequestIDs(st.seenReq, list).length && document.hidden) api('POST', '/api/attention', {}).catch(() => {});
+    const byID = new Map(list.map((r) => [r.id, r]));
+    const shown = st.shownRow;
+    if (shown && byID.has(shown.id)) st.shownRow = { ...byID.get(shown.id), state: st.waiting.has(shown.id) ? 'approved' : byID.get(shown.id).state };
+    st.reqQueue = reconcileQueue(st.reqQueue, list, st.handled);
+    // The request on screen is over once it has left the list (or, waiting, once the PC is listed).
+    if (shown && !st.ending) {
+      const gone = !byID.has(shown.id);
+      if (gone || (requestView(st.shownRow, st.waiting) === 'waiting' && joinedAlready(st.shownRow.name, st.machines))) {
+        if (gone) await refreshMachines(); // the joined PC may have just appeared
+        const row = st.shownRow;
+        st.handled.add(row.id);
+        st.waiting.delete(row.id);
+        st.reqQueue = st.reqQueue.filter((q) => q.id !== row.id);
+        st.shownRow = null;
+        showEnd(endMessage(row, st.machines, Date.now()));
+        return;
+      }
+    }
+    showRequest();
+  });
+}
+
+let endTimer = 0;
+
+// showEnd tells what became of the request on screen: joined (green, closes by itself), said no, cancelled, expired.
+function showEnd(m) {
+  st.ending = true;
+  st.reqShown = 'end';
+  clearTimeout(endTimer);
+  rdlg.replaceChildren(
+    el('h2', { id: 'rdlgTitle' }, 'Join request'),
+    el('div', { class: m.kind === 'ok' ? 'okmsg' : '' }, m.text),
+    el('div', { class: 'btns' }, el('button', { type: 'button', class: 'primary', autofocus: true, onclick: closeEnd }, 'OK')));
+  if (!rdlg.open) rdlg.showModal();
+  if (m.autoClose) endTimer = setTimeout(closeEnd, m.autoClose);
+}
+
+function closeEnd() {
+  clearTimeout(endTimer);
+  st.ending = false;
+  st.reqShown = '';
+  rdlg.close();
+  showRequest();
+}
+
+function who(r) {
+  return el('div', {}, el('b', {}, r.name), ' (' + (r.ip || 'unknown address') + ')');
+}
+
+function showRequest() {
+  if (st.ending) return;
+  const cur = st.reqQueue[0];
+  if (!cur) {
+    st.shownRow = null;
+    if (st.reqShown) { st.reqShown = ''; rdlg.close(); }
+    return;
+  }
+  const view = requestView(cur, st.waiting);
+  if (st.reqShown === cur.id + ':' + view) return;
+  st.reqShown = cur.id + ':' + view;
+  st.shownRow = { ...cur, state: view === 'waiting' ? 'approved' : cur.state };
+  const msg = el('div', { class: 'err' });
+  if (view === 'waiting') {
+    // Allowed here; what is left is the new PC's confirmation. Cancel withdraws the approval.
+    const cancel = el('button', { type: 'button', autofocus: true, onclick: () => decide(cur, 'deny', msg, cancel, cancel) }, 'Cancel');
+    rdlg.replaceChildren(
+      el('h2', { id: 'rdlgTitle' }, 'Almost there'),
+      who(cur),
+      el('div', {}, 'Code'),
+      el('div', { class: 'code' }, formatCode(cur.code)),
+      el('div', { class: 'note' }, 'Waiting for ', el('b', {}, cur.name), ' to confirm' + ELLIPSIS),
+      msg,
+      el('div', { class: 'btns' }, cancel));
+    if (!rdlg.open) rdlg.showModal();
+    return;
+  }
+  const allow = el('button', { type: 'button', class: 'primary', onclick: () => decide(cur, 'allow', msg, allow, deny) }, 'Allow');
+  const deny = el('button', { type: 'button', autofocus: true, onclick: () => decide(cur, 'deny', msg, allow, deny) }, 'Deny');
+  rdlg.replaceChildren(
+    el('h2', { id: 'rdlgTitle' }, 'A PC wants to join'),
+    el('div', {}, el('b', {}, cur.name), ' (' + (cur.ip || 'unknown address') + ') wants to join your PCs.'),
+    el('div', {}, 'Code'),
+    el('div', { class: 'code' }, formatCode(cur.code)),
+    el('div', { class: 'note' }, 'Allow only if ' + cur.name + ' shows the same code.'),
+    msg,
+    el('div', { class: 'btns' }, deny, allow));
+  if (!rdlg.open) rdlg.showModal();
+}
+
+// An open request popup can only be answered, not dismissed with Esc.
+rdlg.addEventListener('cancel', (e) => e.preventDefault());
+
+async function decide(r, action, msg, allow, deny) {
+  allow.disabled = deny.disabled = true;
+  msg.textContent = '';
+  try {
+    await api('POST', '/api/pair/requests/' + enc(r.id) + '/' + action, action === 'allow' ? { code: r.code } : {});
+    if (action === 'allow') {
+      st.waiting.add(r.id); // the popup waits for the new PC to confirm
+      st.reqShown = '';
+      showRequest();
+      refreshRequests();
+    } else {
+      st.waiting.delete(r.id);
+      next(r);
+    }
+  } catch (e) {
+    if (e.status === 404 || e.code === 'not_ca_holder') {
+      // Nothing more to do with this one here.
+      msg.textContent = decideError(e);
+      const ok = el('button', { type: 'button', class: 'primary', autofocus: true, onclick: () => next(r) }, 'OK');
+      allow.replaceWith(ok);
+      if (deny !== allow) deny.remove();
+      ok.focus();
+      return;
+    }
+    allow.disabled = deny.disabled = false;
+    msg.textContent = decideError(e);
+  }
+}
+
+// next drops request r from the queue and moves on to the following one.
+function next(r) {
+  st.handled.add(r.id);
+  st.reqQueue = st.reqQueue.filter((q) => q.id !== r.id);
+  st.reqShown = '';
+  st.shownRow = null;
+  rdlg.close();
+  showRequest();
+}
+
 /* ---------- theme switch ---------- */
 
 async function buildThemeSwitch() {
@@ -400,4 +701,9 @@ buildThemeSwitch();
 buildDetail();
 tick();
 setInterval(tick, POLL_MS);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+refreshNearby();
+refreshRequests();
+setInterval(refreshNearby, NEARBY_MS);
+setInterval(pollRequests, REQUESTS_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); refreshNearby(); } refreshRequests(); });
+window.addEventListener('focus', refreshRequests);

@@ -28,14 +28,14 @@ export async function api(method, path, body, signal) {
   try {
     const resp = await fetch(path, init);
     if (!resp.ok) {
-      let err = {};
-      try { err = (await resp.json()).error || {}; } catch (e) { /* not JSON */ }
-      throw Object.assign(new Error(err.message || 'Request failed (' + resp.status + ')'), { code: err.code || 'http', status: resp.status });
+      let data = {}, err = {};
+      try { data = await resp.json(); err = data.error || {}; } catch (e) { /* not JSON */ }
+      throw Object.assign(new Error(err.message || 'Request failed (' + resp.status + ')'), { code: err.code || 'http', status: resp.status, data });
     }
     const wrap = (name) => async () => {
       try { return await resp[name](); } catch (e) { throw mapErr(e, timeout, signal); }
     };
-    return { json: wrap('json'), blob: wrap('blob'), status: resp.status };
+    return { json: wrap('json'), blob: wrap('blob'), status: resp.status, headers: resp.headers };
   } catch (e) {
     throw mapErr(e, timeout, signal);
   }

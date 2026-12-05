@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"net"
 	"net/http"
 	"runtime"
 	"sync"
@@ -105,6 +106,24 @@ type Server struct {
 	// the port it sent), before the reply is sent; it must not block. The
 	// address is unproven. Set it before serving.
 	OnPaired func(name, fp, addr string)
+	// PairRequests holds the join requests waiting for the owner (spec 7.2);
+	// NewServer sets one on the real clock. Set it before serving.
+	PairRequests *pairing.Requests
+	// SourceAllowed, when non-nil, replaces netguard.Allowed(ip, nil) as the
+	// LAN-only check of join requests (the listener applies it too). Set it
+	// before serving.
+	SourceAllowed func(net.IP) bool
+	// CAHolderName, when non-nil, names a PC of this group that holds the CA
+	// key, for join requests sent to a member that does not. Set it before
+	// serving.
+	CAHolderName func() string
+	// OnGroupCreated, when non-nil, is called after a join confirmed on a
+	// machine in no group made it create its group. Set it before serving.
+	OnGroupCreated func()
+
+	allowMu sync.Mutex    // serialises Allow (it may create the group)
+	endOnce sync.Once     // closes ending
+	ending  chan struct{} // closed by EndStreams
 
 	pairMu    sync.Mutex
 	pairNames map[string]string // pairing session -> requested machine name
@@ -119,7 +138,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	if self.Version == "" {
 		self.Version = Version
 	}
-	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux()}
+	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux(), PairRequests: pairing.NewRequests(time.Now), ending: make(chan struct{})}
 	s.Mux.Handle("GET /v1/info", s.Member(s.handleInfo))
 	s.Mux.Handle("GET /v1/audit", s.Member(s.handleAudit))
 	s.registerFS()

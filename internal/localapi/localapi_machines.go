@@ -1,6 +1,7 @@
 package localapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -104,6 +105,11 @@ func (a *API) record(b discovery.Beacon, addr string, member bool) {
 			}
 		}
 		delete(a.seen, oldest)
+	}
+	// Periodic announcements leave out Group and CA (only query replies carry
+	// them): keep what a reply said while the certificate is the same.
+	if old, ok := a.seen[b.Fingerprint]; ok && b.Group == "" && !b.CA && bytes.Equal(old.b.Cert, b.Cert) {
+		b.Group, b.CA, b.GroupCA = old.b.Group, old.b.CA, old.b.GroupCA
 	}
 	a.seen[b.Fingerprint] = sighting{b: b, addr: addr, member: member, at: now}
 }
@@ -222,7 +228,8 @@ func (a *API) handleMachines(w http.ResponseWriter, r *http.Request) {
 		cands = append(cands, c)
 	}
 	for fp, s := range seen {
-		if listed[fp] {
+		// PCs in no group are listed by /local/nearby only.
+		if listed[fp] || inNoGroup(s.b) {
 			continue
 		}
 		t := s.at.UTC()
