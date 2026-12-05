@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +33,7 @@ func (s *Server) registerTrust() {
 	// Pairing is open to machines that are not members yet; pairRoute audits it.
 	s.Mux.Handle("POST /v1/pair/start", s.pairRoute(s.handlePairStart))
 	s.Mux.Handle("POST /v1/pair/finish", s.pairRoute(s.handlePairFinish))
+	s.Mux.Handle("POST "+pairRequestPath, s.pairRoute(s.handlePairRequest))
 	s.Mux.Handle("POST /v1/trust/promote", s.Member(s.handlePromote))
 	s.Mux.Handle("GET /v1/trust/revocations", s.Member(s.handleGetRevocations))
 	s.Mux.Handle("POST /v1/trust/revocations", s.Member(s.handlePushRevocations))
@@ -197,13 +197,9 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	if !s.pairingAllowed(w, r, p.FP) {
 		return
 	}
-	if s.Peers != nil {
-		if known, err := s.Peers.Resolve(name); err == nil && known.Fingerprint != "" && known.Fingerprint != p.FP {
-			pairDeny(w, r, http.StatusConflict, CodeNameTaken, fmt.Sprintf(
-				"%s already knows another machine (another key) named %q; if that PC was reinstalled, run `rc forget %s --yes` on %s first, or give this PC another \"name\" in config.json",
-				s.Self.Name, name, name, s.Self.Name))
-			return
-		}
+	if msg, taken := s.nameTaken(name, p.FP); taken {
+		pairDeny(w, r, http.StatusConflict, CodeNameTaken, msg)
+		return
 	}
 	win := s.Pairing
 	if win == nil {
@@ -247,35 +243,15 @@ func (s *Server) handlePairFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	noteAudit(r, "name", name)
 	pub := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey) // pairRoute checked
-	cert, err := s.Trust.SignJoiner(pub, name)
-	if err != nil {
-		if errors.Is(err, trust.ErrNotCAHolder) {
-			pairDenyErr(w, r, err)
-		} else {
-			pairDeny(w, r, http.StatusInternalServerError, CodeInternal, "could not sign the member certificate")
-		}
+	m, e := s.admit(r, name, p.FP, pub, req.ListenPort)
+	if e != nil {
+		pairDeny(w, r, e.Status, e.Code, e.Message)
 		return
-	}
-	caCert := s.Trust.CACert()
-	if caCert == nil {
-		pairDeny(w, r, http.StatusInternalServerError, CodeInternal, "this machine left the group")
-		return
-	}
-	if s.Peers != nil {
-		if err := s.Peers.Upsert(peers.Peer{Name: name, Fingerprint: p.FP, LastSeen: time.Now().UTC()}); err != nil {
-			pairDeny(w, r, http.StatusConflict, CodeExists, "could not register the machine: "+err.Error())
-			return
-		}
-	}
-	if s.OnPaired != nil && req.ListenPort > 0 && req.ListenPort <= 65535 {
-		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-			s.OnPaired(name, p.FP, net.JoinHostPort(host, strconv.Itoa(req.ListenPort)))
-		}
 	}
 	WriteJSON(w, http.StatusOK, pairFinishResp{
-		MemberCert:  cert.Raw,
-		CACert:      caCert.Raw,
-		Revocations: s.Trust.Revocations(),
+		MemberCert:  m.cert.Raw,
+		CACert:      m.caCert.Raw,
+		Revocations: m.rl,
 		HostConfirm: hostConfirm,
 	})
 }

@@ -25,6 +25,11 @@ const (
 	// CodeNameTaken: pairing refused because another key is registered
 	// under the joiner's name (e.g. the PC was reinstalled).
 	CodeNameTaken = "name_taken"
+	// Join requests (POST /v1/pair/request).
+	CodeAlreadyMember   = "already_member"    // the joiner is already in the host's group
+	CodeNotCAHolder     = "not_ca_holder"     // only a CA holder can allow a join
+	CodeRateLimited     = "rate_limited"      // too many requests from one address
+	CodeTooManyRequests = "too_many_requests" // too many joiners waiting
 )
 
 type errorBody struct {

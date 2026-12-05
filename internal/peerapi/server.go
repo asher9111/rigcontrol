@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"net"
 	"net/http"
 	"runtime"
 	"sync"
@@ -105,6 +106,13 @@ type Server struct {
 	// the port it sent), before the reply is sent; it must not block. The
 	// address is unproven. Set it before serving.
 	OnPaired func(name, fp, addr string)
+	// PairRequests holds the join requests waiting for the owner (spec 7.2);
+	// NewServer sets one on the real clock. Set it before serving.
+	PairRequests *pairing.Requests
+	// SourceAllowed, when non-nil, replaces netguard.Allowed(ip, nil) as the
+	// LAN-only check of join requests (the listener applies it too). Set it
+	// before serving.
+	SourceAllowed func(net.IP) bool
 
 	pairMu    sync.Mutex
 	pairNames map[string]string // pairing session -> requested machine name
@@ -119,7 +127,7 @@ func NewServer(st *trust.State, self Info) *Server {
 	if self.Version == "" {
 		self.Version = Version
 	}
-	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux()}
+	s := &Server{Trust: st, Self: self, Mux: http.NewServeMux(), PairRequests: pairing.NewRequests(time.Now)}
 	s.Mux.Handle("GET /v1/info", s.Member(s.handleInfo))
 	s.Mux.Handle("GET /v1/audit", s.Member(s.handleAudit))
 	s.registerFS()
