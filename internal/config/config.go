@@ -4,6 +4,8 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -28,6 +30,10 @@ type Config struct {
 	AllowCIDRs    []string       `json:"allow_cidrs"`
 	Transfer      TransferConfig `json:"transfer"`
 	AllowedSIDs   []string       `json:"allowed_sids"`
+	// SASPolicyPrev is the SoftwareSASGeneration policy value before
+	// `rc service install` changed it (-1: it did not exist); nil: nothing
+	// recorded. Uninstall restores it.
+	SASPolicyPrev *int `json:"sas_policy_prev,omitempty"`
 }
 
 const fileName = "config.json"
@@ -92,4 +98,36 @@ func (c Config) Save() error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(c.DataDir, fileName), b, 0o644)
+}
+
+// load is a seam for tests.
+var load = Load
+
+// Resolve reads the node configuration the way the CLI does: dataDir, else
+// RC_DATA_DIR or the built-in data directory; pipe, when set, overrides the
+// config's pipe. When config.json exists but this account may not read it,
+// the defaults (which still find the control pipe) are returned with
+// unreadable set.
+func Resolve(dataDir, pipe string) (cfg Config, unreadable bool, err error) {
+	return ResolveWith(load, dataDir, pipe)
+}
+
+// ResolveWith is Resolve reading the file with read instead of Load (a seam
+// for callers that test the unreadable case).
+func ResolveWith(read func(dataDir string) (Config, error), dataDir, pipe string) (cfg Config, unreadable bool, err error) {
+	if dataDir == "" {
+		dataDir = Default().DataDir
+	}
+	cfg, err = read(dataDir)
+	if errors.Is(err, fs.ErrPermission) {
+		cfg = Default()
+		cfg.DataDir = dataDir
+		unreadable, err = true, nil
+	} else if err != nil {
+		return cfg, false, fmt.Errorf("config: %w", err)
+	}
+	if pipe != "" {
+		cfg.Pipe = pipe
+	}
+	return cfg, unreadable, nil
 }

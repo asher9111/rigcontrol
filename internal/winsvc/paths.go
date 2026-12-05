@@ -1,6 +1,10 @@
 package winsvc
 
-import "strings"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
 
 // InstallDir is where `rc service install` puts rc.exe; it is added to the
 // system PATH.
@@ -8,6 +12,20 @@ const InstallDir = `C:\Program Files\RigControl`
 
 // exeName is the installed program's file name.
 const exeName = "rc.exe"
+
+// viewerExeName is the viewer's file name, next to rc.exe in the install dir.
+const viewerExeName = "rc-viewer.exe"
+
+// shortcutLnk is the all-users Start-menu shortcut to the viewer (a seam for
+// tests).
+var shortcutLnk = filepath.Join(programData(), `Microsoft\Windows\Start Menu\Programs`, "RigControl Viewer.lnk")
+
+func programData() string {
+	if d := os.Getenv("ProgramData"); d != "" {
+		return d
+	}
+	return `C:\ProgramData`
+}
 
 // samePathEntry compares two PATH entries the way Windows resolves them:
 // case-insensitive, a trailing backslash or surrounding blanks don't matter.

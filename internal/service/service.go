@@ -83,8 +83,10 @@ type Service struct {
 type deps struct {
 	system   sysinfo.System
 	desktop  desktop.Desktop
+	live     desktop.Live
 	launcher session.Launcher
 	power    power.Power
+	sas      func() error    // nil: Ctrl+Alt+Del answers not_service
 	updater  peerapi.Updater // nil: the real one, built in Start
 	exeSHA   func() string   // nil: update.OwnSHA
 }
@@ -98,6 +100,10 @@ func WithSystem(s sysinfo.System) Option { return func(d *deps) { d.system = s }
 // WithDesktop replaces the desktop backend (default desktop.NewLocal()).
 func WithDesktop(dk desktop.Desktop) Option { return func(d *deps) { d.desktop = dk } }
 
+// WithLive replaces the live screen, input and clipboard backend (default
+// desktop.NewLocal()); nil turns those routes off (503).
+func WithLive(l desktop.Live) Option { return func(d *deps) { d.live = l } }
+
 // WithLauncher sets how programs are started as the logged-in user (service
 // mode). Without it exec and start run as the node's own account.
 func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher = l } }
@@ -105,6 +111,10 @@ func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher
 // WithPower replaces the reboot/shutdown/logoff backend (default power.New()).
 // Tests must always inject a fake.
 func WithPower(p power.Power) Option { return func(d *deps) { d.power = p } }
+
+// WithSAS sets what sends Ctrl+Alt+Del (service mode: sas.Send). Without it
+// POST /v1/sas answers not_service.
+func WithSAS(f func() error) Option { return func(d *deps) { d.sas = f } }
 
 // WithUpdater replaces what stages pushed updates (default: an
 // update.Stager on this exe's folder, which refuses unless the node runs as
@@ -116,9 +126,10 @@ func WithUpdater(u peerapi.Updater) Option { return func(d *deps) { d.updater = 
 func WithExeSHA(f func() string) Option { return func(d *deps) { d.exeSHA = f } }
 
 // newDeps applies options over the foreground defaults: sysinfo.New(),
-// desktop.NewLocal() and no Launcher.
+// desktop.NewLocal() (also the Live) and no Launcher.
 func newDeps(options []Option) deps {
-	d := deps{system: sysinfo.New(), desktop: desktop.NewLocal(), power: power.New()}
+	local := desktop.NewLocal()
+	d := deps{system: sysinfo.New(), desktop: local, live: local, power: power.New()}
 	for _, o := range options {
 		o(&d)
 	}
@@ -197,8 +208,10 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.server.Peers = s.peers
 	s.server.System = d.system
 	s.server.Desktop = d.desktop
+	s.server.Live = d.live
 	s.server.Launcher = d.launcher
 	s.server.Power = d.power
+	s.server.SAS = d.sas
 	s.server.Update = d.updater
 	if s.server.Update == nil {
 		s.server.Update = update.New(update.Options{DataDir: cfg.DataDir, Service: winsvc.ServiceName, IsService: winsvc.IsService})
@@ -442,13 +455,18 @@ func (s *Service) query(ctx context.Context) []discovery.Found {
 // newPeerHTTPServer is the peer API's HTTP server. Idle connections and slow
 // request headers are reaped; there is deliberately no ReadTimeout or
 // WriteTimeout, which would cut off long transfers and follow streams (an
-// open HTTP/2 stream keeps its connection from being idle).
+// open HTTP/2 stream keeps its connection from being idle). Instead, an
+// HTTP/2 connection that has been silent for 15 s is pinged and closed when
+// no answer comes within 10 s: a viewer whose link dropped (Wi-Fi off) is
+// noticed within ~25 s, which ends its live input stream so the rig
+// releases every key and button still held.
 func newPeerHTTPServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
 	return &http.Server{
 		Handler:           h,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		HTTP2:             &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
 		ErrorLog:          log.New(io.Discard, "", 0), // rejected handshakes are expected
 	}
 }

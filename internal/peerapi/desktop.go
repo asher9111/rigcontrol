@@ -35,14 +35,9 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	if d == nil {
 		return
 	}
-	monitor := -1
-	if v := r.URL.Query().Get("monitor"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < -1 {
-			WriteError(w, http.StatusBadRequest, CodeBadRequest, "monitor must be -1 or a monitor index")
-			return
-		}
-		monitor = n
+	monitor, ok := queryMonitor(w, r)
+	if !ok {
+		return
 	}
 	png, rect, err := d.Screenshot(r.Context(), monitor)
 	if err != nil {
@@ -53,6 +48,17 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(rectHeader, fmt.Sprintf("%d,%d,%d,%d", rect.X, rect.Y, rect.W, rect.H))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(png)
+}
+
+// queryMonitor parses ?monitor (default -1: the whole desktop), answering 400
+// when it is not -1 or an index.
+func queryMonitor(w http.ResponseWriter, r *http.Request) (int, bool) {
+	n, err := desktop.MonitorFromQuery(r.URL.Query())
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
+		return 0, false
+	}
+	return n, true
 }
 
 func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>RigControl</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="theme.css">
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 13px "Segoe UI", Tahoma, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; user-select: none; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+  .title { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; font-weight: 600; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .tm { display: flex; gap: 4px; font-weight: 400; }
+  .tm button { padding: 1px 9px; border-radius: 10px; border: 1px solid var(--btnLine); background: transparent; color: var(--muted); font-size: 11px; }
+  .tm button[aria-pressed=true] { background: var(--accent); color: var(--accentText); border-color: var(--accent); }
+
+  .body { flex: 1; display: flex; min-height: 0; }
+  .list { width: 210px; flex: none; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; }
+  .row { width: 100%; text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--line2); border-left: 3px solid transparent;
+         padding: 8px 10px 8px 7px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .row:focus-visible { outline-offset: -2px; }
+  .row[aria-selected=true] { background: var(--sel); border-left-color: var(--accent); }
+  .row .nm { min-width: 0; }
+  .row .nm b { font-weight: 600; }
+  .row small { color: var(--muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row.offline { opacity: .6; }
+  .dot { color: var(--off); flex: none; }
+  .dot.on { color: var(--ok); }
+  .dot.lock { color: var(--warn); }
+  .empty { padding: 14px 12px; color: var(--muted); }
+
+  .detail { flex: 1; min-width: 0; padding: 14px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+  .top { display: flex; gap: 12px; flex-wrap: wrap; }
+  .shot { width: 240px; height: 135px; flex: none; border-radius: 6px; background: var(--shot); color: var(--shotText); font-size: 11px;
+          display: flex; align-items: center; justify-content: center; text-align: center; overflow: hidden; padding: 4px; }
+  .shot img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .acts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex: 1; min-width: 220px; align-content: start; }
+  .act { background: var(--btn); border: 1px solid var(--btnLine); border-radius: 6px; padding: 8px 10px; display: flex; align-items: center; gap: 6px; }
+  .act:hover:not(:disabled) { border-color: var(--accent); }
+  .act.primary { background: var(--accent); color: var(--accentText); border-color: var(--accent); }
+  .act:disabled { opacity: .45; cursor: default; }
+  .lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 3px; }
+  .disks { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 16px; }
+  .bar { height: 6px; border-radius: 3px; overflow: hidden; background: var(--track); margin-top: 3px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .bar > i.ok { background: var(--ok); }
+  .bar > i.low { background: var(--warn); }
+  .bar > i.indet { width: 35%; animation: slide 1.4s ease-in-out infinite alternate; }
+  @keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
+  @media (prefers-reduced-motion: reduce) { .bar > i.indet { animation: none; width: 100%; opacity: .5; } }
+  .xfer { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+  .xfer .job + .job { margin-top: 8px; }
+  .muted { color: var(--muted); }
+  .err { color: var(--danger); }
+  .note { color: var(--muted); font-size: 12px; }
+
+  .status { padding: 4px 12px; border-top: 1px solid var(--line); background: var(--panel); color: var(--muted); min-height: 24px; }
+  .status.err { color: var(--danger); }
+
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 16px; min-width: 300px; max-width: 460px; }
+  dialog::backdrop { background: var(--backdrop); }
+  dialog h2 { margin: 0 0 8px; font-size: 15px; }
+  dialog .btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; flex-wrap: wrap; }
+  dialog .btns button { background: var(--btn); border: 1px solid var(--btnLine); border-radius: 6px; padding: 6px 12px; }
+  dialog .btns button.danger { background: var(--dangerBg); color: var(--dangerText); border-color: var(--dangerBg); }
+  dl.info { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; user-select: text; }
+  dl.info dt { color: var(--muted); }
+  dl.info dd { margin: 0; }
+
+  @media (max-width: 640px) { .body { flex-direction: column; } .list { width: auto; max-height: 40%; border-right: 0; border-bottom: 1px solid var(--line); } .shot { width: 100%; } }
+</style>
+</head>
+<body>
+  <div class="title">
+    <span>RigControl</span>
+    <span class="tm" id="themeSwitch" role="group" aria-label="Theme"></span>
+  </div>
+  <div class="body">
+    <div class="list" id="list" role="listbox" aria-label="PCs"></div>
+    <div class="detail" id="detail" aria-live="off"></div>
+  </div>
+  <div class="status" id="status" role="status"></div>
+  <dialog id="dlg" aria-labelledby="dlgTitle"></dialog>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

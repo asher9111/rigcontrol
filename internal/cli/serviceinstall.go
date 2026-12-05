@@ -64,7 +64,8 @@ func newServiceInstallCmd(opts *Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "install",
 		Short: "Install or upgrade the RigControl service (admin console)",
-		Long: "Copies rc.exe to " + winsvc.InstallDir + ", puts it on the system PATH, locks down the data\n" +
+		Long: "Copies rc.exe to " + winsvc.InstallDir + " (and rc-viewer.exe too, if it sits next to rc.exe, with a\n" +
+			"Start-menu shortcut), puts it on the system PATH, locks down the data\n" +
 			"folder, adds the firewall rules and starts the RigControl service. Running it again\n" +
 			"upgrades in place; this PC's keys and group membership are kept.",
 		Args: UsageArgs(cobra.NoArgs),
@@ -149,15 +150,19 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 				return err
 			}
 			existed := m.Exists(serviceName)
-			if err := winsvc.Uninstall(m, e, cfg.DataDir, purge); err != nil {
+			res, err := winsvc.Uninstall(m, e, cfg.DataDir, purge)
+			if err != nil {
 				return serviceErr("uninstall", err)
 			}
 			out := cmd.OutOrStdout()
 			if opts.JSON {
 				return json.NewEncoder(out).Encode(map[string]any{
 					"uninstalled": true, "service_removed": existed, "data_dir": cfg.DataDir, "purged": purge,
-					"program_folder_kept": winsvc.InstallDir,
+					"program_folder_kept": winsvc.InstallDir, "warnings": res.Warnings,
 				})
+			}
+			for _, w := range res.Warnings {
+				warn(cmd, opts, "uninstall_warning", w)
 			}
 			if existed {
 				fmt.Fprintf(out, "  stopped and removed the %s service\n", serviceName)
@@ -166,14 +171,15 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 			}
 			fmt.Fprintf(out, "  removed %s from the system PATH\n", winsvc.InstallDir)
 			fmt.Fprintln(out, "  removed RigControl's Windows Firewall rules")
+			fmt.Fprintln(out, "  removed the Start-menu shortcut for the viewer")
 			if purge {
 				fmt.Fprintf(out, "  deleted the data folder %s\n", cfg.DataDir)
 			} else {
 				fmt.Fprintf(out, "  kept the data folder %s (this PC's keys and group membership); --purge --yes deletes it\n", cfg.DataDir)
 			}
 			// rc.exe may be the very program running this command, which
-			// Windows cannot delete.
-			fmt.Fprintf(out, "  left the program folder %s; to remove it, close this console and in a new admin console run:\n"+
+			// Windows cannot delete (rc-viewer.exe may be running too).
+			fmt.Fprintf(out, "  left the program folder %s (rc.exe and rc-viewer.exe); to remove it, close this console and in a new admin console run:\n"+
 				"    rmdir /s /q \"%s\"\n", winsvc.InstallDir, winsvc.InstallDir)
 			return nil
 		},
@@ -217,6 +223,8 @@ func newServiceStatusCmd(opts *Options) *cobra.Command {
 			fmt.Fprintf(out, "pipe:      %s\n", ok(st.PipeOK, "no answer on "+cfg.Pipe))
 			fmt.Fprintf(out, "firewall:  %s\n", ok(st.FirewallOK, "rules missing — run `rc service install` in an admin console"))
 			fmt.Fprintf(out, "path:      %s\n", ok(st.PathOK, winsvc.InstallDir+" is not on the system PATH"))
+			fmt.Fprintf(out, "ctrl+alt+del: %s\n", ok(st.SASOK, "not allowed for the service — run `rc service install` in an admin console"))
+			fmt.Fprintf(out, "viewer:    %s\n", ok(st.ViewerOK, "not installed — put rc-viewer.exe next to rc.exe and run `rc service install` in an admin console"))
 			return nil
 		},
 	}

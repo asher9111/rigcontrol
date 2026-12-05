@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -22,6 +21,7 @@ import (
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/firewall"
 	"rigcontrol/internal/localapi"
+	"rigcontrol/internal/sas"
 	"rigcontrol/internal/service"
 	"rigcontrol/internal/session"
 	"rigcontrol/internal/update"
@@ -40,7 +40,7 @@ var (
 	agentSession  = session.ActiveSession
 	waitParent    = winsvc.WaitProcess
 	listenAgent   = winsvc.ListenAgentPipe
-	agentDesktop  = desktop.NewLocal
+	agentDesktop  = func() desktop.Desktop { return desktop.NewLocal() }
 	secureDataDir = acl.SecureDataDir
 )
 
@@ -246,7 +246,7 @@ func runAgent(ctx context.Context, pipe string, parent int) error {
 			cancel()
 		}()
 	}
-	return desktop.ServeAgent(ctx, ln, agentDesktop())
+	return desktop.ServeAgent(ctx, ln, agentDesktop(), desktop.AgentOptions{})
 }
 
 // readConfig and warnOut are seams for tests.
@@ -268,22 +268,12 @@ func warnConfigUnreadable(opts *Options, msg string) {
 // loadConfig reads config.json from --data-dir (default: RC_DATA_DIR or the
 // built-in data directory) and applies --pipe.
 func loadConfig(opts *Options) (config.Config, error) {
-	dir := opts.DataDir
-	if dir == "" {
-		dir = config.Default().DataDir
+	cfg, unreadable, err := config.ResolveWith(readConfig, opts.DataDir, opts.Pipe)
+	if err != nil {
+		return cfg, err
 	}
-	cfg, err := readConfig(dir)
-	if errors.Is(err, fs.ErrPermission) {
-		// Not readable by this user (a locked-down data folder): the
-		// defaults still find the control pipe.
-		cfg = config.Default()
-		cfg.DataDir = dir
+	if unreadable {
 		warnConfigUnreadable(opts, "config.json is not readable by this account; using defaults")
-	} else if err != nil {
-		return cfg, fmt.Errorf("config: %w", err)
-	}
-	if opts.Pipe != "" {
-		cfg.Pipe = opts.Pipe
 	}
 	return cfg, nil
 }
@@ -324,9 +314,12 @@ func runService(ctx context.Context, cmd *cobra.Command, opts *Options, cfg conf
 // the logged-in user, and the desktop is the session agent's (a session-0
 // service cannot see the user's screen itself).
 func serviceOptions(sup *winsvc.Supervisor) []service.Option {
+	agent := desktop.NewAgentClient(sup.Dial)
 	return []service.Option{
 		service.WithLauncher(session.NewWTS()),
-		service.WithDesktop(desktop.NewAgentClient(sup.Dial)),
+		service.WithDesktop(agent),
+		service.WithLive(agent),
+		service.WithSAS(sas.Send),
 	}
 }
 

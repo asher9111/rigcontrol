@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -11,7 +12,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"rigcontrol/internal/jobs"
+	"rigcontrol/internal/localapi"
+	"rigcontrol/internal/peerapi"
 	"rigcontrol/internal/rpath"
+	"rigcontrol/internal/xfer"
 )
 
 func init() {
@@ -110,33 +114,28 @@ func runTransfer(cmd *cobra.Command, opts *Options, n *node, srcArg, dstArg stri
 	if err != nil {
 		return err
 	}
-	// The job runs on the destination, which may not know this PC's aliases:
-	// send canonical names, and the source's fingerprint.
-	src, err := n.resolveMachine(ctx, srcM)
+	// The job runs on the destination (see xfer.Copy).
+	j, err := xfer.Copy(ctx, xferNode{n}, rpath.Path{Machine: srcM, Path: srcP}, dstM, dstP, xfer.Options{
+		Glob: f.glob, Newer: d, Checksum: f.checksum, LimitBps: limit, Parallel: f.parallel,
+	})
 	if err != nil {
-		return err
+		var me *xfer.MachineError
+		if errors.As(err, &me) {
+			return mapErr(me.Err, me.Machine)
+		}
+		return mapErr(err, dstM)
 	}
-	dst, err := n.resolveMachine(ctx, dstM)
-	if err != nil {
-		return err
-	}
-	dstM = dst.Name
-	spec := jobs.Spec{Kind: jobs.KindPull, Pull: &jobs.PullSpec{
-		SourceMachine: src.Name, SourceFingerprint: src.Fingerprint, SourcePath: srcP, DestPath: dstP,
-		Glob: f.glob, Checksum: f.checksum, LimitBps: limit, Parallel: f.parallel,
-		// The runner stats the source: a folder is copied with everything
-		// below it, a file ignores the flag. So -r only matters for what it
-		// already implies.
-		Recursive: true,
-	}}
-	if d > 0 {
-		spec.Pull.Newer = d.String()
-	}
-	j, err := submitJob(ctx, n, dstM, spec)
-	if err != nil {
-		return err
-	}
+	dstM = j.Machine
 	return startedJob(cmd, opts, n, dstM, j, f.detach)
+}
+
+// xferNode adapts the CLI's node to xfer.NodeAPI.
+type xferNode struct{ n *node }
+
+func (x xferNode) Client(machine string) *peerapi.Client { return x.n.client(machine) }
+
+func (x xferNode) Resolve(ctx context.Context, machine string) (localapi.Resolved, error) {
+	return x.n.resolveMachine(ctx, machine) // errors are already CLI errors; mapErr passes them on
 }
 
 // submitJob submits spec on machine.

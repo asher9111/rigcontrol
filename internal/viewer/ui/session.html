@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>RigControl</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="theme.css">
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 12px "Segoe UI", Tahoma, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; user-select: none; overflow: hidden; }
+  button, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+  .tb { display: flex; align-items: center; gap: 4px; padding: 5px 8px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; flex: none; }
+  .tb button, .tb select { padding: 4px 8px; border: 1px solid var(--btnLine); border-radius: 5px; background: var(--btn); white-space: nowrap; }
+  .tb button:hover:not(:disabled), .tb select:hover:not(:disabled) { border-color: var(--accent); }
+  .tb button[aria-pressed=true] { background: var(--accent); color: var(--accentText); border-color: var(--accent); }
+  .tb button:disabled, .tb select:disabled { opacity: .45; cursor: default; }
+  .tb label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+  .tb .grp { display: inline-flex; gap: 4px; }
+  .tb .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
+  .tb .conn { margin-left: auto; color: var(--muted); white-space: nowrap; }
+  .conn .dot { color: var(--off); }
+  .conn.live .dot { color: var(--ok); }
+  .conn.wait .dot { color: var(--warn); }
+  .conn.err .dot { color: var(--danger); }
+
+  .screen { flex: 1; min-height: 0; display: flex; overflow: hidden; background: var(--screen); position: relative; }
+  .screen.scroll { overflow: auto; }
+  canvas { margin: auto; flex: none; display: block; touch-action: none; outline: none; }
+  canvas.control { cursor: default; }
+  canvas.view { cursor: not-allowed; }
+  canvas:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px;
+             color: var(--screenText); font-size: 13px; pointer-events: none; }
+  .overlay[hidden] { display: none; }
+
+  .sstat { display: flex; gap: 14px; padding: 4px 10px; background: var(--panel); border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; min-height: 22px; flex: none; }
+  .sstat .slow { color: var(--warn); }
+  .sstat .msg { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sstat .msg.err { color: var(--danger); }
+
+  /* Full screen: the remote screen fills it; the toolbar slides in at the top edge. */
+  :root.full .tb { position: fixed; top: 0; left: 0; right: 0; z-index: 2; transform: translateY(calc(-100% + 4px)); transition: transform .15s; box-shadow: 0 2px 8px var(--backdrop); }
+  :root.full .tb:hover, :root.full .tb:focus-within { transform: none; }
+  :root.full .sstat { display: none; }
+  @media (prefers-reduced-motion: reduce) { :root.full .tb { transition: none; } }
+</style>
+</head>
+<body>
+  <div class="tb" role="toolbar" aria-label="Session">
+    <span class="grp" role="group" aria-label="Mode">
+      <button type="button" id="modeControl" aria-pressed="true" title="Send mouse and keyboard to the PC">&#x1F5B1; Control</button>
+      <button type="button" id="modeView" aria-pressed="false" title="Watch only: nothing is sent">&#x1F441; View only</button>
+    </span>
+    <span class="sep"></span>
+    <button type="button" id="btnSAS" title="Send Ctrl+Alt+Del (needs the installed service)">Ctrl+Alt+Del</button>
+    <button type="button" id="btnWin" title="Press the Windows key on the PC">&#x229E; Win</button>
+    <button type="button" id="btnAltTab" title="Press Alt+Tab on the PC">Alt+Tab</button>
+    <button type="button" id="btnClip" aria-pressed="true" title="Sync the clipboard: this PC's goes over when you enter the window, the PC's comes back when you leave">&#x1F4CB; Clipboard &#x21C4;</button>
+    <span class="sep"></span>
+    <label>&#x1F5A5; <select id="selMonitor" aria-label="Monitor"><option value="0">Monitor 1</option></select></label>
+    <label>Quality <select id="selQuality" aria-label="Quality">
+      <option value="fast">Fast</option><option value="balanced">Balanced</option><option value="sharp">Sharp</option>
+    </select></label>
+    <label>FPS <select id="selFPS" aria-label="Frames per second">
+      <option value="5">5</option><option value="10">10</option><option value="20">20</option>
+    </select></label>
+    <span class="sep"></span>
+    <span class="grp" role="group" aria-label="Scale">
+      <button type="button" id="btnFit" aria-pressed="true" title="Scale the screen to the window">Fit</button>
+      <button type="button" id="btn1to1" aria-pressed="false" title="One screen pixel per display pixel; scroll to move around">1:1</button>
+    </span>
+    <button type="button" id="btnFull" aria-pressed="false" title="Full screen">&#x26F6; Full screen</button>
+    <span class="conn" id="conn" role="status"><span class="dot" aria-hidden="true">&#x25CF;</span> <span id="connText">connecting&#x2026;</span></span>
+  </div>
+  <div class="screen" id="screen">
+    <canvas id="cv" width="0" height="0" tabindex="0" aria-label="Remote screen"></canvas>
+    <div class="overlay" id="overlay">connecting&#x2026;</div>
+  </div>
+  <div class="sstat">
+    <span id="stFps" title="Frames painted per second">&#x2013; fps</span>
+    <span id="stRate" title="Stream data rate">&#x2013; kbit/s</span>
+    <span id="stSize" title="Remote monitor size">&#x2013;</span>
+    <span id="stLast" title="Time since the PC last sent a frame or keepalive">&#x2013;</span>
+    <span class="msg" id="stMsg" role="status"></span>
+  </div>
+  <script type="module" src="session.js"></script>
+</body>
+</html>

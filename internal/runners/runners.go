@@ -62,7 +62,11 @@ func (r *PullRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (in
 		LimitBps: spec.LimitBps,
 		Parallel: spec.Parallel,
 		Checksum: spec.Checksum,
-		Events:   func(e transfer.Event) { out.Event(e) },
+		Events: func(e transfer.Event) {
+			out.Event(e)
+			out.SetProgress(jobs.Progress{BytesDone: e.BytesDone, BytesTotal: e.BytesTotal,
+				FilesDone: int64(e.FilesDone), FilesTotal: int64(e.FilesTotal)})
+		},
 
 		RetryWindow: r.RetryWindow,
 		Backoff:     r.Backoff,

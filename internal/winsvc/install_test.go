@@ -2,6 +2,7 @@ package winsvc
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,12 +80,49 @@ type fakeEnv struct {
 	version    string
 	// configAtACL is config.json as SecureDataDir found it.
 	configAtACL []byte
+	// The SoftwareSASGeneration policy: sasExists says whether it is set.
+	sasExists bool
+	sasValue  uint32
+	sasErr    error // SASPolicy's and SetSASPolicy's failure
+	// viewerCopyErr fails the copy of rc-viewer.exe; shortcutErr fails
+	// CreateShortcut.
+	viewerCopyErr, shortcutErr error
+}
+
+func (e *fakeEnv) CreateShortcut(lnk, target string) error {
+	e.log.add("shortcut " + lnk + " -> " + target)
+	return e.shortcutErr
+}
+func (e *fakeEnv) RemoveShortcut(lnk string) error {
+	e.log.add("shortcut remove " + lnk)
+	return nil
+}
+
+func (e *fakeEnv) SASPolicy() (uint32, bool, error) { return e.sasValue, e.sasExists, e.sasErr }
+func (e *fakeEnv) SetSASPolicy(v uint32) error {
+	e.log.add(fmt.Sprintf("sas set %d", v))
+	if e.sasErr != nil {
+		return e.sasErr
+	}
+	e.sasValue, e.sasExists = v, true
+	return nil
+}
+func (e *fakeEnv) DeleteSASPolicy() error {
+	e.log.add("sas delete")
+	if e.sasErr != nil {
+		return e.sasErr
+	}
+	e.sasValue, e.sasExists = 0, false
+	return nil
 }
 
 func (e *fakeEnv) IsElevated() bool       { return e.elevated }
 func (e *fakeEnv) CurrentUserSID() string { return e.sid }
 func (e *fakeEnv) CopyFile(src, dst string) error {
 	e.log.add("copy " + src + " -> " + dst)
+	if filepath.Base(dst) == viewerExeName && e.viewerCopyErr != nil {
+		return e.viewerCopyErr
+	}
 	return e.copyErr
 }
 func (e *fakeEnv) AddToSystemPath(dir string) error {
@@ -135,8 +173,9 @@ const testSID = "S-1-5-21-1-2-3-1001"
 // returns a fresh fake system and a config whose DataDir is a temp dir.
 func setup(t *testing.T) (*calls, *fakeManager, *fakeEnv, config.Config) {
 	t.Helper()
-	oldDir, oldData := installDir, builtinDataDir
-	t.Cleanup(func() { installDir, builtinDataDir = oldDir, oldData })
+	oldDir, oldData, oldLnk := installDir, builtinDataDir, shortcutLnk
+	t.Cleanup(func() { installDir, builtinDataDir, shortcutLnk = oldDir, oldData, oldLnk })
+	shortcutLnk = filepath.Join(t.TempDir(), "Programs", "RigControl Viewer.lnk")
 	installDir = filepath.Join(t.TempDir(), "RigControl")
 	builtinDataDir = func() string { return `C:\ProgramData\RigControl` }
 
@@ -221,6 +260,7 @@ func TestInstall_FreshInstallSteps(t *testing.T) {
 	want := calls{
 		"copy " + self + " -> " + exe,
 		"acl " + cfg.DataDir,
+		"sas set 1",
 		"firewall",
 		"path add " + installDir,
 		"create RigControl",
@@ -244,7 +284,7 @@ func TestInstall_FreshInstallSteps(t *testing.T) {
 	if !HasPathEntry(e.path, installDir) {
 		t.Fatalf("PATH = %q", e.path)
 	}
-	if len(res.Steps) < 6 || len(res.Warnings) != 0 {
+	if len(res.Steps) < 6 || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "viewer not found next to rc.exe") {
 		t.Fatalf("result = %+v", res)
 	}
 	if res.Exe != exe || res.DataDir != cfg.DataDir {
@@ -406,7 +446,7 @@ func TestInstall_PipeNeverAnswers(t *testing.T) {
 func TestInstall_FirewallMissingIsAWarning(t *testing.T) {
 	_, m, e, cfg := setup(t)
 	fw := &noFirewallEnv{e}
-	res, err := Install(m, fw, cfg, `C:\x\rc.exe`)
+	res, err := Install(m, fw, cfg, stageSelf(t, true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +464,7 @@ func TestUninstall_NeedsAdmin(t *testing.T) {
 	log, m, e, cfg := setup(t)
 	e.elevated = false
 	m.exists = true
-	if err := Uninstall(m, e, cfg.DataDir, true); !errors.Is(err, ErrNeedAdmin) {
+	if _, err := Uninstall(m, e, cfg.DataDir, true); !errors.Is(err, ErrNeedAdmin) {
 		t.Fatalf("err = %v", err)
 	}
 	if len(*log) != 0 {
@@ -439,7 +479,7 @@ func TestUninstall_KeepsDataUnlessPurge(t *testing.T) {
 			t.Fatal(err)
 		}
 		*log = nil
-		if err := Uninstall(m, e, cfg.DataDir, purge); err != nil {
+		if _, err := Uninstall(m, e, cfg.DataDir, purge); err != nil {
 			t.Fatal(err)
 		}
 		want := calls{
@@ -447,6 +487,8 @@ func TestUninstall_KeepsDataUnlessPurge(t *testing.T) {
 			"delete RigControl",
 			"path remove " + installDir,
 			"firewall remove",
+			"shortcut remove " + shortcutLnk,
+			"sas delete",
 		}
 		if purge {
 			want = append(want, "remove all "+cfg.DataDir)
@@ -467,10 +509,10 @@ func TestUninstall_KeepsDataUnlessPurge(t *testing.T) {
 func TestUninstall_NotInstalledStillCleansUp(t *testing.T) {
 	log, m, e, cfg := setup(t)
 	e.path = AddPathEntry(e.path, installDir)
-	if err := Uninstall(m, e, cfg.DataDir, false); err != nil {
+	if _, err := Uninstall(m, e, cfg.DataDir, false); err != nil {
 		t.Fatal(err)
 	}
-	want := calls{"path remove " + installDir, "firewall remove"}
+	want := calls{"path remove " + installDir, "firewall remove", "shortcut remove " + shortcutLnk}
 	if !slices.Equal(*log, want) {
 		t.Fatalf("calls = %q", *log)
 	}
@@ -487,6 +529,178 @@ func TestStatus(t *testing.T) {
 	want := ServiceStatus{Installed: true, State: "running", Version: "1.2.3", PipeOK: true, FirewallOK: true, PathOK: true}
 	if s := Status(m, e); s != want {
 		t.Fatalf("status = %+v, want %+v", s, want)
+	}
+	for _, tc := range []struct {
+		exists bool
+		v      uint32
+		want   bool
+	}{{false, 0, false}, {true, 0, false}, {true, 1, true}, {true, 2, false}, {true, 3, true}} {
+		e.sasExists, e.sasValue = tc.exists, tc.v
+		if s := Status(m, e); s.SASOK != tc.want {
+			t.Fatalf("policy %v/%d: sas_ok = %v, want %v", tc.exists, tc.v, s.SASOK, tc.want)
+		}
+	}
+}
+
+func TestInstall_SetsSASPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		exists     bool
+		value      uint32
+		wantValue  uint32
+		wantSet    bool
+		wantPrev   int
+		wantRecord bool
+	}{
+		{"absent", false, 0, 1, true, -1, true},
+		{"zero", true, 0, 1, true, 0, true},
+		{"two", true, 2, 3, true, 2, true},
+		{"one untouched", true, 1, 1, false, 0, false},
+		{"three untouched", true, 3, 3, false, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, m, e, cfg := setup(t)
+			e.sasExists, e.sasValue = tc.exists, tc.value
+			if _, err := Install(m, e, cfg, `C:\x\rc.exe`); err != nil {
+				t.Fatal(err)
+			}
+			if !e.sasExists || e.sasValue != tc.wantValue {
+				t.Fatalf("policy = %v/%d, want %d", e.sasExists, e.sasValue, tc.wantValue)
+			}
+			if set := slices.ContainsFunc(*log, func(s string) bool { return strings.HasPrefix(s, "sas set") }); set != tc.wantSet {
+				t.Fatalf("calls %q: set = %v", *log, set)
+			}
+			prev := readConfig(t, cfg.DataDir).SASPolicyPrev
+			if tc.wantRecord != (prev != nil) || (prev != nil && *prev != tc.wantPrev) {
+				t.Fatalf("sas_policy_prev = %v, want %v (recorded %v)", prev, tc.wantPrev, tc.wantRecord)
+			}
+		})
+	}
+}
+
+// The previous value is recorded in config.json before the policy changes, so
+// a crash in between can still be undone; and a reinstall must not record
+// our own 1 as the previous value.
+func TestInstall_SASPolicyRecordedFirstAndOnce(t *testing.T) {
+	_, m, e, cfg := setup(t)
+	e.sasExists, e.sasValue = true, 2
+	var recordedAtSet *int
+	rec := &sasProbeEnv{fakeEnv: e, dir: cfg.DataDir, at: &recordedAtSet}
+	if _, err := Install(m, rec, cfg, `C:\x\rc.exe`); err != nil {
+		t.Fatal(err)
+	}
+	if recordedAtSet == nil || *recordedAtSet != 2 {
+		t.Fatalf("config.json at the policy change had sas_policy_prev = %v, want 2", recordedAtSet)
+	}
+	// Reinstall (policy is now 3): the record stays 2. Even a policy that
+	// was reset to 0 afterwards keeps the first record.
+	for _, v := range []uint32{3, 0} {
+		e.sasExists, e.sasValue = true, v
+		cfg2, err := config.Load(cfg.DataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Install(m, e, cfg2, `C:\x\rc.exe`); err != nil {
+			t.Fatal(err)
+		}
+		if prev := readConfig(t, cfg.DataDir).SASPolicyPrev; prev == nil || *prev != 2 {
+			t.Fatalf("after reinstall over %d: sas_policy_prev = %v, want 2", v, prev)
+		}
+	}
+}
+
+// sasProbeEnv reads config.json at the moment the policy is changed.
+type sasProbeEnv struct {
+	*fakeEnv
+	dir string
+	at  **int
+}
+
+func (e *sasProbeEnv) SetSASPolicy(v uint32) error {
+	c, err := config.Load(e.dir)
+	if err == nil {
+		*e.at = c.SASPolicyPrev
+	}
+	return e.fakeEnv.SetSASPolicy(v)
+}
+
+func TestInstall_SASPolicyFailureIsAWarning(t *testing.T) {
+	_, m, e, cfg := setup(t)
+	e.sasErr = errors.New("access denied")
+	res, err := Install(m, e, cfg, stageSelf(t, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "Ctrl+Alt+Del") {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	if m.state != "running" {
+		t.Fatalf("service state %q", m.state)
+	}
+}
+
+func TestUninstall_RestoresSASPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		exists     bool
+		value      uint32
+		wantExists bool
+		wantValue  uint32
+		wantDelete bool
+	}{
+		{"absent", false, 0, false, 0, true},
+		{"zero", true, 0, true, 0, false},
+		{"two", true, 2, true, 2, false},
+		{"one untouched", true, 1, true, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, m, e, cfg := setup(t)
+			e.sasExists, e.sasValue = tc.exists, tc.value
+			if _, err := Install(m, e, cfg, `C:\x\rc.exe`); err != nil {
+				t.Fatal(err)
+			}
+			*log = nil
+			res, err := Uninstall(m, e, cfg.DataDir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.sasExists != tc.wantExists || e.sasValue != tc.wantValue {
+				t.Fatalf("policy = %v/%d, want %v/%d", e.sasExists, e.sasValue, tc.wantExists, tc.wantValue)
+			}
+			if del := slices.Contains(*log, "sas delete"); del != tc.wantDelete {
+				t.Fatalf("calls %q", *log)
+			}
+			if len(res.Warnings) != 0 {
+				t.Fatalf("warnings %q", res.Warnings)
+			}
+			// The record is cleared.
+			if prev := readConfig(t, cfg.DataDir).SASPolicyPrev; prev != nil {
+				t.Fatalf("sas_policy_prev = %d after uninstall", *prev)
+			}
+		})
+	}
+}
+
+func TestUninstall_SASRestoreFailureIsAWarning(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	if _, err := Install(m, e, cfg, `C:\x\rc.exe`); err != nil {
+		t.Fatal(err)
+	}
+	*log = nil
+	e.sasErr = errors.New("access denied")
+	res, err := Uninstall(m, e, cfg.DataDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "Ctrl+Alt+Del") {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	// Uninstall carried on, and the record is kept so a later uninstall can retry.
+	if !slices.Contains(*log, "firewall remove") {
+		t.Fatalf("calls %q", *log)
+	}
+	if prev := readConfig(t, cfg.DataDir).SASPolicyPrev; prev == nil || *prev != -1 {
+		t.Fatalf("sas_policy_prev = %v, want kept at -1", prev)
 	}
 }
 
@@ -592,7 +806,7 @@ func TestUninstall_PurgeRefusesForeignFolder(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := Uninstall(m, e, dir, true)
+	_, err := Uninstall(m, e, dir, true)
 	if err == nil || !strings.Contains(err.Error(), "does not look like a RigControl data folder") {
 		t.Fatalf("err = %v", err)
 	}
@@ -606,7 +820,139 @@ func TestUninstall_PurgeRefusesForeignFolder(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "identity.key"), []byte("k"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Uninstall(m, e, dir, true); err != nil {
+	if _, err := Uninstall(m, e, dir, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// stageSelf makes a folder holding rc.exe (and rc-viewer.exe when withViewer)
+// and returns the path of rc.exe.
+func stageSelf(t *testing.T, withViewer bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	self := filepath.Join(dir, "rc.exe")
+	if err := os.WriteFile(self, []byte("rc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if withViewer {
+		if err := os.WriteFile(filepath.Join(dir, viewerExeName), []byte("viewer"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return self
+}
+
+func TestInstall_CopiesViewerAndShortcut(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	self := stageSelf(t, true)
+	res, err := Install(m, e, cfg, self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := filepath.Join(installDir, viewerExeName)
+	want := []string{
+		"copy " + self + " -> " + filepath.Join(installDir, "rc.exe"),
+		"copy " + filepath.Join(filepath.Dir(self), viewerExeName) + " -> " + viewer,
+		"shortcut " + shortcutLnk + " -> " + viewer,
+	}
+	var got []string
+	for _, c := range *log {
+		if strings.HasPrefix(c, "copy ") || strings.HasPrefix(c, "shortcut ") {
+			got = append(got, c)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("calls: got %q want %q", got, want)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	if !slices.ContainsFunc(res.Steps, func(s string) bool { return strings.Contains(s, "Start menu") }) {
+		t.Fatalf("steps = %q", res.Steps)
+	}
+}
+
+func TestInstall_WarnsWhenViewerMissing(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	res, err := Install(m, e, cfg, stageSelf(t, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "viewer not found next to rc.exe — copy rc-viewer.exe there and run install again"; !slices.Contains(res.Warnings, want) {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	for _, c := range *log {
+		if strings.HasPrefix(c, "shortcut ") || strings.Contains(c, viewerExeName) {
+			t.Fatalf("viewer touched: %q", *log)
+		}
+	}
+}
+
+// A viewer that is running cannot be updated: a warning, not a failed
+// install, and the shortcut is not made for a viewer that is not there.
+func TestInstall_ViewerCopyFailureIsAWarning(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	e.viewerCopyErr = errors.New("access denied")
+	res, err := Install(m, e, cfg, stageSelf(t, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+		return strings.Contains(w, "close the RigControl viewer and run install again to update it")
+	}) {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	if slices.ContainsFunc(*log, func(c string) bool { return strings.HasPrefix(c, "shortcut ") }) {
+		t.Fatalf("shortcut made without a viewer: %q", *log)
+	}
+	if !slices.Contains(*log, "start RigControl") {
+		t.Fatalf("service not started: %q", *log)
+	}
+}
+
+func TestInstall_ShortcutFailureIsAWarning(t *testing.T) {
+	_, m, e, cfg := setup(t)
+	e.shortcutErr = errors.New("no powershell")
+	res, err := Install(m, e, cfg, stageSelf(t, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "Start-menu shortcut") && strings.Contains(w, "no powershell") }) {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+}
+
+func TestUninstall_RemovesShortcut(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	if _, err := Uninstall(m, e, cfg.DataDir, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(*log, "shortcut remove "+shortcutLnk) {
+		t.Fatalf("calls = %q", *log)
+	}
+}
+
+func TestStatus_ViewerOK(t *testing.T) {
+	_, m, e, _ := setup(t)
+	if s := Status(m, e); s.ViewerOK {
+		t.Fatal("viewer_ok with nothing installed")
+	}
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(installDir, viewerExeName), []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if s := Status(m, e); s.ViewerOK {
+		t.Fatal("viewer_ok without the shortcut")
+	}
+	if err := os.MkdirAll(filepath.Dir(shortcutLnk), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shortcutLnk, []byte("l"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if s := Status(m, e); !s.ViewerOK {
+		t.Fatal("viewer_ok = false with exe and shortcut in place")
 	}
 }

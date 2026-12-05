@@ -12,8 +12,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"rigcontrol/internal/clipboard"
+	"rigcontrol/internal/screen"
 )
 
 // The session agent (`rc agent`) runs in the console session and serves its
@@ -22,28 +27,61 @@ import (
 const (
 	agentInputMax      = 64 << 10  // POST /input body
 	agentScreenshotMax = 256 << 20 // a 4K × 2 PNG is far smaller
+	agentThumbnailMax  = 16 << 20  // a 1920-wide JPEG is far smaller
 	agentErrorMax      = 64 << 10
 	agentRectHeader    = "X-RC-Rect"
 	agentCodeNoDesktop = "no_desktop"
 	agentCodeBad       = "bad_request"
+	agentCodeTooLarge  = "too_large"
 	agentCodeInternal  = "internal"
 )
 
-// agentCallTimeout bounds each AgentClient call.
+// AgentOptions are the agent's injectable backends; zero fields mean the
+// real ones.
+type AgentOptions struct {
+	// OpenCapturer opens the capturer of each /stream (default
+	// screen.OpenCapturer).
+	OpenCapturer CaptureOpener
+	// Clipboard backs /clipboard (default the system clipboard).
+	Clipboard clipboard.Text
+}
+
+type clipboardBody struct {
+	Text string `json:"text"`
+}
+
+// agentDrainTimeout bounds how long a stopping agent waits for its live
+// handlers (input sessions releasing held input, streams closing their
+// capturers).
+var agentDrainTimeout = 5 * time.Second
+
+// agentCallTimeout bounds each short AgentClient call, and the wait for the
+// response headers of a stream.
 var agentCallTimeout = 10 * time.Second
 
 // ServeAgent serves d on ln until ctx is done, then returns nil. It closes
 // ln. The agent lives as long as the service does (its parent watch), so it
 // is always there when a screenshot is asked for.
 //
-//	GET  /monitors            → []Monitor
-//	GET  /screenshot?monitor= → PNG, X-RC-Rect: x,y,w,h
-//	POST /input               ← InputEvent (at most 64 KiB)
+//	GET  /monitors                     → []Monitor
+//	GET  /screenshot?monitor=          → PNG, X-RC-Rect: x,y,w,h
+//	GET  /thumbnail?monitor=&maxw=     → JPEG, X-RC-Rect: x,y,w,h
+//	POST /input                        ← InputEvent (at most 64 KiB)
+//	GET  /stream?monitor=&fps=&quality= → application/x-rc-frames, until the client leaves
+//	POST /input/stream                 ← JSON lines of InputEvent; 200 at once, ends with the session
+//	GET  /clipboard                    → {"text"}
+//	PUT  /clipboard                    ← {"text"}
 //
-// Errors are {"error":{"code","message"}}; code no_desktop is ErrNoDesktop.
-func ServeAgent(ctx context.Context, ln net.Listener, d Desktop) error {
+// Errors are {"error":{"code","message"}}; code no_desktop is ErrNoDesktop,
+// too_large is clipboard.ErrTooLarge. The streams have no time limit.
+//
+// On return the live handlers have finished (at most agentDrainTimeout is
+// spent waiting): the process exits right after, and an input session must
+// first release what it holds, or a key pressed with SendInput stays down.
+func ServeAgent(ctx context.Context, ln net.Listener, d Desktop, opts AgentOptions) error {
+	var live handlerSet
 	srv := &http.Server{
-		Handler:           agentHandler(d),
+		Handler:           agentHandler(d, opts, &live),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	stop := make(chan struct{})
@@ -56,13 +94,67 @@ func ServeAgent(ctx context.Context, ln net.Listener, d Desktop) error {
 		}
 	}()
 	err := srv.Serve(ln)
+	// Closing the connections ends the live handlers: their request
+	// contexts are cancelled and their reads and writes fail.
+	srv.Close()
+	live.wait(agentDrainTimeout)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
 }
 
-func agentHandler(d Desktop) http.Handler {
+// handlerSet counts the running long-lived handlers so a stopping agent can
+// wait for them.
+type handlerSet struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{} // closed when n drops to 0
+}
+
+func (h *handlerSet) add() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.n == 0 {
+		h.idle = make(chan struct{})
+	}
+	h.n++
+}
+
+func (h *handlerSet) done() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.n--
+	if h.n == 0 {
+		close(h.idle)
+	}
+}
+
+// wait waits until no handler runs, or for at most timeout.
+func (h *handlerSet) wait(timeout time.Duration) {
+	h.mu.Lock()
+	idle := h.idle
+	busy := h.n > 0
+	h.mu.Unlock()
+	if !busy {
+		return
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-idle:
+	case <-t.C:
+	}
+}
+
+func agentHandler(d Desktop, opts AgentOptions, live *handlerSet) http.Handler {
+	open, clip := opts.OpenCapturer, opts.Clipboard
+	if open == nil {
+		open = screen.OpenCapturer
+	}
+	if clip == nil {
+		clip = clipboard.System{}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /monitors", func(w http.ResponseWriter, r *http.Request) {
 		mons, err := d.Monitors(r.Context())
@@ -77,25 +169,109 @@ func agentHandler(d Desktop) http.Handler {
 		_ = json.NewEncoder(w).Encode(mons)
 	})
 	mux.HandleFunc("GET /screenshot", func(w http.ResponseWriter, r *http.Request) {
-		monitor := -1
-		if v := r.URL.Query().Get("monitor"); v != "" {
-			n, err := strconv.Atoi(v)
-			if err != nil || n < -1 {
-				writeAgentFailure(w, http.StatusBadRequest, agentCodeBad, "monitor must be -1 or a monitor index")
-				return
-			}
-			monitor = n
+		monitor, err := MonitorFromQuery(r.URL.Query())
+		if err != nil {
+			writeAgentError(w, err)
+			return
 		}
 		png, rect, err := d.Screenshot(r.Context(), monitor)
 		if err != nil {
 			writeAgentError(w, err)
 			return
 		}
-		h := w.Header()
-		h.Set("Content-Type", "image/png")
-		h.Set("Content-Length", strconv.Itoa(len(png)))
-		h.Set(agentRectHeader, fmt.Sprintf("%d,%d,%d,%d", rect.X, rect.Y, rect.W, rect.H))
-		_, _ = w.Write(png)
+		writeImage(w, "image/png", png, rect)
+	})
+	mux.HandleFunc("GET /thumbnail", func(w http.ResponseWriter, r *http.Request) {
+		monitor, err := MonitorFromQuery(r.URL.Query())
+		if err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		maxw, err := ThumbnailWidthFromQuery(r.URL.Query())
+		if err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		jpg, rect, err := d.Thumbnail(r.Context(), monitor, maxw)
+		if err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		writeImage(w, "image/jpeg", jpg, rect)
+	})
+	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+		live.add()
+		defer live.done()
+		o, err := StreamOptionsFromQuery(r.URL.Query())
+		if err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		o, c, err := openStream(r.Context(), d, open, o)
+		if err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		// Deferred: closed only after Stream has returned, never during Next.
+		defer c.Close()
+		w.Header().Set("Content-Type", FramesContentType)
+		w.WriteHeader(http.StatusOK)
+		// Stream flushes every message; it ends when the client leaves
+		// (r.Context() is cancelled and writes fail) or capturing fails
+		// (after an 'E' message).
+		_ = screen.Stream(r.Context(), c, o, screen.NewWriter(w))
+	})
+	mux.HandleFunc("POST /input/stream", func(w http.ResponseWriter, r *http.Request) {
+		live.add()
+		defer live.done()
+		rc := http.NewResponseController(w)
+		if err := rc.EnableFullDuplex(); err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if err := rc.Flush(); err != nil {
+			return
+		}
+		// runInput releases held input on every way out. A session that
+		// ends on bad input says why in the response body.
+		if err := runInput(r.Context(), d, r.Body); err != nil {
+			var bad *badRequestError
+			if errors.As(err, &bad) {
+				_ = json.NewEncoder(w).Encode(errorBody(agentCodeBad, err.Error()))
+			}
+		}
+	})
+	mux.HandleFunc("GET /clipboard", func(w http.ResponseWriter, r *http.Request) {
+		text, err := clip.Get()
+		if err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(clipboardBody{text})
+	})
+	mux.HandleFunc("PUT /clipboard", func(w http.ResponseWriter, r *http.Request) {
+		var b clipboardBody
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, clipboard.MaxJSONBody)).Decode(&b); err != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(err, &tooBig) {
+				writeAgentError(w, clipboard.ErrTooLarge)
+				return
+			}
+			writeAgentFailure(w, http.StatusBadRequest, agentCodeBad, "invalid clipboard body: "+err.Error())
+			return
+		}
+		if len(b.Text) > clipboard.MaxBytes {
+			writeAgentError(w, clipboard.ErrTooLarge)
+			return
+		}
+		if err := clip.Set(b.Text); err != nil {
+			writeAgentError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /input", func(w http.ResponseWriter, r *http.Request) {
 		var ev InputEvent
@@ -112,6 +288,14 @@ func agentHandler(d Desktop) http.Handler {
 	return mux
 }
 
+func writeImage(w http.ResponseWriter, contentType string, data []byte, rect Rect) {
+	h := w.Header()
+	h.Set("Content-Type", contentType)
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	h.Set(agentRectHeader, fmt.Sprintf("%d,%d,%d,%d", rect.X, rect.Y, rect.W, rect.H))
+	_, _ = w.Write(data)
+}
+
 type agentErrorBody struct {
 	Error struct {
 		Code    string `json:"code"`
@@ -119,20 +303,30 @@ type agentErrorBody struct {
 	} `json:"error"`
 }
 
+func errorBody(code, msg string) agentErrorBody {
+	var b agentErrorBody
+	b.Error.Code, b.Error.Message = code, msg
+	return b
+}
+
 func writeAgentError(w http.ResponseWriter, err error) {
-	if errors.Is(err, ErrNoDesktop) {
+	var bad *badRequestError
+	switch {
+	case errors.Is(err, ErrNoDesktop):
 		writeAgentFailure(w, http.StatusConflict, agentCodeNoDesktop, err.Error())
-		return
+	case errors.As(err, &bad):
+		writeAgentFailure(w, http.StatusBadRequest, agentCodeBad, err.Error())
+	case errors.Is(err, clipboard.ErrTooLarge):
+		writeAgentFailure(w, http.StatusRequestEntityTooLarge, agentCodeTooLarge, err.Error())
+	default:
+		writeAgentFailure(w, http.StatusInternalServerError, agentCodeInternal, err.Error())
 	}
-	writeAgentFailure(w, http.StatusInternalServerError, agentCodeInternal, err.Error())
 }
 
 func writeAgentFailure(w http.ResponseWriter, status int, code, msg string) {
-	var b agentErrorBody
-	b.Error.Code, b.Error.Message = code, msg
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(b)
+	_ = json.NewEncoder(w).Encode(errorBody(code, msg))
 }
 
 // AgentClient is the Desktop of a session agent, reached through dial.
@@ -140,9 +334,11 @@ type AgentClient struct {
 	hc *http.Client
 }
 
-// NewAgentClient returns a Desktop that forwards every call to the agent
-// reached by dial, each with a 10 s timeout. When dial fails (no agent yet)
-// the calls return ErrNoDesktop.
+// NewAgentClient returns a Desktop and Live that forwards every call to the
+// agent reached by dial, each on its own connection. Short calls have a 10 s
+// timeout; streams only wait at most that long for the agent to answer and
+// then live until their context ends or they are closed. When dial fails
+// (no agent yet) the calls return ErrNoDesktop.
 func NewAgentClient(dial func(ctx context.Context) (net.Conn, error)) *AgentClient {
 	return &AgentClient{hc: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -199,7 +395,7 @@ func transportError(what string, err error) error {
 // agentError is an error answered by the agent.
 type agentError struct {
 	msg      string
-	sentinel error // ErrNoDesktop for no_desktop, else nil
+	sentinel error // ErrNoDesktop, ErrBadRequest, clipboard.ErrTooLarge or nil
 }
 
 func (e *agentError) Error() string { return e.msg }
@@ -224,11 +420,7 @@ func (c *AgentClient) call(ctx context.Context, method, path string, body []byte
 	resp, err = c.hc.Do(req)
 	if err != nil {
 		cancel()
-		var nh *noHelperError
-		if errors.As(err, &nh) {
-			return nil, nil, nh
-		}
-		return nil, nil, transportError("", err)
+		return nil, nil, doError(err)
 	}
 	if resp.StatusCode/100 != 2 {
 		defer cancel()
@@ -238,6 +430,50 @@ func (c *AgentClient) call(ctx context.Context, method, path string, body []byte
 	return resp, func() { resp.Body.Close(); cancel() }, nil
 }
 
+// doError maps a failed request: a failed dial stays noHelperError.
+func doError(err error) error {
+	var nh *noHelperError
+	if errors.As(err, &nh) {
+		return nh
+	}
+	return transportError("", err)
+}
+
+// open starts a long-lived request on its own connection. Only the wait for
+// the response headers is bounded (by agentCallTimeout); the body lives
+// until ctx ends or the caller calls cancel, which also drops the
+// connection.
+func (c *AgentClient) open(ctx context.Context, method, path string, body io.Reader) (resp *http.Response, cancel context.CancelFunc, err error) {
+	ctx, cancel = context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(ctx, method, "http://agent"+path, body)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/x-ndjson")
+	}
+	timer := time.AfterFunc(agentCallTimeout, cancel)
+	resp, err = c.hc.Do(req)
+	if !timer.Stop() { // fired: ctx is cancelled
+		if err == nil {
+			resp.Body.Close()
+		}
+		cancel()
+		return nil, nil, fmt.Errorf("desktop helper: no answer within %s: %w", agentCallTimeout, context.DeadlineExceeded)
+	}
+	if err != nil {
+		cancel()
+		return nil, nil, doError(err)
+	}
+	if resp.StatusCode/100 != 2 {
+		defer cancel()
+		defer resp.Body.Close()
+		return nil, nil, decodeAgentError(resp)
+	}
+	return resp, cancel, nil
+}
+
 func decodeAgentError(resp *http.Response) error {
 	var b agentErrorBody
 	_ = json.NewDecoder(io.LimitReader(resp.Body, agentErrorMax)).Decode(&b)
@@ -245,8 +481,13 @@ func decodeAgentError(resp *http.Response) error {
 	if msg == "" {
 		msg = "desktop helper: " + resp.Status
 	}
-	if b.Error.Code == agentCodeNoDesktop {
+	switch b.Error.Code {
+	case agentCodeNoDesktop:
 		return &agentError{msg, ErrNoDesktop}
+	case agentCodeTooLarge:
+		return &agentError{msg, clipboard.ErrTooLarge}
+	case agentCodeBad:
+		return &agentError{msg, ErrBadRequest}
 	}
 	return &agentError{msg: msg}
 }
@@ -267,7 +508,18 @@ func (c *AgentClient) Monitors(ctx context.Context) ([]Monitor, error) {
 
 // Screenshot implements Desktop.
 func (c *AgentClient) Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error) {
-	resp, done, err := c.call(ctx, http.MethodGet, "/screenshot?monitor="+strconv.Itoa(monitor), nil)
+	return c.image(ctx, "/screenshot?monitor="+strconv.Itoa(monitor), "screenshot: ", agentScreenshotMax)
+}
+
+// Thumbnail implements Desktop.
+func (c *AgentClient) Thumbnail(ctx context.Context, monitor, maxw int) ([]byte, Rect, error) {
+	path := "/thumbnail?monitor=" + strconv.Itoa(monitor) + "&maxw=" + strconv.Itoa(maxw)
+	return c.image(ctx, path, "thumbnail: ", agentThumbnailMax)
+}
+
+// image fetches an image answered with its X-RC-Rect.
+func (c *AgentClient) image(ctx context.Context, path, what string, max int64) ([]byte, Rect, error) {
+	resp, done, err := c.call(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, Rect{}, err
 	}
@@ -276,11 +528,11 @@ func (c *AgentClient) Screenshot(ctx context.Context, monitor int) ([]byte, Rect
 	if err != nil {
 		return nil, Rect{}, err
 	}
-	png, err := readBounded(resp.Body, resp.ContentLength, agentScreenshotMax)
+	data, err := readBounded(resp.Body, resp.ContentLength, max)
 	if err != nil {
-		return nil, Rect{}, transportError("screenshot: ", err)
+		return nil, Rect{}, transportError(what, err)
 	}
-	return png, rect, nil
+	return data, rect, nil
 }
 
 // readBounded reads a body of at most max bytes into one buffer, sized up
@@ -335,3 +587,131 @@ func (c *AgentClient) Input(ctx context.Context, ev InputEvent) error {
 	done()
 	return nil
 }
+
+// Stream implements Live: the agent's /stream, on a dedicated connection.
+func (c *AgentClient) Stream(ctx context.Context, o screen.Options) (io.ReadCloser, error) {
+	resp, cancel, err := c.open(ctx, http.MethodGet, "/stream?"+StreamQuery(o).Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	return &agentStream{body: resp.Body, cancel: cancel}, nil
+}
+
+// agentStream is a /stream body whose broken connection reads as
+// ErrNoDesktop (the agent went away).
+type agentStream struct {
+	body   io.ReadCloser
+	cancel context.CancelFunc
+	closed atomic.Bool
+}
+
+func (s *agentStream) Read(p []byte) (int, error) {
+	n, err := s.body.Read(p)
+	if err != nil && err != io.EOF && !s.closed.Load() {
+		err = transportError("stream: ", err)
+	}
+	return n, err
+}
+
+func (s *agentStream) Close() error {
+	s.closed.Store(true)
+	s.cancel()
+	return s.body.Close()
+}
+
+// InputStream implements Live: the agent's /input/stream, on a dedicated
+// connection. The agent answers at once and ends its response when the
+// session ends; from then on writes fail.
+func (c *AgentClient) InputStream(ctx context.Context) (io.WriteCloser, error) {
+	pr, pw := io.Pipe()
+	resp, cancel, err := c.open(ctx, http.MethodPost, "/input/stream", pr)
+	if err != nil {
+		pr.Close()
+		return nil, err
+	}
+	in := &agentInput{pw: pw, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(in.done)
+		ended := inputEnd(resp.Body)
+		resp.Body.Close()
+		pr.CloseWithError(ended) // unblocks and fails further writes
+	}()
+	return in, nil
+}
+
+// inputEnd waits for the end of an /input/stream response and returns why
+// the session ended.
+func inputEnd(body io.Reader) error {
+	data, err := io.ReadAll(io.LimitReader(body, agentErrorMax))
+	if err != nil {
+		return transportError("input: ", err)
+	}
+	var b agentErrorBody
+	if json.Unmarshal(data, &b) == nil && b.Error.Message != "" {
+		return &agentError{msg: "desktop helper: " + b.Error.Message}
+	}
+	return errInputEnded
+}
+
+type agentInput struct {
+	pw     *io.PipeWriter
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (in *agentInput) Write(p []byte) (int, error) { return in.pw.Write(p) }
+
+// Close ends the session and waits (at most agentCallTimeout) for the agent
+// to confirm it released held input; it drops the connection either way,
+// which also makes the agent release.
+func (in *agentInput) Close() error {
+	_ = in.pw.Close()
+	t := time.NewTimer(agentCallTimeout)
+	select {
+	case <-in.done:
+	case <-t.C:
+	}
+	t.Stop()
+	in.cancel()
+	<-in.done
+	return nil
+}
+
+// ClipboardGet implements Live.
+func (c *AgentClient) ClipboardGet(ctx context.Context) (string, error) {
+	resp, done, err := c.call(ctx, http.MethodGet, "/clipboard", nil)
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	var b clipboardBody
+	if err := json.NewDecoder(io.LimitReader(resp.Body, clipboard.MaxJSONBody)).Decode(&b); err != nil {
+		return "", transportError("clipboard: ", err)
+	}
+	if len(b.Text) > clipboard.MaxBytes {
+		return "", clipboard.ErrTooLarge
+	}
+	return b.Text, nil
+}
+
+// ClipboardSet implements Live.
+func (c *AgentClient) ClipboardSet(ctx context.Context, text string) error {
+	if len(text) > clipboard.MaxBytes {
+		return clipboard.ErrTooLarge
+	}
+	body, err := json.Marshal(clipboardBody{text})
+	if err != nil {
+		return err
+	}
+	_, done, err := c.call(ctx, http.MethodPut, "/clipboard", body)
+	if err != nil {
+		return err
+	}
+	done()
+	return nil
+}
+
+var (
+	_ Desktop = (*AgentClient)(nil)
+	_ Live    = (*AgentClient)(nil)
+)

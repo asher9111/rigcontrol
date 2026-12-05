@@ -110,3 +110,34 @@ Task 10: SecureDataDir failure only logged (service continues); SeTakeOwnership/
 Task 11: firewall removal uses current ports (old rules left if port changed); install doesn't roll back the exe if the new service fails to start; stored data_dir in config.json overrides --data-dir for purge; duplicate firewall warning under --json; parent path components not link-checked (R12).
 Task 12: AdjustTokenPrivileges ERROR_NOT_ALL_ASSIGNED unchecked; force=false shutdown can hang on an app refusing to close; empty peer name in reason; 202 status not asserted; time-based NeedsYes test.
 Task 13: reboot or helper kill during the health window gives no rollback (checklist 34); refused uploads still sent in full; /v1/version polling audit noise; HoldLock without O_EXCL; build that can't run `service swap` logs nothing; Discard doesn't verify staged SHA; empty oldSHA gives false "rolled back".
+
+## Plan 3 deferred (viewer)
+
+Rulings made during the Plan 3 build, then reviewer findings judged minor.
+
+### Rulings
+
+- R1: live-view monitor index = index in `desktop.Monitors()`; the DXGI capturer picks the output whose rect matches.
+- R2: the viewer back end takes monitor rects from the node's SysInfo (cached, refreshed on an unknown index or every 30 s).
+- R3: viewer cookie is named `rcv_<port>` so several windows sharing a WebView2 cookie jar do not lock each other out.
+- R4: `config.Resolve` lives in internal/config and the viewer uses it; the CLI switch-over came with Task 11.
+- R5: live streams use a separate per-peer transport with 256 KiB stream / 1 MiB connection windows, so frames never queue for seconds.
+- R6: running-job progress comes from `jobs.Job.Progress` (bytes and files done/total), which the main window reads.
+- R7: a running `rc.exe` no longer blocks install; it is renamed aside to `rc.exe.old`.
+- R8: in the file manager, copying a folder puts it inside the target (`<dir>/<name>`, like Explorer), unlike a bare `rc cp folder dst`; if the folder already exists there the viewer asks before merging.
+
+### Minor items (deferred)
+
+- Task 1: extra payload copy in `Writer.send`; dead code in `TestReader_LargeDeclaredLengthShortData`.
+- Task 2: GDI raw diff includes the alpha byte (possible spurious dirty tile); no direct test of still frame giving nil and no allocation.
+- Task 3: a failed DXGI retry (e.g. access lost at the logon screen, format error, unsupported on RDP or basic adapter) recreates the GDI capturer and resends a full frame every 2 s; keep the GDI capturer across failed retries. Fixed in the final-review fix wave: GDI stays alive during a DXGI trial and is closed only after DXGI delivers its first image; `DXGI_ERROR_UNSUPPORTED` / `E_ACCESSDENIED` from creation back off 60 s.
+- Task 3: about 2 x 8 MB copy per changed DXGI frame (reuse buffers); `ensureStaging` leaves staging set with a nil surface on a QI failure.
+- Task 4: ignored `Apply` return values in tests.
+- Task 5: rejected input events are dropped silently (no count for the audit); the thumbnail test bypasses Local's capture-then-scale.
+- Task 6: no test asserts the Write error itself; screen-stream session id equality untested; Write may block up to 1 s on the error path.
+- Task 7: restore overwrites a later admin or GPO change of the SAS policy; the record is saved even if SetSASPolicy fails; uninstall human output order and the restore step are not printed; status label alignment; `ctrl+ctrl+alt+del` takes the SAS path.
+- Task 8: window size is not saved on close (go-webview2 has no size getter); `Settings.Save` merges over defaults on a non-ENOENT read error; rcviewer ignores `unreadable` (no notice).
+- Task 10: true full screen needs host `ContainsFullScreenElementChanged` handling; `document.title` is not reflected in the native title bar; a size-hook miss returns 0 instead of DefWindowProc; `SetWindowLongPtrW` is missing on 386 (viewer is amd64-only); the Pause chord releases a user-held Ctrl early; the reflection is tied to the pinned go-webview2 layout.
+- Task 12: rename-aside error message drops `rerr`; "removed shortcut" is printed even on a warning; no real CopyFile rename-aside test; `powershell` was resolved via PATH (fixed in the final-review fix wave: System32 full path); curly quotes are not doubled in `psQuote`.
+- Task 11: `same_location` compares paths case-insensitively, also Linux paths; the delete count lists the whole tree (risks the 8 s timeout on a huge folder); `getAllJobs` fetches all jobs every second while one runs; the viewer adds no path checks of its own for rename/delete (the node refuses relative paths); rename can move folders via the API; the merge prompt also fires when `<dir>/<name>` is a file or symlink; Stat→job race (benign).
+- Final review (Plan 3): an in-flight periodic monitor-rect refresh can overwrite a newer rect from the stream's 'H' header right after a display change (clicks off until the next 30 s refresh) — add a generation counter.

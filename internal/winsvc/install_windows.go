@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -282,8 +285,68 @@ func (e *sysEnv) CopyFile(src, dst string) (err error) {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
+	if err = os.Rename(tmp.Name(), dst); err == nil {
+		return nil
+	}
+	// Windows will not replace a running exe but does let it be renamed: move
+	// it aside (it is deleted on a later copy), then put the new one in place.
+	old := dst + ".old"
+	_ = os.Remove(old)
+	if rerr := os.Rename(dst, old); rerr != nil {
+		return fmt.Errorf("%w (is %s still running? close it and try again)", err, dst)
+	}
 	if err = os.Rename(tmp.Name(), dst); err != nil {
-		return fmt.Errorf("%w (is %s still running in another console? close it and try again)", err, dst)
+		_ = os.Rename(old, dst)
+		return fmt.Errorf("%w (is %s still running? close it and try again)", err, dst)
+	}
+	return nil
+}
+
+// CreateShortcut writes the .lnk with the WScript.Shell COM object, through a
+// hidden PowerShell (no console window).
+func (e *sysEnv) CreateShortcut(lnk, target string) error {
+	if err := os.MkdirAll(filepath.Dir(lnk), 0o755); err != nil {
+		return err
+	}
+	return runPowerShell(shortcutScript(lnk, target))
+}
+
+func (e *sysEnv) RemoveShortcut(lnk string) error {
+	if err := os.Remove(lnk); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// shortcutScript is the PowerShell that creates lnk -> target, working in the
+// target's folder.
+func shortcutScript(lnk, target string) string {
+	return "$s = (New-Object -ComObject WScript.Shell).CreateShortcut(" + psQuote(lnk) + "); " +
+		"$s.TargetPath = " + psQuote(target) + "; " +
+		"$s.WorkingDirectory = " + psQuote(filepath.Dir(target)) + "; " +
+		"$s.Description = 'RigControl Viewer'; " +
+		"$s.Save()"
+}
+
+// psQuote is s as a PowerShell single-quoted string.
+func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// powerShellPath is Windows PowerShell's full path under %SystemRoot%
+// (C:\Windows when unset), so no powershell.exe found earlier in PATH or in
+// the working folder is run in its place.
+func powerShellPath(getenv func(string) string) string {
+	root := getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, `System32\WindowsPowerShell\v1.0\powershell.exe`)
+}
+
+func runPowerShell(script string) error {
+	c := exec.Command(powerShellPath(os.Getenv), "-NoProfile", "-NonInteractive", "-Command", script)
+	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if out, err := c.CombinedOutput(); err != nil {
+		return fmt.Errorf("powershell: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -423,3 +486,52 @@ func (e *sysEnv) NodeVersion() (string, error) {
 }
 
 func (e *sysEnv) RemoveAll(dir string) error { return os.RemoveAll(dir) }
+
+// sasKey holds SoftwareSASGeneration: Windows honours SendSAS from a service
+// only when it is 1 (services) or 3 (services and applications).
+const sasKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+
+const sasValue = "SoftwareSASGeneration"
+
+func (e *sysEnv) SASPolicy() (uint32, bool, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, sasKey, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue(sasValue)
+	if errors.Is(err, registry.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return uint32(v), true, nil
+}
+
+func (e *sysEnv) SetSASPolicy(v uint32) error {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, sasKey, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.SetDWordValue(sasValue, v)
+}
+
+func (e *sysEnv) DeleteSASPolicy() error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, sasKey, registry.SET_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if err := k.DeleteValue(sasValue); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	return nil
+}

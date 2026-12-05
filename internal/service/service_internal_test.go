@@ -17,6 +17,11 @@ func TestPeerHTTPServer_Timeouts(t *testing.T) {
 	if s.ReadTimeout != 0 || s.WriteTimeout != 0 {
 		t.Fatalf("read %v / write %v timeouts would cut long streams", s.ReadTimeout, s.WriteTimeout)
 	}
+	// A viewer link that drops silently (Wi-Fi off) must be noticed within
+	// ~25 s so the live input stream ends and the rig releases held keys.
+	if s.HTTP2 == nil || s.HTTP2.SendPingTimeout != 15*time.Second || s.HTTP2.PingTimeout != 10*time.Second {
+		t.Fatalf("HTTP2 = %+v, want ping after 15 s idle, 10 s to answer", s.HTTP2)
+	}
 }
 
 // A node listening on all interfaces reports its LAN addresses, never the

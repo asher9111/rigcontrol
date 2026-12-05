@@ -5,96 +5,51 @@ package desktop
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
-	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"rigcontrol/internal/screen"
+	"rigcontrol/internal/winutil"
 )
 
 var (
 	user32 = windows.NewLazySystemDLL("user32.dll")
-	gdi32  = windows.NewLazySystemDLL("gdi32.dll")
 
-	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
-	procOpenInputDesktop              = user32.NewProc("OpenInputDesktop")
-	procSetThreadDesktop              = user32.NewProc("SetThreadDesktop")
-	procGetThreadDesktop              = user32.NewProc("GetThreadDesktop")
-	procCloseDesktop                  = user32.NewProc("CloseDesktop")
-	procEnumDisplayMonitors           = user32.NewProc("EnumDisplayMonitors")
-	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
-	procGetSystemMetrics              = user32.NewProc("GetSystemMetrics")
-	procGetDC                         = user32.NewProc("GetDC")
-	procReleaseDC                     = user32.NewProc("ReleaseDC")
-	procSendInput                     = user32.NewProc("SendInput")
-
-	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
-	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
-	procSelectObject           = gdi32.NewProc("SelectObject")
-	procBitBlt                 = gdi32.NewProc("BitBlt")
-	procGetDIBits              = gdi32.NewProc("GetDIBits")
-	procDeleteObject           = gdi32.NewProc("DeleteObject")
-	procDeleteDC               = gdi32.NewProc("DeleteDC")
+	procEnumDisplayMonitors = user32.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW     = user32.NewProc("GetMonitorInfoW")
+	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
+	procSendInput           = user32.NewProc("SendInput")
 )
 
 const (
-	genericAll        = 0x10000000
 	smXVirtualScreen  = 76
 	smYVirtualScreen  = 77
 	smCXVirtualScreen = 78
 	smCYVirtualScreen = 79
 	monitorPrimary    = 1
-	srcCopy           = 0x00CC0020
-	captureBlt        = 0x40000000
-	biRGB             = 0
-	dibRGBColors      = 0
 )
 
-var dpiOnce sync.Once
-
-// setDPIAware makes the process per-monitor DPI aware v2 so all coordinates
-// are physical pixels. "Already set" / access-denied errors are ignored.
-func setDPIAware() {
-	dpiOnce.Do(func() {
-		procSetProcessDpiAwarenessContext.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-	})
-}
-
-type local struct{}
+// Local is the in-process Windows desktop: Desktop and Live over the real
+// screen, input and clipboard.
+type Local struct{}
 
 // NewLocal returns the in-process Windows desktop backend. It is cheap and
 // has no side effects until a method is called.
-func NewLocal() Desktop { return local{} }
+func NewLocal() *Local { return &Local{} }
 
-// onInputDesktop runs fn on a locked OS thread attached to the current input
-// desktop (logon screen, UAC prompt, or the user's desktop).
+// onInputDesktop runs fn on the current input desktop, mapping the shared
+// helper's error onto this package's ErrNoDesktop.
 func onInputDesktop(fn func() error) error {
-	setDPIAware()
-	runtime.LockOSThread()
-	h, _, _ := procOpenInputDesktop.Call(0, 0, genericAll)
-	if h == 0 {
-		runtime.UnlockOSThread()
+	err := winutil.OnInputDesktop(fn)
+	if errors.Is(err, winutil.ErrNoDesktop) {
 		return ErrNoDesktop
-	}
-	orig, _, _ := procGetThreadDesktop.Call(uintptr(windows.GetCurrentThreadId()))
-	if r, _, _ := procSetThreadDesktop.Call(h); r == 0 {
-		procCloseDesktop.Call(h)
-		runtime.UnlockOSThread()
-		return ErrNoDesktop
-	}
-	err := fn()
-	restored := true
-	if orig != 0 {
-		r, _, _ := procSetThreadDesktop.Call(orig)
-		restored = r != 0
-	}
-	procCloseDesktop.Call(h)
-	if restored {
-		runtime.UnlockOSThread() // otherwise the thread dies with this goroutine
 	}
 	return err
 }
@@ -145,7 +100,8 @@ func enumMonitors() ([]Monitor, error) {
 	return out, nil
 }
 
-func (local) Monitors(ctx context.Context) ([]Monitor, error) {
+// Monitors implements Desktop.
+func (*Local) Monitors(ctx context.Context) ([]Monitor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -154,20 +110,43 @@ func (local) Monitors(ctx context.Context) ([]Monitor, error) {
 	return out, err
 }
 
-type bitmapInfoHeader struct {
-	size                         uint32
-	width, height                int32
-	planes, bitCount             uint16
-	compression, sizeImage       uint32
-	xPelsPerMeter, yPelsPerMeter int32
-	clrUsed, clrImportant        uint32
+// Screenshot implements Desktop.
+func (*Local) Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error) {
+	img, rect, err := capture(ctx, monitor)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
+		return nil, Rect{}, err
+	}
+	return buf.Bytes(), rect, nil
 }
 
-func (local) Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error) {
+// Thumbnail implements Desktop.
+func (*Local) Thumbnail(ctx context.Context, monitor, maxw int) ([]byte, Rect, error) {
+	if err := checkThumbnailWidth(maxw); err != nil {
+		return nil, Rect{}, err
+	}
+	img, rect, err := capture(ctx, monitor)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	b, err := encodeThumbnail(img, maxw)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	return b, rect, nil
+}
+
+// capture grabs monitor (-1 = the whole virtual desktop) of the input
+// desktop with GDI.
+func capture(ctx context.Context, monitor int) (*image.RGBA, Rect, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, Rect{}, err
 	}
-	var data []byte
+	var img *image.RGBA
 	var rect Rect
 	err := onInputDesktop(func() error {
 		rect = virtualRect()
@@ -177,73 +156,25 @@ func (local) Screenshot(ctx context.Context, monitor int) ([]byte, Rect, error) 
 				return err
 			}
 			if monitor >= len(mons) {
-				return fmt.Errorf("desktop: monitor %d does not exist (have %d)", monitor, len(mons))
+				return badRequest("desktop: monitor %d does not exist (have %d)", monitor, len(mons))
 			}
 			rect = mons[monitor].Rect
 		}
 		if rect.W <= 0 || rect.H <= 0 {
 			return fmt.Errorf("desktop: empty capture area %+v", rect)
 		}
-		img, err := capture(rect)
-		if err != nil {
-			return err
-		}
-		var buf bytes.Buffer
-		enc := png.Encoder{CompressionLevel: png.BestSpeed}
-		if err := enc.Encode(&buf, img); err != nil {
-			return err
-		}
-		data = buf.Bytes()
-		return nil
+		var err error
+		img, err = screen.CaptureGDI(image.Rect(rect.X, rect.Y, rect.X+rect.W, rect.Y+rect.H))
+		return err
 	})
 	if err != nil {
 		return nil, Rect{}, err
 	}
-	return data, rect, nil
+	return img, rect, nil
 }
 
-func capture(r Rect) (*image.RGBA, error) {
-	screen, _, _ := procGetDC.Call(0)
-	if screen == 0 {
-		return nil, fmt.Errorf("desktop: GetDC failed")
-	}
-	defer procReleaseDC.Call(0, screen)
-	mem, _, _ := procCreateCompatibleDC.Call(screen)
-	if mem == 0 {
-		return nil, fmt.Errorf("desktop: CreateCompatibleDC failed")
-	}
-	defer procDeleteDC.Call(mem)
-	bmp, _, _ := procCreateCompatibleBitmap.Call(screen, uintptr(r.W), uintptr(r.H))
-	if bmp == 0 {
-		return nil, fmt.Errorf("desktop: CreateCompatibleBitmap failed")
-	}
-	defer procDeleteObject.Call(bmp)
-	old, _, _ := procSelectObject.Call(mem, bmp)
-	// GetDIBits needs the bitmap out of any DC, so select the old one back
-	// right after the BitBlt (and on its failure path); the deferred
-	// DeleteObject/DeleteDC then free everything.
-	ok, _, e := procBitBlt.Call(mem, 0, 0, uintptr(r.W), uintptr(r.H), screen,
-		uintptr(int32(r.X)), uintptr(int32(r.Y)), srcCopy|captureBlt)
-	procSelectObject.Call(mem, old)
-	if ok == 0 {
-		return nil, fmt.Errorf("desktop: BitBlt: %w", e)
-	}
-	bi := bitmapInfoHeader{size: uint32(unsafe.Sizeof(bitmapInfoHeader{})),
-		width: int32(r.W), height: -int32(r.H), planes: 1, bitCount: 32, compression: biRGB}
-	img := image.NewRGBA(image.Rect(0, 0, r.W, r.H))
-	if n, _, e := procGetDIBits.Call(mem, bmp, 0, uintptr(r.H),
-		uintptr(unsafe.Pointer(&img.Pix[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors); n == 0 {
-		return nil, fmt.Errorf("desktop: GetDIBits: %w", e)
-	}
-	// BGRA -> RGBA, force opaque.
-	for i := 0; i < len(img.Pix); i += 4 {
-		img.Pix[i], img.Pix[i+2] = img.Pix[i+2], img.Pix[i]
-		img.Pix[i+3] = 0xFF
-	}
-	return img, nil
-}
-
-func (local) Input(ctx context.Context, ev InputEvent) error {
+// Input implements Desktop.
+func (*Local) Input(ctx context.Context, ev InputEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

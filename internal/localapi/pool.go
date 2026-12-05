@@ -32,6 +32,14 @@ type Pool struct {
 type pooled struct {
 	addr string
 	c    *peerapi.Client
+	live *peerapi.Client // low-buffer connection for streams; made on demand
+}
+
+func (e pooled) close() {
+	e.c.Close()
+	if e.live != nil {
+		e.live.Close()
+	}
 }
 
 // NewPool returns an empty pool that dials with st's identity.
@@ -43,6 +51,17 @@ func NewPool(st *trust.State) *Pool {
 // does no network I/O; connections are made on first use and refused unless
 // the server presents fp's key and is a current group member.
 func (p *Pool) Client(fp, addr string) (*peerapi.Client, error) {
+	return p.get(fp, addr, false)
+}
+
+// LiveClient is Client for long-lived screen and input streams: a separate
+// connection with small HTTP/2 receive buffers, so a slow link pushes back on
+// the sender instead of buffering stale frames. Same pinning and lifecycle.
+func (p *Pool) LiveClient(fp, addr string) (*peerapi.Client, error) {
+	return p.get(fp, addr, true)
+}
+
+func (p *Pool) get(fp, addr string, live bool) (*peerapi.Client, error) {
 	if fp == "" || addr == "" {
 		return nil, errors.New("localapi: machine has no known fingerprint or address")
 	}
@@ -54,16 +73,28 @@ func (p *Pool) Client(fp, addr string) (*peerapi.Client, error) {
 	}
 	if e, ok := p.clients[fp]; ok {
 		if e.addr == addr && !revoked {
-			return e.c, nil
+			if !live {
+				return e.c, nil
+			}
+			if e.live == nil {
+				e.live = peerapi.NewLivePinnedClient(p.st, addr, fp)
+				p.clients[fp] = e
+			}
+			return e.live, nil
 		}
-		e.c.Close()
+		e.close()
 		delete(p.clients, fp)
 	}
 	if revoked {
 		return nil, fmt.Errorf("%w: %s", identity.ErrRevoked, fp)
 	}
 	c := peerapi.NewPinnedClient(p.st, addr, fp)
-	p.clients[fp] = pooled{addr: addr, c: c}
+	e := pooled{addr: addr, c: c}
+	if live {
+		e.live = peerapi.NewLivePinnedClient(p.st, addr, fp)
+		c = e.live
+	}
+	p.clients[fp] = e
 	return c, nil
 }
 
@@ -72,7 +103,7 @@ func (p *Pool) Drop(fp string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.clients[fp]; ok {
-		e.c.Close()
+		e.close()
 		delete(p.clients, fp)
 	}
 }
@@ -83,7 +114,7 @@ func (p *Pool) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for fp, e := range p.clients {
-		e.c.Close()
+		e.close()
 		delete(p.clients, fp)
 	}
 }

@@ -468,6 +468,22 @@ func NewPinnedClient(st *trust.State, addr, fp string) *Client {
 	return c
 }
 
+// NewLivePinnedClient is NewPinnedClient with small HTTP/2 receive buffers
+// (256 KiB per stream, 1 MiB per connection), for long-lived frame and input
+// streams on their own connection. With the default 4 MiB window a slow link
+// would buffer seconds of stale frames before the sender ever saw
+// backpressure.
+func NewLivePinnedClient(st *trust.State, addr, fp string) *Client {
+	c := NewPinnedClient(st, addr, fp)
+	c.HTTP.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{
+		MaxReceiveBufferPerStream:     256 << 10,
+		MaxReceiveBufferPerConnection: 1 << 20,
+		SendPingTimeout:               15 * time.Second,
+		PingTimeout:                   10 * time.Second,
+	}
+	return c
+}
+
 // Promote copies the group CA key to the member "to", making it a second CA
 // holder. Only a CA holder can promote; the key travels only over mutual TLS
 // to a current group member whose fingerprint is to.Fingerprint.

@@ -49,6 +49,8 @@ func writeSystemError(w http.ResponseWriter, err error) {
 		WriteError(w, http.StatusForbidden, CodeForbidden, err.Error())
 	case errors.Is(err, desktop.ErrNoDesktop):
 		WriteError(w, http.StatusConflict, CodeNoDesktop, err.Error())
+	case errors.Is(err, desktop.ErrBadRequest):
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, err.Error())
 	case errors.Is(err, desktop.ErrUnsupported):
 		WriteError(w, http.StatusServiceUnavailable, CodeUnavailable, err.Error())
 	default:

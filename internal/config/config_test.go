@@ -1,6 +1,7 @@
 package config
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,5 +71,34 @@ func TestSaveLoad_RoundTrip(t *testing.T) {
 	if got.Name != "rig1" || got.Port != 6000 || got.Transfer.SendLimitBps != 1000 ||
 		len(got.AllowCIDRs) != 1 || len(got.AllowedSIDs) != 1 {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestResolve(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("RC_DATA_DIR", dir)
+	c, unreadable, err := Resolve("", "")
+	if err != nil || unreadable || c.DataDir != dir {
+		t.Fatalf("RC_DATA_DIR: %+v %v %v", c, unreadable, err)
+	}
+	c, _, err = Resolve(dir, `\.\pipe\other`)
+	if err != nil || c.Pipe != `\.\pipe\other` {
+		t.Fatalf("pipe override: %+v %v", c, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = Resolve(dir, ""); err == nil || !strings.HasPrefix(err.Error(), "config: ") {
+		t.Fatalf("corrupt: %v", err)
+	}
+}
+
+func TestResolve_PermissionFallback(t *testing.T) {
+	old := load
+	t.Cleanup(func() { load = old })
+	load = func(string) (Config, error) { return Config{}, fs.ErrPermission }
+	c, unreadable, err := Resolve("X:/d", `\.\pipe\p`)
+	if err != nil || !unreadable || c.DataDir != "X:/d" || c.Pipe != `\.\pipe\p` || c.Port != 47800 {
+		t.Fatalf("%+v %v %v", c, unreadable, err)
 	}
 }

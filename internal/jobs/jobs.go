@@ -73,6 +73,16 @@ type Spec struct {
 	Exec *ExecSpec `json:"exec"`
 }
 
+// Progress is a running pull's byte and file counters, as last reported by its
+// runner (the puller reports about once a second). It stays at its final values
+// when the job ends.
+type Progress struct {
+	BytesDone  int64 `json:"bytes_done"`
+	BytesTotal int64 `json:"bytes_total"`
+	FilesDone  int64 `json:"files_done"`
+	FilesTotal int64 `json:"files_total"`
+}
+
 type Job struct {
 	ID          string          `json:"id"`
 	Machine     string          `json:"machine"`
@@ -85,6 +95,7 @@ type Job struct {
 	ExitCode    *int            `json:"exit_code,omitempty"`
 	Error       string          `json:"error,omitempty"`
 	Summary     json.RawMessage `json:"summary,omitempty"`
+	Progress    *Progress       `json:"progress,omitempty"`
 }
 
 // MarshalJSON omits Started/Finished while unset instead of printing year 0001.
@@ -112,6 +123,10 @@ func (j *Job) clone() *Job {
 	}
 	if j.Summary != nil {
 		c.Summary = append(json.RawMessage(nil), j.Summary...)
+	}
+	if j.Progress != nil {
+		p := *j.Progress
+		c.Progress = &p
 	}
 	return &c
 }
@@ -381,6 +396,7 @@ func (m *Manager) run(ctx context.Context, e *entry) {
 	}
 	e.job.State = StateRunning
 	e.job.Started = m.now()
+	e.job.Progress = nil // a resumed job counts again from the start
 	if perr := m.persist(e.job); perr != nil {
 		// Disk would still say queued, and Resume re-runs queued jobs: never
 		// start work whose state we could not record.
@@ -398,7 +414,7 @@ func (m *Manager) run(ctx context.Context, e *entry) {
 		m.mu.Unlock()
 		return
 	}
-	out := &Output{f: f, e: e, now: m.now}
+	out := &Output{f: f, e: e, m: m, now: m.now}
 
 	code, summary, runErr := safeRun(ctx, m.runners[snap.Spec.Kind], snap, out)
 	out.flush()
@@ -617,6 +633,7 @@ type Output struct {
 	mu  sync.Mutex
 	f   *os.File
 	e   *entry
+	m   *Manager
 	now func() time.Time
 
 	smu     sync.Mutex
@@ -737,6 +754,14 @@ func (o *Output) flush() {
 	for _, w := range ws {
 		w.flush()
 	}
+}
+
+// SetProgress publishes the job's counters (Job.Progress). It is kept in memory
+// and written with the job's final state, so it is cheap to call often.
+func (o *Output) SetProgress(p Progress) {
+	o.m.mu.Lock()
+	o.e.job.Progress = &p
+	o.m.mu.Unlock()
 }
 
 // Event records a structured progress event.

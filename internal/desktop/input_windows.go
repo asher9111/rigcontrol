@@ -26,6 +26,7 @@ const (
 	keyExtended = 0x0001
 	keyUp       = 0x0002
 	keyUnicode  = 0x0004
+	keyScancode = 0x0008
 
 	wheelDelta = 120
 )
@@ -97,21 +98,20 @@ func buildInputs(ev InputEvent, virtual Rect) ([]input, error) {
 			return nil, err
 		}
 		return []input{m}, nil
-	case "click":
-		var down, up uint32
-		switch ev.Button {
-		case "", "left":
-			down, up = mouseLeftDown, mouseLeftUp
-		case "right":
-			down, up = mouseRightDown, mouseRightUp
-		case "middle":
-			down, up = mouseMiddleDown, mouseMiddleUp
-		default:
-			return nil, fmt.Errorf("desktop: unknown button %q", ev.Button)
+	case "click", "mousedown", "mouseup":
+		down, up, err := buttonFlags(ev.Button)
+		if err != nil {
+			return nil, err
 		}
 		m, err := moveTo()
 		if err != nil {
 			return nil, err
+		}
+		switch ev.Kind {
+		case "mousedown":
+			return []input{m, mouseEvent(0, 0, 0, down)}, nil
+		case "mouseup":
+			return []input{m, mouseEvent(0, 0, 0, up)}, nil
 		}
 		ins := []input{m, mouseEvent(0, 0, 0, down), mouseEvent(0, 0, 0, up)}
 		if ev.Double {
@@ -136,6 +136,18 @@ func buildInputs(ev InputEvent, virtual Rect) ([]input, error) {
 			ins = append(ins, keyEvent(0, u, keyUnicode), keyEvent(0, u, keyUnicode|keyUp))
 		}
 		return ins, nil
+	case "keydown", "keyup":
+		if ev.Scan == 0 {
+			return nil, fmt.Errorf("desktop: %s requires a scan code", ev.Kind)
+		}
+		f := uint32(keyScancode)
+		if ev.Ext {
+			f |= keyExtended
+		}
+		if ev.Kind == "keyup" {
+			f |= keyUp
+		}
+		return []input{keyEvent(0, ev.Scan, f)}, nil
 	case "key":
 		vks, err := ParseKeys(ev.Keys)
 		if err != nil {
@@ -157,4 +169,16 @@ func buildInputs(ev InputEvent, virtual Rect) ([]input, error) {
 		return ins, nil
 	}
 	return nil, fmt.Errorf("desktop: unknown input kind %q", ev.Kind)
+}
+
+func buttonFlags(b string) (down, up uint32, err error) {
+	switch b {
+	case "", "left":
+		return mouseLeftDown, mouseLeftUp, nil
+	case "right":
+		return mouseRightDown, mouseRightUp, nil
+	case "middle":
+		return mouseMiddleDown, mouseMiddleUp, nil
+	}
+	return 0, 0, fmt.Errorf("desktop: unknown button %q", b)
 }

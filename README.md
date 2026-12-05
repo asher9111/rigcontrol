@@ -10,14 +10,19 @@ It is one program, `rc.exe`. Every PC runs a background node (the Windows servic
 the `rc` commands talk to the node on the same PC, which talks to the other
 PCs. PCs form a "household group" that trusts only its own members.
 
-This is Plan 2 of 3 (core, CLI and Windows integration). See the end for what is still to come.
+This is Plan 3 of 4 (core, CLI, Windows integration and the viewer). See the end for what is still to come.
 
 ## Build
 
     set PATH=%PATH%;C:\Program Files\Go\bin
-    go build -o rc.exe ./cmd/rc
+    powershell -File build.ps1
+
+This builds `rc.exe` and `rc-viewer.exe` (the viewer) in the project folder.
+`powershell -File build.ps1 -Version 0.3.0` sets the version text. If you only
+need the command line, `go build -o rc.exe ./cmd/rc` is enough.
 
 Copy `rc.exe` to every PC (same folder everywhere is easiest, e.g. `C:\RigControl`).
+Copy `rc-viewer.exe` next to it on the PCs where you want the viewer.
 The same code also builds for Linux (`GOOS=linux go build ./...`), for a NAS later.
 
 Tests: `go test ./...` (`-short` skips the slow Linux cross-compile check).
@@ -28,7 +33,8 @@ Install is one command. It copies `rc.exe` to `C:\Program Files\RigControl`,
 adds it to the PATH, locks down the data folder, opens the firewall for the
 local network and starts the Windows service. There are no manual steps.
 
-1. Get `rc.exe` onto the PC (build it, see above, or copy it over).
+1. Get `rc.exe` onto the PC (build it, see above, or copy it over). If you
+   want the viewer there, put `rc-viewer.exe` in the same folder.
 2. Open an administrator console (Start, type `cmd`, right-click, Run as
    administrator) and run:
 
@@ -198,9 +204,128 @@ which opens them on the rig's screen and returns the PID at once.
 `--yes` is required. The action runs 10 seconds after the request is accepted.
 A PC that is shut down cannot be started again from here.
 
+## The viewer
+
+`rc-viewer.exe` is a window app for the same PCs: a PC list, a live screen
+you can control, and a two-pane file manager. It uses the same group and the
+same trust as `rc`. Nothing new to set up.
+
+### Get it
+
+`rc service install` copies `rc-viewer.exe` to `C:\Program Files\RigControl`
+if it sits next to `rc.exe`, and adds a Start-menu shortcut called
+"RigControl Viewer". Run install again after every new build (see
+"Updating" below). Open it from the Start menu.
+
+Only the account that ran `rc service install` can use the viewer, and so can
+elevated (administrator) consoles of other admin accounts. This is the same rule as for `rc`.
+It needs the WebView2 runtime, which ships with Windows 10 and 11. If it is
+missing, the viewer shows a message: "RigControl Viewer needs the Microsoft
+Edge WebView2 Runtime — get it from microsoft.com/edge/webview2".
+
+### Main window
+
+- A list of your PCs with an online dot. Click one to see its picture
+  (a small screenshot that refreshes by itself), its disks with free space,
+  and its running and recent transfers with a progress bar.
+- Buttons: **Full control**, **View only**, **Files**, **Info** and **Power**
+  (Reboot, Shut down, Log off; each asks you to confirm and runs after 10
+  seconds, like `rc power`).
+- The System / Light / Dark control at the top right picks the theme. System
+  follows Windows, and is the first-start choice. Your choice is remembered.
+- The picture and the lists stop refreshing while the window is minimised.
+
+### Live session window
+
+Full control and View only both open a session window.
+
+- **Control** sends your mouse and keyboard to the PC. **View only** sends
+  nothing at all.
+- **Ctrl+Alt+Del** opens the Windows security screen on the PC. **Win** and
+  **Alt+Tab** press those keys on the PC. Your own PC would otherwise keep them.
+- **Clipboard** (on by default): your clipboard goes to the PC when you click
+  into the window, and the PC's clipboard comes to you when you click out.
+  Text only. Turn it off with the same button.
+- The monitor box picks which monitor you see. One at a time.
+- **Quality** is Fast, Balanced or Sharp. **FPS** is 5, 10 or 20. The default
+  is Balanced at 10. Lower them on slow Wi-Fi.
+- **Fit** scales the screen to the window. **1:1** shows real pixels; scroll
+  to move around. **Full screen** fills the viewer window.
+- The bar at the bottom shows frames per second, data rate, the PC's screen
+  size and how long ago the PC last sent anything.
+- If the connection drops or the PC changes its screen resolution, the
+  viewer reconnects by itself.
+- Minimise the window and the stream stops, so the rig is left alone. Restore
+  it and the picture comes back.
+- If you close the window or lose the connection while a key is held down,
+  the PC releases it. No stuck Shift or Ctrl.
+- The Pause key sends a real Pause. NumLock is sent as NumLock.
+
+The live connection is built so the picture never falls more than about a
+second behind, even on slow Wi-Fi. If the network cannot keep up, old frames
+are thrown away and you see the newest one. The picture may get choppy, but
+it does not run late, and your clicks stay quick.
+
+On the logon screen, the lock screen and UAC prompts the fast capture
+cannot see the screen. The agent switches to a slower capture by itself and
+switches back when you are logged in. You will see a lower frame rate there
+and nothing else changes. You can type the password and press Enter.
+
+### Files
+
+The **Files** button opens a two-pane file manager. Each pane has a PC list,
+a path box, drive buttons and a file table.
+
+- Pick a PC and a folder on each side. Select files and press **Copy →**
+  or **← Copy**, or drag them to the other pane.
+  A folder is copied *into* the other folder, as in Explorer (D:\NINA into
+  E:\Astro gives E:\Astro\NINA). This differs from a bare `rc cp folder dst`.
+  If the folder already exists there, the viewer asks before merging.
+- Transfers appear at the bottom with a progress bar and a **Cancel** button.
+  They are normal RigControl jobs: checked with SHA-256, resumed after a
+  network drop. `rc jobs` shows them too.
+- **New folder**, **Rename** (F2) and **Delete** (Delete key). Delete asks first.
+  For a folder it also says how many files go with it ("Everything inside
+  is deleted too: N files.").
+
+### Ctrl+Alt+Del from the command line
+
+    rc key astrorig ctrl+alt+del
+
+This asks the PC's service to send Ctrl+Alt+Del. It works at the logon screen too.
+
+### What install changes for this
+
+Windows only lets a service send Ctrl+Alt+Del if the policy
+`SoftwareSASGeneration` allows it. `rc service install` sets it (services
+allowed) and remembers the old value. `rc service uninstall` puts the old value back.
+`rc service status` shows whether it is in place. To look at it yourself:
+
+    reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v SoftwareSASGeneration
+
+Uninstall also removes the viewer's Start-menu shortcut.
+
+### Viewer limits
+
+- No terminal window yet. That is Plan 4.
+- No H.264. The picture is sent as small JPEG or PNG tiles (Fast and Balanced use JPEG,
+  Sharp uses PNG), and only the parts that
+  changed. A busy screen on slow Wi-Fi will be choppy.
+- One monitor at a time in a live session.
+- `rc update` replaces `rc.exe` only. It does not carry the viewer. To update
+  the viewer on a PC, copy the new `rc-viewer.exe` next to `rc.exe` there and
+  run `rc service install` again (close the viewer first).
+- Full screen fills the viewer window only, not yet the whole display
+  (it does not cover the taskbar).
+- The window size is not remembered when you close it.
+- On the rig (an Intel N100), the goal is that the agent uses 10 % CPU or
+  less at 10 fps Balanced while NINA and PHD2 run. This is a target to check
+  with `docs/manual-test-checklist.md`, not something already measured.
+
 ## Updating
 
-Build the new `rc.exe`, then on the PC where you built it:
+Build the new `rc.exe`, then on the PC where you built it (this does not
+update `rc-viewer.exe`, see "Viewer limits"):
 
     rc update astrorig        one machine
     rc update --all           every online machine in the group, this PC last
@@ -284,8 +409,8 @@ keeps the full code.
 
 ## Known limitations right now
 
-- No live viewer, no fast DXGI screen capture and no Ctrl+Alt+Del (Plan 3).
-  Screenshots are single pictures.
+- No terminal window in the viewer yet (Plan 4); see "Viewer limits" above
+  for the rest of what the viewer cannot do.
 - The folder lockdown assumes there is no hostile second Windows account on
   the PC (accepted risk): a local attacker who prepared the folder before
   install could still interfere. Do not use RigControl on a shared PC.
@@ -298,5 +423,5 @@ keeps the full code.
 
 ## What comes next
 
-Plan 3 (viewer): a desktop viewer app with live screen streaming (DXGI),
-Ctrl+Alt+Del, and a file manager window.
+Plan 4: a terminal window in the viewer. See `docs/superpowers/plans/` for
+deferred items from each plan.

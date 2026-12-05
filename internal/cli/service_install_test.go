@@ -65,6 +65,8 @@ type fakeSystem struct {
 	waitErr                                 error
 	firewallMsg                             string    // what EnsureFirewall reports on errw
 	errw                                    io.Writer // as given to the system
+	sasExists                               bool
+	sasValue                                uint32
 }
 
 func (e *fakeSystem) IsElevated() bool              { return e.elevated }
@@ -99,7 +101,21 @@ func (e *fakeSystem) NodeVersion() (string, error) {
 	}
 	return e.version, nil
 }
-func (e *fakeSystem) RemoveAll(string) error { e.calls = append(e.calls, "remove all"); return nil }
+func (e *fakeSystem) RemoveAll(string) error           { e.calls = append(e.calls, "remove all"); return nil }
+func (e *fakeSystem) SASPolicy() (uint32, bool, error) { return e.sasValue, e.sasExists, nil }
+func (e *fakeSystem) SetSASPolicy(v uint32) error {
+	e.sasValue, e.sasExists = v, true
+	return nil
+}
+func (e *fakeSystem) CreateShortcut(string, string) error {
+	e.calls = append(e.calls, "shortcut")
+	return nil
+}
+func (e *fakeSystem) RemoveShortcut(string) error {
+	e.calls = append(e.calls, "shortcut remove")
+	return nil
+}
+func (e *fakeSystem) DeleteSASPolicy() error { e.sasValue, e.sasExists = 0, false; return nil }
 
 func fakeServiceSystem(t *testing.T, m *fakeSCM, e *fakeSystem) {
 	t.Cleanup(cli.FakeServiceSystem(func(_ config.Config, _, errw io.Writer) (winsvc.Manager, winsvc.Env, error) {
@@ -212,13 +228,16 @@ func TestServiceUninstall_KeepsDataFolder(t *testing.T) {
 	if code := cli.Execute([]string{"--data-dir", dir, "service", "uninstall"}, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
 	}
-	if strings.Join(m.calls, ",") != "stop,delete" || strings.Join(e.calls, ",") != "path remove,firewall remove" {
+	if strings.Join(m.calls, ",") != "stop,delete" || strings.Join(e.calls, ",") != "path remove,firewall remove,shortcut remove" {
 		t.Fatalf("calls %q %q", m.calls, e.calls)
 	}
 	if !strings.Contains(out.String(), "kept the data folder "+dir) {
 		t.Fatalf("out %q", out.String())
 	}
 
+	if !strings.Contains(out.String(), "rc.exe and rc-viewer.exe") || !strings.Contains(out.String(), "removed the Start-menu shortcut") {
+		t.Fatalf("no note about the viewer: %q", out.String())
+	}
 	if !strings.Contains(out.String(), `rmdir /s /q "C:\Program Files\RigControl"`) {
 		t.Fatalf("no note about the program folder: %q", out.String())
 	}
@@ -249,7 +268,7 @@ func TestServiceUninstall_NotElevated(t *testing.T) {
 
 func TestServiceStatus(t *testing.T) {
 	m := &fakeSCM{exists: true, running: true}
-	e := &fakeSystem{version: "0.9.1", firewallOK: true, pathOK: true} // not elevated: status still works
+	e := &fakeSystem{version: "0.9.1", firewallOK: true, pathOK: true, sasExists: true, sasValue: 1} // not elevated: status still works
 	fakeServiceSystem(t, m, e)
 	dir := t.TempDir()
 	var out, errb bytes.Buffer
@@ -260,7 +279,7 @@ func TestServiceStatus(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
 		t.Fatalf("stdout %q: %v", out.String(), err)
 	}
-	want := map[string]any{"installed": true, "state": "running", "version": "0.9.1", "pipe_ok": true, "firewall_ok": true, "path_ok": true}
+	want := map[string]any{"installed": true, "state": "running", "version": "0.9.1", "pipe_ok": true, "firewall_ok": true, "path_ok": true, "sas_ok": true}
 	for k, v := range want {
 		if st[k] != v {
 			t.Fatalf("status %v, want %v", st, want)
