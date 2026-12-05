@@ -88,6 +88,7 @@ func (s *Server) getThumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(jpg)))
 	_, _ = w.Write(jpg)
 }

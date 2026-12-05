@@ -59,6 +59,9 @@ func TestAPI_ThumbIsSmallJPEG(t *testing.T) {
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/jpeg" {
 		t.Fatalf("%d %s %.60q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
 	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control %q", cc)
+	}
 	img, err := jpeg.Decode(strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)

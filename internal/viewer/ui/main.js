@@ -6,55 +6,97 @@ const LOW_FREE = 0.1; // a disk with less than 10 % free turns amber
 const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
 
+const SELECT_DEBOUNCE_MS = 250;
+
 const st = {
   machines: [],
   selected: '',
-  userOf: new Map(), // machine -> logged-in user ('' = logon screen), learnt from polled info
+  userOf: new Map(), // machine -> logged-in user ('' = logon screen), learnt from polled info of the selected PC
   gen: 0,            // bumps on selection change so stale replies are dropped
+  ctl: new AbortController(), // cancels the fetch round of the previous selection
+  inflight: new Map(),        // kind -> token while that request is running (one at a time per kind)
+  errs: new Map(),            // kind -> message of the latest failure
+  note: '',
   thumbUrl: '',
   busy: false,
 };
+let selTimer = 0;
 let ui = null; // parts of the detail panel for the selected PC
 
 const selMachine = () => st.machines.find((m) => m.name === st.selected);
 
-function setStatus(msg, isErr) {
+function renderStatus() {
+  const err = st.errs.values().next().value;
   const s = $('status');
-  s.textContent = msg || '';
-  s.classList.toggle('err', !!isErr);
+  s.textContent = err || st.note;
+  s.classList.toggle('err', !!err);
+}
+
+function setStatus(msg, isErr) {
+  if (isErr) st.errs.set('action', msg); else st.errs.delete('action');
+  st.note = isErr ? '' : msg || '';
+  renderStatus();
+}
+
+// report records (or clears, with e = null) the failure of one kind of request.
+function report(kind, e, name) {
+  if (e && (e.code === 'aborted')) return;
+  if (e) st.errs.set(kind, (e.code === 'timeout' && name ? name + ' is not responding.' : e.message));
+  else st.errs.delete(kind);
+  renderStatus();
+}
+
+// once runs fn for kind unless a request of that kind is still running.
+async function once(kind, fn) {
+  if (st.inflight.has(kind)) return;
+  const token = {};
+  st.inflight.set(kind, token);
+  try { await fn(); } finally { if (st.inflight.get(kind) === token) st.inflight.delete(kind); }
 }
 
 /* ---------- PC list ---------- */
 
 function statusLine(m) {
   if (!m.online) return 'offline';
-  if (!st.userOf.has(m.name)) return 'online';
+  // Only the selected PC is polled, so only its user is known.
+  if (m.name !== st.selected || !st.userOf.has(m.name)) return 'online';
   const u = st.userOf.get(m.name);
   return u ? u + ' logged in' : 'logon screen';
 }
 
 function dotClass(m) {
   if (!m.online) return 'dot';
-  return st.userOf.get(m.name) === '' ? 'dot lock' : 'dot on';
+  return m.name === st.selected && st.userOf.get(m.name) === '' ? 'dot lock' : 'dot on';
+}
+
+const rows = new Map(); // machine name -> row button, updated in place
+
+function makeRow(name) {
+  const b = el('button', { type: 'button', role: 'option', 'data-name': name, onclick: () => select(name) },
+    el('span', { class: 'nm' }, el('b'), el('small')),
+    el('span', { 'aria-hidden': 'true' }, '\u25CF'));
+  return b;
 }
 
 function renderList() {
   const list = $('list');
-  const hadFocus = list.contains(document.activeElement) ? document.activeElement.dataset.name : null;
-  list.replaceChildren();
-  if (st.machines.length === 0) list.append(el('div', { class: 'empty' }, 'No PCs yet.'));
-  for (const m of st.machines) {
+  list.querySelector('.empty')?.remove();
+  const names = new Set(st.machines.map((m) => m.name));
+  for (const [n, b] of rows) if (!names.has(n)) { b.remove(); rows.delete(n); }
+  st.machines.forEach((m, i) => {
+    let b = rows.get(m.name);
+    if (!b) { b = makeRow(m.name); rows.set(m.name, b); }
     const sel = m.name === st.selected;
-    const row = el('button', {
-      class: 'row' + (m.online ? '' : ' offline'), role: 'option', type: 'button', 'data-name': m.name,
-      'aria-selected': sel ? 'true' : 'false', tabindex: sel ? '0' : '-1',
-      onclick: () => select(m.name),
-    },
-      el('span', { class: 'nm' }, el('b', {}, '\u{1F5A5} ' + m.name), el('small', {}, statusLine(m) + (m.self ? ' \u00b7 this PC' : ''))),
-      el('span', { class: dotClass(m), 'aria-hidden': 'true' }, '\u25CF'));
-    list.append(row);
-    if (hadFocus === m.name) row.focus();
-  }
+    b.className = 'row' + (m.online ? '' : ' offline');
+    b.setAttribute('aria-selected', sel ? 'true' : 'false');
+    b.tabIndex = sel ? 0 : -1;
+    const [nm, dot] = b.children;
+    nm.firstChild.textContent = '\u{1F5A5} ' + m.name;
+    nm.lastChild.textContent = statusLine(m) + (m.self ? ' \u00b7 this PC' : '');
+    dot.className = dotClass(m);
+    if (list.children[i] !== b) list.insertBefore(b, list.children[i] || null);
+  });
+  if (st.machines.length === 0) list.append(el('div', { class: 'empty' }, 'No PCs yet.'));
 }
 
 $('list').addEventListener('keydown', (e) => {
@@ -67,13 +109,26 @@ $('list').addEventListener('keydown', (e) => {
   select(st.machines[i].name, true);
 });
 
+// changeSelection switches the PC: cancels the old round and drops what it showed.
+function changeSelection(name) {
+  st.selected = name;
+  st.gen++;
+  st.ctl.abort();
+  st.ctl = new AbortController();
+  st.inflight.clear();
+  for (const k of ['info', 'disks', 'jobs', 'thumb']) st.errs.delete(k);
+  st.note = '';
+  renderStatus();
+  clearThumb();
+  buildDetail();
+}
+
 function select(name, focus) {
   if (name !== st.selected) {
-    st.selected = name;
-    st.gen++;
-    clearThumb();
-    buildDetail();
-    refreshSelected();
+    changeSelection(name);
+    // Holding an arrow key walks through PCs; only the one it rests on is polled.
+    clearTimeout(selTimer);
+    selTimer = setTimeout(() => { selTimer = 0; refreshSelected(); }, SELECT_DEBOUNCE_MS);
   }
   renderList();
   if (focus) document.querySelector('#list [aria-selected=true]')?.focus();
@@ -136,13 +191,14 @@ function paintDisks(ds) {
   ui.disks.replaceChildren();
   if (!ds.length) ui.disks.append(el('span', { class: 'muted' }, 'No disks reported.'));
   for (const k of ds) {
-    const frac = k.total > 0 ? k.free / k.total : 0;
+    const known = k.total > 0;
+    const frac = known ? k.free / k.total : 0;
     const used = Math.round((1 - frac) * 100);
     const label = (k.root || '').replace(/\\$/, '') + (k.label ? ' ' + k.label : '');
     ui.disks.append(el('div', {},
-      label + ' \u2014 ' + fmtBytes(k.free) + ' / ' + fmtBytes(k.total) + ' free',
-      el('div', { class: 'bar', role: 'progressbar', 'aria-label': label + ' used', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(used) },
-        el('i', { class: frac < LOW_FREE ? 'low' : '', style: 'width:' + used + '%' }))));
+      label + (known ? ' \u2014 ' + fmtBytes(k.free) + ' / ' + fmtBytes(k.total) + ' free' : ' \u2014 size unknown'),
+      el('div', known ? { class: 'bar', role: 'progressbar', 'aria-label': label + ' used', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(used) } : { class: 'bar' },
+        known ? el('i', { class: frac < LOW_FREE ? 'low' : '', style: 'width:' + used + '%' }) : null)));
   }
 }
 
@@ -169,8 +225,8 @@ function paintJobs(js) {
   }
 }
 
-async function paintThumb(name, gen) {
-  const resp = await api('GET', '/api/m/' + enc(name) + '/thumb');
+async function paintThumb(name, gen, signal) {
+  const resp = await api('GET', '/api/m/' + enc(name) + '/thumb', undefined, signal);
   const blob = await resp.blob();
   if (gen !== st.gen || !ui) return;
   clearThumb();
@@ -183,56 +239,62 @@ async function paintThumb(name, gen) {
 async function refreshMachines() {
   try {
     const ms = await apiJSON('GET', '/api/machines');
+    report('machines', null);
     const wasOnline = selMachine()?.online;
     st.machines = ms;
     if (!selMachine()) {
       const first = ms.find((m) => m.self && m.online) || ms.find((m) => m.online) || ms[0];
-      st.selected = first ? first.name : '';
-      st.gen++;
-      buildDetail();
+      changeSelection(first ? first.name : '');
     } else if (wasOnline !== selMachine().online) {
       buildDetail();
     }
     renderList();
     return true;
   } catch (e) {
-    setStatus(e.message, true);
+    report('machines', e, 'RigControl');
     return false;
   }
 }
 
+// Info, disks and jobs are awaited; the screen runs on its own so a slow capture never holds the rest.
 async function refreshSelected() {
   const m = selMachine();
   if (!m || !m.online || !ui) return;
-  const name = m.name, gen = st.gen, base = '/api/m/' + enc(name);
+  const name = m.name, gen = st.gen, base = '/api/m/' + enc(name), signal = st.ctl.signal;
   const fresh = () => gen === st.gen && ui;
-  const results = await Promise.allSettled([
-    apiJSON('GET', base + '/info').then((i) => {
+  const get = (kind, path, paint) => once(kind, async () => {
+    try {
+      const v = await apiJSON('GET', base + path, undefined, signal);
       if (!fresh()) return;
-      st.userOf.set(name, i.logged_in_user || '');
-      renderList();
-    }),
-    apiJSON('GET', base + '/disks').then((ds) => fresh() && paintDisks(ds)),
-    apiJSON('GET', base + '/jobs').then((js) => fresh() && paintJobs(js)),
-    paintThumb(name, gen).catch((e) => {
-      if (!fresh()) return;
+      report(kind, null);
+      paint(v);
+    } catch (e) {
+      if (fresh()) report(kind, e, name);
+    }
+  });
+  once('thumb', async () => {
+    try {
+      await paintThumb(name, gen, signal);
+      if (fresh()) report('thumb', null);
+    } catch (e) {
+      if (!fresh() || e.code === 'aborted') return;
       clearThumb();
-      ui.shot.replaceChildren(document.createTextNode(e.status === 502 ? 'No screen available' : e.message));
-    }),
+      ui.shot.replaceChildren(document.createTextNode(e.code === 'timeout' ? name + ' is not responding' : e.status === 502 ? 'No screen available' : e.message));
+      if (e.code === 'timeout') report('thumb', e, name);
+    }
+  });
+  await Promise.all([
+    get('info', '/info', (i) => { st.userOf.set(name, i.logged_in_user || ''); renderList(); }),
+    get('disks', '/disks', paintDisks),
+    get('jobs', '/jobs', paintJobs),
   ]);
-  if (!fresh()) return;
-  const bad = results.slice(0, 3).find((r) => r.status === 'rejected');
-  setStatus(bad ? name + ': ' + bad.reason.message : '', !!bad);
 }
 
 async function tick() {
   if (document.hidden || st.busy) return;
   st.busy = true;
   try {
-    if (await refreshMachines()) {
-      setStatus('', false);
-      await refreshSelected();
-    }
+    if ((await refreshMachines()) && !selTimer) await refreshSelected();
   } finally {
     st.busy = false;
   }

@@ -21,6 +21,7 @@
   .list { width: 210px; flex: none; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; }
   .row { width: 100%; text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--line2); border-left: 3px solid transparent;
          padding: 8px 10px 8px 7px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .row:focus-visible { outline-offset: -2px; }
   .row[aria-selected=true] { background: var(--sel); border-left-color: var(--accent); }
   .row .nm { min-width: 0; }
   .row .nm b { font-weight: 600; }
@@ -64,7 +65,7 @@
   dialog h2 { margin: 0 0 8px; font-size: 15px; }
   dialog .btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; flex-wrap: wrap; }
   dialog .btns button { background: var(--btn); border: 1px solid var(--btnLine); border-radius: 6px; padding: 6px 12px; }
-  dialog .btns button.danger { background: var(--danger); color: var(--dangerText); border-color: var(--danger); }
+  dialog .btns button.danger { background: var(--dangerBg); color: var(--dangerText); border-color: var(--dangerBg); }
   dl.info { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; user-select: text; }
   dl.info dt { color: var(--muted); }
   dl.info dd { margin: 0; }

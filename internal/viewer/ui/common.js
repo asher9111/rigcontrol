@@ -1,28 +1,43 @@
 // Shared helpers for the viewer pages (plain ES module, no dependencies).
 
+const TIMEOUT_MS = 8000;
+
+function mapErr(e, timeout, signal) {
+  if (e && e.code) return e;
+  if (signal && signal.aborted) return Object.assign(new Error('Cancelled.'), { code: 'aborted', status: 0 });
+  if (timeout.aborted) return Object.assign(new Error('The PC is not responding.'), { code: 'timeout', status: 0 });
+  return Object.assign(new Error('The viewer lost its connection to RigControl.'), { code: 'network', status: 0 });
+}
+
 // api calls the viewer back end; failures throw an Error with .code and .status.
-export async function api(method, path, body) {
+// Requests give up after 8 s (code "timeout"); an optional signal cancels (code "aborted").
+// The returned response's body readers (json/blob) are wrapped so they fail the same way.
+export async function api(method, path, body, signal) {
   const init = { method, headers: {} };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  let resp;
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  init.signal = signal ? AbortSignal.any([timeout, signal]) : timeout;
   try {
-    resp = await fetch(path, init);
+    const resp = await fetch(path, init);
+    if (!resp.ok) {
+      let err = {};
+      try { err = (await resp.json()).error || {}; } catch (e) { /* not JSON */ }
+      throw Object.assign(new Error(err.message || 'Request failed (' + resp.status + ')'), { code: err.code || 'http', status: resp.status });
+    }
+    const wrap = (name) => async () => {
+      try { return await resp[name](); } catch (e) { throw mapErr(e, timeout, signal); }
+    };
+    return { json: wrap('json'), blob: wrap('blob'), status: resp.status };
   } catch (e) {
-    throw Object.assign(new Error('The viewer lost its connection to RigControl.'), { code: 'network', status: 0 });
+    throw mapErr(e, timeout, signal);
   }
-  if (!resp.ok) {
-    let err = {};
-    try { err = (await resp.json()).error || {}; } catch (e) { /* not JSON */ }
-    throw Object.assign(new Error(err.message || 'Request failed (' + resp.status + ')'), { code: err.code || 'http', status: resp.status });
-  }
-  return resp;
 }
 
-export async function apiJSON(method, path, body) {
-  return (await api(method, path, body)).json();
+export async function apiJSON(method, path, body, signal) {
+  return (await api(method, path, body, signal)).json();
 }
 
 // el builds a DOM element; text goes in as textContent, never as HTML.
