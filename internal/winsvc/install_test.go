@@ -84,6 +84,18 @@ type fakeEnv struct {
 	sasExists bool
 	sasValue  uint32
 	sasErr    error // SASPolicy's and SetSASPolicy's failure
+	// viewerCopyErr fails the copy of rc-viewer.exe; shortcutErr fails
+	// CreateShortcut.
+	viewerCopyErr, shortcutErr error
+}
+
+func (e *fakeEnv) CreateShortcut(lnk, target string) error {
+	e.log.add("shortcut " + lnk + " -> " + target)
+	return e.shortcutErr
+}
+func (e *fakeEnv) RemoveShortcut(lnk string) error {
+	e.log.add("shortcut remove " + lnk)
+	return nil
 }
 
 func (e *fakeEnv) SASPolicy() (uint32, bool, error) { return e.sasValue, e.sasExists, e.sasErr }
@@ -108,6 +120,9 @@ func (e *fakeEnv) IsElevated() bool       { return e.elevated }
 func (e *fakeEnv) CurrentUserSID() string { return e.sid }
 func (e *fakeEnv) CopyFile(src, dst string) error {
 	e.log.add("copy " + src + " -> " + dst)
+	if filepath.Base(dst) == viewerExeName && e.viewerCopyErr != nil {
+		return e.viewerCopyErr
+	}
 	return e.copyErr
 }
 func (e *fakeEnv) AddToSystemPath(dir string) error {
@@ -158,8 +173,9 @@ const testSID = "S-1-5-21-1-2-3-1001"
 // returns a fresh fake system and a config whose DataDir is a temp dir.
 func setup(t *testing.T) (*calls, *fakeManager, *fakeEnv, config.Config) {
 	t.Helper()
-	oldDir, oldData := installDir, builtinDataDir
-	t.Cleanup(func() { installDir, builtinDataDir = oldDir, oldData })
+	oldDir, oldData, oldLnk := installDir, builtinDataDir, shortcutLnk
+	t.Cleanup(func() { installDir, builtinDataDir, shortcutLnk = oldDir, oldData, oldLnk })
+	shortcutLnk = filepath.Join(t.TempDir(), "Programs", "RigControl Viewer.lnk")
 	installDir = filepath.Join(t.TempDir(), "RigControl")
 	builtinDataDir = func() string { return `C:\ProgramData\RigControl` }
 
@@ -268,7 +284,7 @@ func TestInstall_FreshInstallSteps(t *testing.T) {
 	if !HasPathEntry(e.path, installDir) {
 		t.Fatalf("PATH = %q", e.path)
 	}
-	if len(res.Steps) < 6 || len(res.Warnings) != 0 {
+	if len(res.Steps) < 6 || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "viewer not found next to rc.exe") {
 		t.Fatalf("result = %+v", res)
 	}
 	if res.Exe != exe || res.DataDir != cfg.DataDir {
@@ -430,7 +446,7 @@ func TestInstall_PipeNeverAnswers(t *testing.T) {
 func TestInstall_FirewallMissingIsAWarning(t *testing.T) {
 	_, m, e, cfg := setup(t)
 	fw := &noFirewallEnv{e}
-	res, err := Install(m, fw, cfg, `C:\x\rc.exe`)
+	res, err := Install(m, fw, cfg, stageSelf(t, true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,6 +487,7 @@ func TestUninstall_KeepsDataUnlessPurge(t *testing.T) {
 			"delete RigControl",
 			"path remove " + installDir,
 			"firewall remove",
+			"shortcut remove " + shortcutLnk,
 			"sas delete",
 		}
 		if purge {
@@ -495,7 +512,7 @@ func TestUninstall_NotInstalledStillCleansUp(t *testing.T) {
 	if _, err := Uninstall(m, e, cfg.DataDir, false); err != nil {
 		t.Fatal(err)
 	}
-	want := calls{"path remove " + installDir, "firewall remove"}
+	want := calls{"path remove " + installDir, "firewall remove", "shortcut remove " + shortcutLnk}
 	if !slices.Equal(*log, want) {
 		t.Fatalf("calls = %q", *log)
 	}
@@ -610,7 +627,7 @@ func (e *sasProbeEnv) SetSASPolicy(v uint32) error {
 func TestInstall_SASPolicyFailureIsAWarning(t *testing.T) {
 	_, m, e, cfg := setup(t)
 	e.sasErr = errors.New("access denied")
-	res, err := Install(m, e, cfg, `C:\x\rc.exe`)
+	res, err := Install(m, e, cfg, stageSelf(t, true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,5 +822,137 @@ func TestUninstall_PurgeRefusesForeignFolder(t *testing.T) {
 	}
 	if _, err := Uninstall(m, e, dir, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// stageSelf makes a folder holding rc.exe (and rc-viewer.exe when withViewer)
+// and returns the path of rc.exe.
+func stageSelf(t *testing.T, withViewer bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	self := filepath.Join(dir, "rc.exe")
+	if err := os.WriteFile(self, []byte("rc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if withViewer {
+		if err := os.WriteFile(filepath.Join(dir, viewerExeName), []byte("viewer"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return self
+}
+
+func TestInstall_CopiesViewerAndShortcut(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	self := stageSelf(t, true)
+	res, err := Install(m, e, cfg, self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := filepath.Join(installDir, viewerExeName)
+	want := []string{
+		"copy " + self + " -> " + filepath.Join(installDir, "rc.exe"),
+		"copy " + filepath.Join(filepath.Dir(self), viewerExeName) + " -> " + viewer,
+		"shortcut " + shortcutLnk + " -> " + viewer,
+	}
+	var got []string
+	for _, c := range *log {
+		if strings.HasPrefix(c, "copy ") || strings.HasPrefix(c, "shortcut ") {
+			got = append(got, c)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("calls: got %q want %q", got, want)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	if !slices.ContainsFunc(res.Steps, func(s string) bool { return strings.Contains(s, "Start menu") }) {
+		t.Fatalf("steps = %q", res.Steps)
+	}
+}
+
+func TestInstall_WarnsWhenViewerMissing(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	res, err := Install(m, e, cfg, stageSelf(t, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "viewer not found next to rc.exe — copy rc-viewer.exe there and run install again"; !slices.Contains(res.Warnings, want) {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	for _, c := range *log {
+		if strings.HasPrefix(c, "shortcut ") || strings.Contains(c, viewerExeName) {
+			t.Fatalf("viewer touched: %q", *log)
+		}
+	}
+}
+
+// A viewer that is running cannot be updated: a warning, not a failed
+// install, and the shortcut is not made for a viewer that is not there.
+func TestInstall_ViewerCopyFailureIsAWarning(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	e.viewerCopyErr = errors.New("access denied")
+	res, err := Install(m, e, cfg, stageSelf(t, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+		return strings.Contains(w, "close the RigControl viewer and run install again to update it")
+	}) {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	if slices.ContainsFunc(*log, func(c string) bool { return strings.HasPrefix(c, "shortcut ") }) {
+		t.Fatalf("shortcut made without a viewer: %q", *log)
+	}
+	if !slices.Contains(*log, "start RigControl") {
+		t.Fatalf("service not started: %q", *log)
+	}
+}
+
+func TestInstall_ShortcutFailureIsAWarning(t *testing.T) {
+	_, m, e, cfg := setup(t)
+	e.shortcutErr = errors.New("no powershell")
+	res, err := Install(m, e, cfg, stageSelf(t, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "Start-menu shortcut") && strings.Contains(w, "no powershell") }) {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+}
+
+func TestUninstall_RemovesShortcut(t *testing.T) {
+	log, m, e, cfg := setup(t)
+	if _, err := Uninstall(m, e, cfg.DataDir, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(*log, "shortcut remove "+shortcutLnk) {
+		t.Fatalf("calls = %q", *log)
+	}
+}
+
+func TestStatus_ViewerOK(t *testing.T) {
+	_, m, e, _ := setup(t)
+	if s := Status(m, e); s.ViewerOK {
+		t.Fatal("viewer_ok with nothing installed")
+	}
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(installDir, viewerExeName), []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if s := Status(m, e); s.ViewerOK {
+		t.Fatal("viewer_ok without the shortcut")
+	}
+	if err := os.MkdirAll(filepath.Dir(shortcutLnk), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shortcutLnk, []byte("l"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if s := Status(m, e); !s.ViewerOK {
+		t.Fatal("viewer_ok = false with exe and shortcut in place")
 	}
 }

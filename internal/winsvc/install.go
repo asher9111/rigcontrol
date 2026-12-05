@@ -82,6 +82,10 @@ type Env interface {
 	SASPolicy() (v uint32, exists bool, err error)
 	SetSASPolicy(v uint32) error
 	DeleteSASPolicy() error
+	// CreateShortcut makes (or replaces) the .lnk file lnk pointing at target.
+	CreateShortcut(lnk, target string) error
+	// RemoveShortcut deletes the .lnk file; a missing one is not an error.
+	RemoveShortcut(lnk string) error
 }
 
 // Result is what Install did, for the CLI to print.
@@ -152,6 +156,8 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 		}
 		res.step("copied rc.exe to %s", res.Exe)
 	}
+
+	installViewer(e, self, &res)
 
 	// config.json first, so the lockdown below gives it its Users-readable
 	// DACL.
@@ -230,6 +236,34 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 	}
 	res.step("started the %s service", name)
 	return res, nil
+}
+
+// installViewer copies rc-viewer.exe from next to self into the install dir
+// and makes the Start-menu shortcut. Every problem is a warning: the viewer is
+// optional, and a running one cannot be replaced.
+func installViewer(e Env, self string, res *Result) {
+	src := filepath.Join(filepath.Dir(self), viewerExeName)
+	dst := filepath.Join(installDir, viewerExeName)
+	if fi, err := os.Stat(src); err != nil || !fi.Mode().IsRegular() {
+		res.Warnings = append(res.Warnings, "viewer not found next to rc.exe — copy "+viewerExeName+" there and run install again")
+		return
+	}
+	if sameFile(src, dst) {
+		res.step("%s is already in place", dst)
+	} else if err := e.CopyFile(src, dst); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("could not copy %s to %s (%v); close the RigControl viewer and run install again to update it", viewerExeName, dst, err))
+		// An older viewer already installed keeps its shortcut below.
+		if fi, serr := os.Stat(dst); serr != nil || !fi.Mode().IsRegular() {
+			return
+		}
+	} else {
+		res.step("copied %s to %s", viewerExeName, dst)
+	}
+	if err := e.CreateShortcut(shortcutLnk, dst); err != nil {
+		res.Warnings = append(res.Warnings, "could not create the Start-menu shortcut "+shortcutLnk+": "+err.Error())
+		return
+	}
+	res.step("added the Start menu shortcut \"RigControl Viewer\"")
 }
 
 // sasPlan is a planned policy change: the value to set and the value to
@@ -332,6 +366,9 @@ func Uninstall(m Manager, e Env, dataDir string, purge bool) (Result, error) {
 	if err := e.RemoveFirewall(); err != nil {
 		return res, err
 	}
+	if err := e.RemoveShortcut(shortcutLnk); err != nil {
+		res.Warnings = append(res.Warnings, "could not remove the Start-menu shortcut "+shortcutLnk+": "+err.Error())
+	}
 	restoreSASPolicy(e, dataDir, purge, &res)
 	if purge {
 		if err := e.RemoveAll(dataDir); err != nil {
@@ -383,6 +420,8 @@ type ServiceStatus struct {
 	PathOK     bool   `json:"path_ok"`
 	// SASOK: Windows accepts Ctrl+Alt+Del from the service.
 	SASOK bool `json:"sas_ok"`
+	// ViewerOK: rc-viewer.exe is installed and has its Start-menu shortcut.
+	ViewerOK bool `json:"viewer_ok"`
 }
 
 // Status reports the service and what install set up. It needs no admin
@@ -405,5 +444,11 @@ func Status(m Manager, e Env) ServiceStatus {
 	if v, exists, err := e.SASPolicy(); err == nil && exists && (v == 1 || v == 3) {
 		s.SASOK = true
 	}
+	s.ViewerOK = isRegular(filepath.Join(installDir, viewerExeName)) && isRegular(shortcutLnk)
 	return s
+}
+
+func isRegular(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
 }

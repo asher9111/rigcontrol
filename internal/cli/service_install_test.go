@@ -107,6 +107,14 @@ func (e *fakeSystem) SetSASPolicy(v uint32) error {
 	e.sasValue, e.sasExists = v, true
 	return nil
 }
+func (e *fakeSystem) CreateShortcut(string, string) error {
+	e.calls = append(e.calls, "shortcut")
+	return nil
+}
+func (e *fakeSystem) RemoveShortcut(string) error {
+	e.calls = append(e.calls, "shortcut remove")
+	return nil
+}
 func (e *fakeSystem) DeleteSASPolicy() error { e.sasValue, e.sasExists = 0, false; return nil }
 
 func fakeServiceSystem(t *testing.T, m *fakeSCM, e *fakeSystem) {
@@ -220,13 +228,16 @@ func TestServiceUninstall_KeepsDataFolder(t *testing.T) {
 	if code := cli.Execute([]string{"--data-dir", dir, "service", "uninstall"}, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
 	}
-	if strings.Join(m.calls, ",") != "stop,delete" || strings.Join(e.calls, ",") != "path remove,firewall remove" {
+	if strings.Join(m.calls, ",") != "stop,delete" || strings.Join(e.calls, ",") != "path remove,firewall remove,shortcut remove" {
 		t.Fatalf("calls %q %q", m.calls, e.calls)
 	}
 	if !strings.Contains(out.String(), "kept the data folder "+dir) {
 		t.Fatalf("out %q", out.String())
 	}
 
+	if !strings.Contains(out.String(), "rc.exe and rc-viewer.exe") || !strings.Contains(out.String(), "removed the Start-menu shortcut") {
+		t.Fatalf("no note about the viewer: %q", out.String())
+	}
 	if !strings.Contains(out.String(), `rmdir /s /q "C:\Program Files\RigControl"`) {
 		t.Fatalf("no note about the program folder: %q", out.String())
 	}
