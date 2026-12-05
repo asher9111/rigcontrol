@@ -18,12 +18,18 @@ import (
 	"rigcontrol/internal/config"
 )
 
-// adminEnv is the real system except for the system PATH (kept in a string)
-// and the firewall (left alone).
+// adminEnv is the real system except for the system PATH (kept in a string),
+// the firewall and the Ctrl+Alt+Del policy (left alone; kept in memory).
 type adminEnv struct {
 	Env
-	path string
+	path      string
+	sasExists bool
+	sasValue  uint32
 }
+
+func (e *adminEnv) SASPolicy() (uint32, bool, error) { return e.sasValue, e.sasExists, nil }
+func (e *adminEnv) SetSASPolicy(v uint32) error      { e.sasValue, e.sasExists = v, true; return nil }
+func (e *adminEnv) DeleteSASPolicy() error           { e.sasValue, e.sasExists = 0, false; return nil }
 
 func (e *adminEnv) AddToSystemPath(dir string) error {
 	e.path = AddPathEntry(e.path, dir)
@@ -101,7 +107,7 @@ func adminInstallTest(t *testing.T) {
 		t.Fatalf("second install: %v", err)
 	}
 
-	if err := Uninstall(m, e, cfg.DataDir, false); err != nil {
+	if _, err := Uninstall(m, e, cfg.DataDir, false); err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
 	deadline := time.Now().Add(10 * time.Second)

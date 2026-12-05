@@ -423,3 +423,52 @@ func (e *sysEnv) NodeVersion() (string, error) {
 }
 
 func (e *sysEnv) RemoveAll(dir string) error { return os.RemoveAll(dir) }
+
+// sasKey holds SoftwareSASGeneration: Windows honours SendSAS from a service
+// only when it is 1 (services) or 3 (services and applications).
+const sasKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+
+const sasValue = "SoftwareSASGeneration"
+
+func (e *sysEnv) SASPolicy() (uint32, bool, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, sasKey, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue(sasValue)
+	if errors.Is(err, registry.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return uint32(v), true, nil
+}
+
+func (e *sysEnv) SetSASPolicy(v uint32) error {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, sasKey, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.SetDWordValue(sasValue, v)
+}
+
+func (e *sysEnv) DeleteSASPolicy() error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, sasKey, registry.SET_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if err := k.DeleteValue(sasValue); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	return nil
+}

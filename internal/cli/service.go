@@ -22,6 +22,7 @@ import (
 	"rigcontrol/internal/desktop"
 	"rigcontrol/internal/firewall"
 	"rigcontrol/internal/localapi"
+	"rigcontrol/internal/sas"
 	"rigcontrol/internal/service"
 	"rigcontrol/internal/session"
 	"rigcontrol/internal/update"
@@ -329,6 +330,7 @@ func serviceOptions(sup *winsvc.Supervisor) []service.Option {
 		service.WithLauncher(session.NewWTS()),
 		service.WithDesktop(agent),
 		service.WithLive(agent),
+		service.WithSAS(sas.Send),
 	}
 }
 

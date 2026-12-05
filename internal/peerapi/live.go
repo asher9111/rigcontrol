@@ -16,6 +16,7 @@ import (
 	"rigcontrol/internal/audit"
 	"rigcontrol/internal/clipboard"
 	"rigcontrol/internal/desktop"
+	"rigcontrol/internal/sas"
 	"rigcontrol/internal/screen"
 )
 
@@ -35,6 +36,7 @@ func (s *Server) registerLive() {
 	s.Mux.Handle("GET /v1/clipboard", s.Member(s.handleClipboardGet))
 	s.Mux.Handle("PUT /v1/clipboard", s.Member(s.handleClipboardSet))
 	s.Mux.Handle("GET /v1/thumbnail", s.Member(s.handleThumbnail))
+	s.Mux.Handle("POST /v1/sas", s.Member(s.handleSAS))
 }
 
 func (s *Server) liveOrFail(w http.ResponseWriter) desktop.Live {
@@ -399,4 +401,37 @@ func (c *Client) Thumbnail(ctx context.Context, monitor, maxw int) ([]byte, desk
 		return nil, desktop.Rect{}, err
 	}
 	return jpg, rect, nil
+}
+
+// ErrNotService matches the error of a SAS call to a node that is not the
+// installed service.
+var ErrNotService = errors.New("Ctrl+Alt+Del needs the installed service")
+
+// handleSAS sends Ctrl+Alt+Del to the console (Server.SAS is set in service
+// mode only).
+func (s *Server) handleSAS(w http.ResponseWriter, r *http.Request) {
+	if s.SAS == nil {
+		WriteError(w, http.StatusServiceUnavailable, CodeNotService, ErrNotService.Error())
+		return
+	}
+	if err := s.SAS(); err != nil {
+		if errors.Is(err, sas.ErrUnavailable) {
+			WriteError(w, http.StatusServiceUnavailable, CodeUnavailable, err.Error())
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, CodeInternal, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// SAS sends Ctrl+Alt+Del to the peer's console. The error matches
+// ErrNotService when the peer is not the installed service.
+func (c *Client) SAS(ctx context.Context) error {
+	err := c.Do(ctx, http.MethodPost, "/v1/sas", nil, nil)
+	var pe *Error
+	if errors.As(err, &pe) && pe.Code == CodeNotService {
+		err = &remoteError{pe, ErrNotService}
+	}
+	return err
 }

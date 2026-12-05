@@ -86,6 +86,7 @@ type deps struct {
 	live     desktop.Live
 	launcher session.Launcher
 	power    power.Power
+	sas      func() error    // nil: Ctrl+Alt+Del answers not_service
 	updater  peerapi.Updater // nil: the real one, built in Start
 	exeSHA   func() string   // nil: update.OwnSHA
 }
@@ -110,6 +111,10 @@ func WithLauncher(l session.Launcher) Option { return func(d *deps) { d.launcher
 // WithPower replaces the reboot/shutdown/logoff backend (default power.New()).
 // Tests must always inject a fake.
 func WithPower(p power.Power) Option { return func(d *deps) { d.power = p } }
+
+// WithSAS sets what sends Ctrl+Alt+Del (service mode: sas.Send). Without it
+// POST /v1/sas answers not_service.
+func WithSAS(f func() error) Option { return func(d *deps) { d.sas = f } }
 
 // WithUpdater replaces what stages pushed updates (default: an
 // update.Stager on this exe's folder, which refuses unless the node runs as
@@ -206,6 +211,7 @@ func Start(ctx context.Context, cfg config.Config, options ...Option) (svc *Serv
 	s.server.Live = d.live
 	s.server.Launcher = d.launcher
 	s.server.Power = d.power
+	s.server.SAS = d.sas
 	s.server.Update = d.updater
 	if s.server.Update == nil {
 		s.server.Update = update.New(update.Options{DataDir: cfg.DataDir, Service: winsvc.ServiceName, IsService: winsvc.IsService})

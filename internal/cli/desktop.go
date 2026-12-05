@@ -296,6 +296,33 @@ func newTypeCmd(opts *Options) *cobra.Command {
 	}
 }
 
+// isCtrlAltDel reports whether the chord is exactly Ctrl, Alt and Delete, in
+// any order.
+func isCtrlAltDel(vks []uint16) bool {
+	seen := map[uint16]bool{}
+	for _, vk := range vks {
+		seen[vk] = true
+	}
+	return len(seen) == 3 && seen[desktop.VK_CONTROL] && seen[desktop.VK_MENU] && seen[desktop.VK_DELETE]
+}
+
+// sendSAS asks the machine's service to send Ctrl+Alt+Del (a normal key
+// injection cannot).
+func sendSAS(cmd *cobra.Command, opts *Options, n *node, machine string) error {
+	if err := n.client(machine).SAS(cmd.Context()); err != nil {
+		if errors.Is(err, peerapi.ErrNotService) {
+			return fail(ExitError, peerapi.CodeNotService, "Ctrl+Alt+Del needs the installed RigControl service on "+machine)
+		}
+		return desktopErr(err, machine)
+	}
+	out := cmd.OutOrStdout()
+	if opts.JSON {
+		return printJSON(out, map[string]any{"ok": true, "sas": true})
+	}
+	fmt.Fprintln(out, "sent Ctrl+Alt+Del")
+	return nil
+}
+
 func newKeyCmd(opts *Options) *cobra.Command {
 	return &cobra.Command{
 		Use:     "key <machine> <keys>",
@@ -307,8 +334,12 @@ func newKeyCmd(opts *Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := desktop.ParseKeys(args[1]); err != nil {
+			vks, err := desktop.ParseKeys(args[1])
+			if err != nil {
 				return usageFail(err.Error())
+			}
+			if isCtrlAltDel(vks) {
+				return sendSAS(cmd, opts, n, machine)
 			}
 			return sendInput(cmd, opts, n, machine, desktop.InputEvent{Kind: "key", Keys: args[1]},
 				"pressed "+args[1], map[string]any{"keys": args[1]})

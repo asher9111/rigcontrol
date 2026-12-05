@@ -408,3 +408,43 @@ func TestCLI_TypeJSONHasNoText(t *testing.T) {
 		t.Errorf("got %+v", g)
 	}
 }
+
+func TestCLI_KeyCtrlAltDelUsesSAS(t *testing.T) {
+	fd := &fakeDesk{}
+	sasCalls := 0
+	n := testenv.StartNode(t, "rig", service.WithDesktop(fd), service.WithSAS(func() error { sasCalls++; return nil }))
+	for _, keys := range []string{"ctrl+alt+del", "Delete+ALT+Ctrl", "alt+ctrl+delete"} {
+		out, errOut, code := n.RC("--json", "key", "rig", keys)
+		if code != 0 {
+			t.Fatalf("%s: %d %s", keys, code, errOut)
+		}
+		var res struct{ OK, SAS bool }
+		if err := json.Unmarshal([]byte(out), &res); err != nil || !res.OK || !res.SAS {
+			t.Fatalf("%s: stdout %q (%v)", keys, out, err)
+		}
+	}
+	if sasCalls != 3 {
+		t.Errorf("SAS called %d times, want 3", sasCalls)
+	}
+	if len(fd.got()) != 0 {
+		t.Errorf("Ctrl+Alt+Del went through /v1/input: %+v", fd.got())
+	}
+	// Other chords still go to the input route.
+	if _, errOut, code := n.RC("key", "rig", "ctrl+alt+x"); code != 0 {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if g := fd.got(); len(g) != 1 || g[0].Keys != "ctrl+alt+x" || sasCalls != 3 {
+		t.Errorf("got %+v, sas %d", g, sasCalls)
+	}
+}
+
+func TestCLI_KeyCtrlAltDelNeedsService(t *testing.T) {
+	n, _, fd := sysNode(t)
+	_, errOut, code := n.RC("key", "rig", "ctrl+alt+del")
+	if code != 1 || !strings.Contains(errOut, "Ctrl+Alt+Del needs the installed RigControl service on rig") {
+		t.Errorf("code %d %q", code, errOut)
+	}
+	if len(fd.got()) != 0 {
+		t.Error("input was sent")
+	}
+}

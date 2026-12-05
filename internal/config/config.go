@@ -30,6 +30,10 @@ type Config struct {
 	AllowCIDRs    []string       `json:"allow_cidrs"`
 	Transfer      TransferConfig `json:"transfer"`
 	AllowedSIDs   []string       `json:"allowed_sids"`
+	// SASPolicyPrev is the SoftwareSASGeneration policy value before
+	// `rc service install` changed it (-1: it did not exist); nil: nothing
+	// recorded. Uninstall restores it.
+	SASPolicyPrev *int `json:"sas_policy_prev,omitempty"`
 }
 
 const fileName = "config.json"

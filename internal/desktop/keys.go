@@ -45,6 +45,7 @@ var namedKeys = map[string]uint16{
 	"space":       VK_SPACE,
 	"backspace":   VK_BACK,
 	"delete":      VK_DELETE,
+	"del":         VK_DELETE,
 	"home":        VK_HOME,
 	"end":         VK_END,
 	"pgup":        VK_PRIOR,

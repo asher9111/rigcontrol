@@ -149,15 +149,19 @@ func newServiceUninstallCmd(opts *Options) *cobra.Command {
 				return err
 			}
 			existed := m.Exists(serviceName)
-			if err := winsvc.Uninstall(m, e, cfg.DataDir, purge); err != nil {
+			res, err := winsvc.Uninstall(m, e, cfg.DataDir, purge)
+			if err != nil {
 				return serviceErr("uninstall", err)
 			}
 			out := cmd.OutOrStdout()
 			if opts.JSON {
 				return json.NewEncoder(out).Encode(map[string]any{
 					"uninstalled": true, "service_removed": existed, "data_dir": cfg.DataDir, "purged": purge,
-					"program_folder_kept": winsvc.InstallDir,
+					"program_folder_kept": winsvc.InstallDir, "warnings": res.Warnings,
 				})
+			}
+			for _, w := range res.Warnings {
+				warn(cmd, opts, "uninstall_warning", w)
 			}
 			if existed {
 				fmt.Fprintf(out, "  stopped and removed the %s service\n", serviceName)
@@ -217,6 +221,7 @@ func newServiceStatusCmd(opts *Options) *cobra.Command {
 			fmt.Fprintf(out, "pipe:      %s\n", ok(st.PipeOK, "no answer on "+cfg.Pipe))
 			fmt.Fprintf(out, "firewall:  %s\n", ok(st.FirewallOK, "rules missing — run `rc service install` in an admin console"))
 			fmt.Fprintf(out, "path:      %s\n", ok(st.PathOK, winsvc.InstallDir+" is not on the system PATH"))
+			fmt.Fprintf(out, "ctrl+alt+del: %s\n", ok(st.SASOK, "not allowed for the service — run `rc service install` in an admin console"))
 			return nil
 		},
 	}

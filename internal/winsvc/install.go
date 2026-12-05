@@ -77,6 +77,11 @@ type Env interface {
 	// NodeVersion asks the node on the control pipe for its version.
 	NodeVersion() (string, error)
 	RemoveAll(dir string) error
+	// SASPolicy reads the SoftwareSASGeneration policy (whether Windows
+	// accepts SendSAS from a service); exists is false when it is not set.
+	SASPolicy() (v uint32, exists bool, err error)
+	SetSASPolicy(v uint32) error
+	DeleteSASPolicy() error
 }
 
 // Result is what Install did, for the CLI to print.
@@ -155,6 +160,18 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 	} else if !slices.ContainsFunc(cfg.AllowedSIDs, func(s string) bool { return strings.EqualFold(s, sid) }) {
 		cfg.AllowedSIDs = append(slices.Clone(cfg.AllowedSIDs), sid)
 	}
+	// The SAS policy's previous value is recorded in config.json before the
+	// policy changes, so a crash in between can always be undone. It is
+	// recorded once: a reinstall must not take our own value for the
+	// previous one.
+	sasWant, sasToSet, sasWarn := planSASPolicy(e)
+	if sasWarn != "" {
+		res.Warnings = append(res.Warnings, sasWarn)
+	}
+	if sasToSet && cfg.SASPolicyPrev == nil {
+		prev := sasWant.prev
+		cfg.SASPolicyPrev = &prev
+	}
 	if err := cfg.Save(); err != nil {
 		return fail(fmt.Errorf("save the configuration: %w", err))
 	}
@@ -163,6 +180,14 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 		return fail(fmt.Errorf("could not lock down the data folder: %w", err))
 	}
 	res.step("locked the data folder %s to SYSTEM and Administrators", dir)
+
+	if sasToSet {
+		if err := e.SetSASPolicy(sasWant.v); err != nil {
+			res.Warnings = append(res.Warnings, "could not allow Ctrl+Alt+Del from the service ("+err.Error()+"); rc key <pc> ctrl+alt+del will not work")
+		} else {
+			res.step("Windows lets the service send Ctrl+Alt+Del (SoftwareSASGeneration = %d)", sasWant.v)
+		}
+	}
 
 	if cfg.Port != 0 {
 		e.EnsureFirewall(cfg.Port, cfg.DiscoveryPort)
@@ -207,6 +232,32 @@ func Install(m Manager, e Env, cfg config.Config, self string) (Result, error) {
 	return res, nil
 }
 
+// sasPlan is a planned policy change: the value to set and the value to
+// restore (-1: delete).
+type sasPlan struct {
+	v    uint32
+	prev int
+}
+
+// planSASPolicy decides how install must change the SoftwareSASGeneration
+// policy so that a service may call SendSAS: missing or 0 becomes 1, 2
+// becomes 3, 1 and 3 stay. A policy that cannot be read is a warning.
+func planSASPolicy(e Env) (c sasPlan, change bool, warn string) {
+	v, exists, err := e.SASPolicy()
+	if err != nil {
+		return c, false, "could not read the Ctrl+Alt+Del policy (" + err.Error() + "); rc key <pc> ctrl+alt+del may not work"
+	}
+	switch {
+	case !exists:
+		return sasPlan{1, -1}, true, ""
+	case v == 0:
+		return sasPlan{1, 0}, true, ""
+	case v == 2:
+		return sasPlan{3, 2}, true, ""
+	}
+	return c, false, ""
+}
+
 // refuseLink fails if path is a symlink, a junction or another reparse
 // point. A missing path is fine.
 func refuseLink(path string) error {
@@ -245,45 +296,81 @@ func sameFile(a, b string) bool {
 }
 
 // Uninstall stops and removes the service, takes the install dir off the
-// system PATH and deletes RigControl's firewall rules. The data folder
-// (keys, group membership) is kept unless purge.
-func Uninstall(m Manager, e Env, dataDir string, purge bool) error {
+// system PATH, deletes RigControl's firewall rules and puts the Ctrl+Alt+Del
+// policy back as install found it. The data folder (keys, group membership)
+// is kept unless purge. A policy that cannot be restored is a warning in the
+// result, not a failure.
+func Uninstall(m Manager, e Env, dataDir string, purge bool) (Result, error) {
+	res := Result{DataDir: dataDir, Steps: []string{}, Warnings: []string{}}
 	if !e.IsElevated() {
-		return ErrNeedAdmin
+		return res, ErrNeedAdmin
 	}
 	if purge {
 		// Checked before anything changes.
 		if dataDir == "" {
-			return errors.New("no data folder to delete")
+			return res, errors.New("no data folder to delete")
 		}
 		if err := refuseLink(dataDir); err != nil {
-			return err
+			return res, err
 		}
 		if !looksLikeDataDir(dataDir) {
-			return fmt.Errorf("%s does not look like a RigControl data folder (no config.json or identity.key); not deleting it", dataDir)
+			return res, fmt.Errorf("%s does not look like a RigControl data folder (no config.json or identity.key); not deleting it", dataDir)
 		}
 	}
 	name := serviceName
 	if m.Exists(name) {
 		if err := m.Stop(name, stopTimeout); err != nil {
-			return fmt.Errorf("stop the %s service: %w", name, err)
+			return res, fmt.Errorf("stop the %s service: %w", name, err)
 		}
 		if err := m.Delete(name); err != nil {
-			return fmt.Errorf("delete the %s service: %w", name, err)
+			return res, fmt.Errorf("delete the %s service: %w", name, err)
 		}
 	}
 	if err := e.RemoveFromSystemPath(installDir); err != nil {
-		return fmt.Errorf("remove %s from the system PATH: %w", installDir, err)
+		return res, fmt.Errorf("remove %s from the system PATH: %w", installDir, err)
 	}
 	if err := e.RemoveFirewall(); err != nil {
-		return err
+		return res, err
 	}
+	restoreSASPolicy(e, dataDir, purge, &res)
 	if purge {
 		if err := e.RemoveAll(dataDir); err != nil {
-			return fmt.Errorf("delete the data folder %s: %w", dataDir, err)
+			return res, fmt.Errorf("delete the data folder %s: %w", dataDir, err)
 		}
 	}
-	return nil
+	return res, nil
+}
+
+// restoreSASPolicy puts the SoftwareSASGeneration policy back as install
+// found it, then clears the record (unless the data folder is about to be
+// deleted). Failures are warnings; the record stays so a later uninstall can
+// retry.
+func restoreSASPolicy(e Env, dataDir string, purge bool, res *Result) {
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		res.Warnings = append(res.Warnings, "could not read config.json to restore the Ctrl+Alt+Del policy: "+err.Error())
+		return
+	}
+	if cfg.SASPolicyPrev == nil {
+		return
+	}
+	if prev := *cfg.SASPolicyPrev; prev < 0 {
+		err = e.DeleteSASPolicy()
+	} else {
+		err = e.SetSASPolicy(uint32(prev))
+	}
+	if err != nil {
+		res.Warnings = append(res.Warnings, "could not restore the Windows Ctrl+Alt+Del policy (SoftwareSASGeneration): "+err.Error())
+		return
+	}
+	if !purge {
+		cfg.SASPolicyPrev = nil
+		if err := cfg.Save(); err != nil {
+			res.Warnings = append(res.Warnings, "restored the Ctrl+Alt+Del policy but could not update config.json: "+err.Error())
+			return
+		}
+	}
+	res.step("restored the Windows Ctrl+Alt+Del policy")
 }
 
 // ServiceStatus is what `rc service status` reports.
@@ -294,6 +381,8 @@ type ServiceStatus struct {
 	PipeOK     bool   `json:"pipe_ok"`
 	FirewallOK bool   `json:"firewall_ok"`
 	PathOK     bool   `json:"path_ok"`
+	// SASOK: Windows accepts Ctrl+Alt+Del from the service.
+	SASOK bool `json:"sas_ok"`
 }
 
 // Status reports the service and what install set up. It needs no admin
@@ -313,5 +402,8 @@ func Status(m Manager, e Env) ServiceStatus {
 	}
 	s.FirewallOK = e.FirewallOK()
 	s.PathOK = e.PathHas(installDir)
+	if v, exists, err := e.SASPolicy(); err == nil && exists && (v == 1 || v == 3) {
+		s.SASOK = true
+	}
 	return s
 }

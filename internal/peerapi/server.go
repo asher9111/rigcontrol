@@ -70,6 +70,9 @@ type Server struct {
 	// Live answers the live screen, input and clipboard routes; nil makes them
 	// answer 503.
 	Live desktop.Live
+	// SAS sends Ctrl+Alt+Del (service mode only); nil makes POST /v1/sas
+	// answer 503 not_service.
+	SAS func() error
 	// Launcher starts programs as the logged-in user (service mode); nil
 	// starts them detached as the node's own account.
 	Launcher session.Launcher
