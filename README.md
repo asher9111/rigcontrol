@@ -519,3 +519,7 @@ keeps the full code.
 
 Plan 4: a terminal window in the viewer. See `docs/superpowers/plans/` for
 deferred items from each plan.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
