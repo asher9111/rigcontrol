@@ -220,7 +220,8 @@ if it sits next to `rc.exe`, and adds a Start-menu shortcut called
 Only the account that ran `rc service install` can use the viewer, and so can
 elevated (administrator) consoles of other admin accounts. This is the same rule as for `rc`.
 It needs the WebView2 runtime, which ships with Windows 10 and 11. If it is
-missing, the viewer tells you so.
+missing, the viewer shows a message: "RigControl Viewer needs the Microsoft
+Edge WebView2 Runtime — get it from microsoft.com/edge/webview2".
 
 ### Main window
 
@@ -230,8 +231,8 @@ missing, the viewer tells you so.
 - Buttons: **Full control**, **View only**, **Files**, **Info** and **Power**
   (Reboot, Shut down, Log off; each asks you to confirm and runs after 10
   seconds, like `rc power`).
-- The Light / Dark switch at the top right picks the theme. The first start
-  follows Windows. Your choice is remembered.
+- The System / Light / Dark control at the top right picks the theme. System
+  follows Windows, and is the first-start choice. Your choice is remembered.
 - The picture and the lists stop refreshing while the window is minimised.
 
 ### Live session window
@@ -284,7 +285,8 @@ a path box, drive buttons and a file table.
   They are normal RigControl jobs: checked with SHA-256, resumed after a
   network drop. `rc jobs` shows them too.
 - **New folder**, **Rename** (F2) and **Delete** (Delete key). Delete asks first.
-  It refuses folders; use `rc rm -r` for those.
+  For a folder it also says how many files go with it ("Everything inside
+  is deleted too: N files.").
 
 ### Ctrl+Alt+Del from the command line
 
@@ -306,7 +308,8 @@ Uninstall also removes the viewer's Start-menu shortcut.
 ### Viewer limits
 
 - No terminal window yet. That is Plan 4.
-- No H.264. The picture is sent as small PNG tiles, and only the parts that
+- No H.264. The picture is sent as small JPEG or PNG tiles (Fast and Balanced use JPEG,
+  Sharp uses PNG), and only the parts that
   changed. A busy screen on slow Wi-Fi will be choppy.
 - One monitor at a time in a live session.
 - `rc update` replaces `rc.exe` only. It does not carry the viewer. To update

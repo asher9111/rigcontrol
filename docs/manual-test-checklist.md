@@ -132,7 +132,7 @@ PC. "The rig" is astrorig. Task Manager is on the rig unless said otherwise.
 
 40. [ ] Start menu, "RigControl Viewer". Expect: the main window opens in the
     Windows theme (light or dark as Windows is set).
-41. [ ] Click Light, then Dark, close the viewer and open it again. Expect: the
+41. [ ] Click Light, then Dark, then System (System follows the Windows theme), close the viewer and open it again. Expect: the
     last choice is still set.
 42. [ ] Select AstroRig in the list. Expect: its picture appears and refreshes
     by itself; disks show free space. Minimise the viewer and watch the
