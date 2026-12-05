@@ -74,6 +74,13 @@ manual steps.
    The main PC learns the joining PC's address during the join (after checking
    its key there), so it can reach it even where discovery broadcasts are
    blocked, e.g. between Wi-Fi and Ethernet.
+
+   Without codes to type (both PCs on the same network): on the new PC run
+   `rc group join <main PC's name>`; it prints a six-digit code. On the main
+   PC, `rc group requests` lists who is asking with the same code; check it,
+   then run `rc group allow <name>` (or `rc group deny <name>`). The main PC
+   needs no `rc group create` first: it creates the group when it first allows
+   a PC in.
 6. Check that everything is online (run on any PC):
 
        rc machines

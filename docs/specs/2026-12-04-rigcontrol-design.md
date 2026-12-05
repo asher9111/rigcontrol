@@ -317,8 +317,10 @@ accepting the first offer for 15 min — fully remote but anyone on the Wi-Fi co
 - A new non-member peer route `POST /v1/pair/request` (LAN-only, rate-limited: one pending request per joiner key,
   at most 5 pending on a host) opens the request over TLS with both PCs' self-signed identity certs. The 6-digit
   code is derived from the TLS exporter of that connection (channel binding of both certs and the handshake), so a
-  machine in the middle would make the two screens show different codes. The joiner long-polls
-  `GET /v1/pair/request/{id}` for the outcome.
+  machine in the middle would make the two screens show different codes. The outcome comes on the same TLS
+  connection: the response to the request is one long-lived stream (newline-delimited JSON) that first carries
+  the id, code and expiry, then the outcome with the membership (builder's change: a separate poll would run on
+  another connection than the one the code binds).
 - On Allow the host creates its group if it has none, then issues membership exactly like today's pair/join
   (same certificates, revocation list, gossip); Deny/expiry deletes the request. Every request, Allow and Deny is
   audited.
