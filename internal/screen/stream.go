@@ -47,9 +47,9 @@ type Options struct {
 // Validate checks the option values.
 func (o Options) Validate() error {
 	switch o.FPS {
-	case 5, 10, 20:
+	case 5, 10, 20, 30:
 	default:
-		return fmt.Errorf("fps must be 5, 10 or 20, got %d", o.FPS)
+		return fmt.Errorf("fps must be 5, 10, 20 or 30, got %d", o.FPS)
 	}
 	if o.Monitor < 0 {
 		return fmt.Errorf("monitor must be >= 0, got %d", o.Monitor)

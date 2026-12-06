@@ -77,6 +77,39 @@ export function fmtDuration(sec) {
   return m + 'm';
 }
 
+// timeLeft says how long a transfer still needs, rounded up, in plain words.
+export function timeLeft(sec) {
+  const min = Math.ceil(sec / 60);
+  if (sec < 60) return 'under a minute left';
+  if (min <= 60) return 'about ' + min + ' min left';
+  return 'about ' + Math.floor(min / 60) + ' h ' + (min % 60) + ' min left';
+}
+
+// transferView is what the Transfers box shows for a running or queued pull job j. shown is the
+// byte count this window last showed for it: the bar never steps back (a retried part is counted
+// again by the node) and never passes the total. pct is null while the size is not known.
+export function transferView(j, shown) {
+  const p = j.spec.pull;
+  const title = (p.source_machine ? p.source_machine + ':' : '') + p.source_path + (p.glob ? ' (' + p.glob + ')' : '') +
+    ' → ' + j.machine + ':' + p.dest_path;
+  const prev = Number(shown) || 0;
+  if (j.state === 'queued') return { title, detail: 'Waiting to start', pct: null, done: prev };
+  const g = j.progress || {};
+  const total = Number(g.bytes_total);
+  if (!(total > 0)) return { title, detail: 'Starting…', pct: null, done: prev };
+  const done = Math.min(total, Math.max(Number(g.bytes_done) || 0, prev));
+  const pct = Math.floor((done / total) * 100);
+  const parts = [];
+  if (Number(g.files_total) > 0) parts.push((Number(g.files_done) || 0) + ' of ' + g.files_total + ' files');
+  parts.push(fmtBytes(done) + ' of ' + fmtBytes(total), pct + '%');
+  const rate = Number(g.rate_bps);
+  if (rate > 0) {
+    parts.push(fmtBytes(rate) + '/s');
+    if (done < total) parts.push(timeLeft((total - done) / rate));
+  }
+  return { title, detail: parts.join(' · '), pct, done };
+}
+
 export const THEME_CHOICES = ['system', 'light', 'dark'];
 
 // applyTheme resolves the effective theme (System follows Windows) and sets it on <html>.

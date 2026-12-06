@@ -12,14 +12,15 @@ import (
 // timeLayout is how tables show times (local time).
 const timeLayout = "2006-01-02 15:04"
 
-// humanSize formats a byte count for tables. Sizes use SI units (base 1000):
-// 312 GB, 1.8 TB, 4.2 MB. JSON output always carries raw bytes.
+// humanSize formats a byte count for tables, in powers of 1024 with Windows
+// Explorer's labels (312 GB, 1.8 TB, 4.2 MB), as the viewer shows them: the
+// same file reads the same size everywhere. JSON output carries raw bytes.
 func humanSize(n uint64) string {
-	const unit = 1000
+	const unit = 1024
 	if n < unit {
 		return strconv.FormatUint(n, 10) + " B"
 	}
-	units := []string{"kB", "MB", "GB", "TB", "PB", "EB"}
+	units := []string{"KB", "MB", "GB", "TB", "PB", "EB"}
 	v, i := float64(n)/unit, 0
 	for v >= unit-0.05 && i < len(units)-1 {
 		v /= unit

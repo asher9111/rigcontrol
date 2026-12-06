@@ -81,6 +81,9 @@ type Progress struct {
 	BytesTotal int64 `json:"bytes_total"`
 	FilesDone  int64 `json:"files_done"`
 	FilesTotal int64 `json:"files_total"`
+	// RateBps is the copy speed over the last second or so (bytes/s; 0 while
+	// stalled, absent from nodes before 0.3.5).
+	RateBps int64 `json:"rate_bps,omitempty"`
 }
 
 type Job struct {

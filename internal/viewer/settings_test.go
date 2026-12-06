@@ -65,3 +65,20 @@ func TestSettings_SaveMergesOtherWindows(t *testing.T) {
 		t.Fatalf("temp files left: %v", m)
 	}
 }
+
+func TestSettings_FPSChoices(t *testing.T) {
+	s, err := LoadSettings(filepath.Join(t.TempDir(), "viewer.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fps := range []int{5, 10, 20, 30} {
+		s.Apply("", "", fps)
+		if got := s.Snapshot().FPS; got != fps {
+			t.Errorf("Apply(fps %d): FPS = %d", fps, got)
+		}
+	}
+	s.Apply("", "", 60) // not offered: ignored
+	if got := s.Snapshot().FPS; got != 30 {
+		t.Errorf("Apply(fps 60): FPS = %d, want 30 kept", got)
+	}
+}

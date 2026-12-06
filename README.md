@@ -309,7 +309,7 @@ Full control and View only both open a session window.
   into the window, and the PC's clipboard comes to you when you click out.
   Text only. Turn it off with the same button.
 - The monitor box picks which monitor you see. One at a time.
-- **Quality** is Fast, Balanced or Sharp. **FPS** is 5, 10 or 20. The default
+- **Quality** is Fast, Balanced or Sharp. **FPS** is 5, 10, 20 or 30. The default
   is Balanced at 10. Lower them on slow Wi-Fi.
 - **Fit** scales the screen to the window. **1:1** shows real pixels; scroll
   to move around. **Full screen** fills the viewer window.

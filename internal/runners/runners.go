@@ -57,6 +57,7 @@ func (r *PullRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (in
 	if closeSrc != nil {
 		defer closeSrc()
 	}
+	var prog jobs.Progress // touched only by Events, which the puller serialises
 	p := &transfer.Puller{
 		Src:      src,
 		LimitBps: spec.LimitBps,
@@ -64,8 +65,8 @@ func (r *PullRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (in
 		Checksum: spec.Checksum,
 		Events: func(e transfer.Event) {
 			out.Event(e)
-			out.SetProgress(jobs.Progress{BytesDone: e.BytesDone, BytesTotal: e.BytesTotal,
-				FilesDone: int64(e.FilesDone), FilesTotal: int64(e.FilesTotal)})
+			prog = progressOf(prog, e)
+			out.SetProgress(prog)
 		},
 
 		RetryWindow: r.RetryWindow,
@@ -79,6 +80,17 @@ func (r *PullRunner) Run(ctx context.Context, j *jobs.Job, out *jobs.Output) (in
 		Glob: spec.Glob, Newer: newer, Recursive: spec.Recursive,
 	})
 	return pullCode(err), sum, err
+}
+
+// progressOf is a pull job's progress after event e. Only "progress" events
+// measure the speed; the others keep the last one.
+func progressOf(prev jobs.Progress, e transfer.Event) jobs.Progress {
+	p := jobs.Progress{BytesDone: e.BytesDone, BytesTotal: e.BytesTotal,
+		FilesDone: int64(e.FilesDone), FilesTotal: int64(e.FilesTotal), RateBps: prev.RateBps}
+	if e.Kind == "progress" {
+		p.RateBps = e.RateBps
+	}
+	return p
 }
 
 func dialCode(err error) int {

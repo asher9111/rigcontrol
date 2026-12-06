@@ -1,4 +1,4 @@
-import { api, apiJSON, el, fmtBytes, fmtDuration, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
+import { api, apiJSON, el, fmtBytes, fmtDuration, transferView, applyTheme, getThemeSetting, setThemeSetting, THEME_CHOICES } from './common.js';
 import { formatCode, splitLines, joinResult, reconcileQueue, decideError, requestView, joinedAlready, nearbyDetail, nearbyView, pausedNote, newRequestIDs, endMessage, confirmQuestion, searchHelp } from './pairing.js';
 
 const POLL_MS = 5000;
@@ -219,27 +219,30 @@ function paintDisks(ds) {
   }
 }
 
-// Running pulls; the node reports a job's byte totals only when it knows them.
+// Running and queued pulls (transferView decides the text). jobShown keeps the bytes each job last
+// showed, so its bar never steps back.
+const jobShown = new Map();
 function paintJobs(js) {
   if (!ui) return;
   ui.jobs.replaceChildren();
   const running = js.filter((j) => (j.state === 'running' || j.state === 'queued') && j.spec && j.spec.kind === 'pull' && j.spec.pull);
   if (!running.length) ui.jobs.append(el('span', { class: 'muted' }, 'No transfers running.'));
+  const live = new Set();
   for (const j of running) {
-    const p = j.spec.pull;
-    const sm = p.source_machine ? p.source_machine + ':' : '';
-    const prog = j.progress || j.summary || {};
-    const done = Number(prog.bytes_done ?? prog.bytes), total = Number(prog.bytes_total);
-    const known = Number.isFinite(done) && Number.isFinite(total) && total > 0;
-    const pct = known ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const key = j.machine + '/' + j.id;
+    live.add(key);
+    const v = transferView(j, jobShown.get(key));
+    jobShown.set(key, v.done);
+    const known = v.pct !== null;
     ui.jobs.append(el('div', { class: 'job' },
-      sm + p.source_path + ' \u2192 ' + j.machine + ':' + p.dest_path,
-      el('div', { class: 'note' }, (j.state === 'queued' ? 'queued' : known ? fmtBytes(done) + ' / ' + fmtBytes(total) + ' \u00b7 ' + pct + '%' : 'running')),
+      v.title,
+      el('div', { class: 'note' }, v.detail),
       el('div', known
-        ? { class: 'bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) }
+        ? { class: 'bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(v.pct), 'aria-valuetext': v.detail }
         : { class: 'bar', role: 'progressbar', 'aria-label': 'transfer in progress' },
-        el('i', known ? { class: 'ok', style: 'width:' + pct + '%' } : { class: 'ok indet' }))));
+        el('i', known ? { class: 'ok', style: 'width:' + v.pct + '%' } : { class: 'ok indet' }))));
   }
+  for (const k of [...jobShown.keys()]) if (!live.has(k)) jobShown.delete(k);
 }
 
 async function paintThumb(name, gen, signal) {

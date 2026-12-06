@@ -272,7 +272,7 @@ and never queue stale frames on a slow (Wi-Fi) link.
   there and returns to DXGI when the normal desktop is back. **One monitor at a time** in the live view
   (a monitor selector); the CLI keeps whole-desktop screenshots.
 - **Encoding:** changed regions as JPEG or PNG tiles (no H.264 for now). Presets: **Fast** (JPEG 60),
-  **Balanced** (JPEG 80, default), **Sharp** (PNG). Frame rate cap 5 / **10** (default) / 20 fps.
+  **Balanced** (JPEG 80, default), **Sharp** (PNG). Frame rate cap 5 / **10** (default) / 20 / 30 fps (30 since 0.3.5; an older node refuses it).
   Latest-wins: while the link is busy, changes are merged and only the newest picture is sent.
   Nothing is sent while the screen is still (a keepalive every 2 s).
 - **Thumbnails:** main window refreshes a small JPEG (max 320 px wide) of the selected PC every 5 s,

@@ -166,6 +166,8 @@ Rulings made during the Plan 3 build, then reviewer findings judged minor.
 
 ## Owner's requests for 2026-12-06
 
+Both done in 0.3.5 (progress: the node's counts were right; the viewer now shows files, speed and time left, the job's glob, never steps back, and sizes match the CLI, which now counts in 1024s; 30 fps added, not yet measured on the N100 rig).
+
 1. **Transfer progress bar shows "random things", not real progress** (viewer
    main window, Transfers box; seen on `rc push ... --glob masterFlat*`, 25
    files of ~311 MB, 4 in parallel: the line read "3.2 GB / 7.8 GB · 41%"

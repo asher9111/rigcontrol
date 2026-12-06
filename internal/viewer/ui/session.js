@@ -563,7 +563,7 @@ async function init() {
   try {
     const s = await apiJSON('GET', '/api/settings');
     if (['fast', 'balanced', 'sharp'].includes(s.quality)) st.quality = s.quality;
-    if ([5, 10, 20].includes(s.fps)) st.fps = s.fps;
+    if ([5, 10, 20, 30].includes(s.fps)) st.fps = s.fps;
   } catch (e) { /* defaults */ }
   $('selQuality').value = st.quality;
   $('selFPS').value = String(st.fps);

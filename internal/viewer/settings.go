@@ -20,7 +20,7 @@ type Rect struct {
 type SettingsData struct {
 	Theme   string          `json:"theme"`   // system | light | dark
 	Quality string          `json:"quality"` // fast | balanced | sharp
-	FPS     int             `json:"fps"`     // 5 | 10 | 20
+	FPS     int             `json:"fps"`     // 5 | 10 | 20 | 30
 	Windows map[string]Rect `json:"windows"`
 }
 
@@ -95,7 +95,7 @@ func applyValid(d *SettingsData, theme, quality string, fps int) (th, q, f bool)
 		d.Quality, q = quality, true
 	}
 	switch fps {
-	case 5, 10, 20:
+	case 5, 10, 20, 30:
 		d.FPS, f = fps, true
 	}
 	return
