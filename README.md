@@ -374,9 +374,6 @@ Uninstall also removes the viewer's Start-menu shortcut.
   Sharp uses PNG), and only the parts that
   changed. A busy screen on slow Wi-Fi will be choppy.
 - One monitor at a time in a live session.
-- `rc update` replaces `rc.exe` only. It does not carry the viewer. To update
-  the viewer on a PC, run the newer RigControl Setup there (close the viewer
-  first).
 - Full screen fills the viewer window only, not yet the whole display
   (it does not cover the taskbar).
 - The window size is not remembered when you close it.
@@ -394,9 +391,8 @@ an `rc update`, cannot downgrade by accident); add `--force` to install it
 anyway. Builds with the version `dev` are never refused. After `rc update`
 the version in Installed apps follows when the service restarts.
 
-From the command line, without visiting the PCs: build the new `rc.exe`, then
-on the PC where you built it (this does not update `rc-viewer.exe`, see
-"Viewer limits"):
+From the command line, without visiting the PCs: build, then on the PC where
+you built it (it sends this `rc.exe` and the `rc-viewer.exe` next to it):
 
     rc update astrorig        one machine
     rc update --all           every online machine in the group, this PC last
@@ -405,7 +401,10 @@ The machine checks the file, swaps it in and restarts. If the new version does
 not answer within 60 seconds it puts the old one back by itself. Each machine
 ends with one of:
 
-- `updated`: the new version is running.
+- `updated`: the new version is running. When a viewer was sent too, the
+  line adds `viewer updated`, `viewer up to date` or `viewer failed: ...`.
+  A viewer window open on that PC keeps the old viewer until it is closed and
+  opened again (`viewer updated (open viewer windows use it once reopened)`).
 - `up to date`: it already runs this exact build; nothing was done.
 - `failed: ... rolled back`: the new version did not come up; the old one is
   running again. See `update.log` in the data folder of that machine.

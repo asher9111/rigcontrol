@@ -39,6 +39,19 @@ type Updater interface {
 	Updating() bool
 }
 
+// ViewerUpdater is an Updater that also replaces the viewer
+// (update.Stager); without it POST /v1/update/viewer answers 503.
+type ViewerUpdater interface {
+	// UpdateViewer reads size bytes of body (an rc-viewer.exe), verifies them
+	// against sha256hex and puts them in place of the installed viewer.
+	// Errors as Stage's.
+	UpdateViewer(ctx context.Context, body io.Reader, size int64, sha256hex string) (update.ViewerResult, error)
+}
+
+// ErrViewerUnsupported: the peer runs a RigControl from before 0.3.6, which
+// cannot take a viewer update.
+var ErrViewerUnsupported = errors.New("this RigControl is too old to take a viewer update")
+
 // VersionInfo identifies the build a node runs.
 type VersionInfo struct {
 	Version   string `json:"version"`
@@ -54,6 +67,7 @@ var validVersion = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 
 func (s *Server) registerUpdate() {
 	s.Mux.Handle("POST /v1/update", s.Member(s.handleUpdate))
+	s.Mux.Handle("POST /v1/update/viewer", s.Member(s.handleUpdateViewer))
 	s.Mux.Handle("GET /v1/version", s.Member(s.handleVersion))
 }
 
@@ -110,6 +124,47 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusOK, map[string]bool{"up_to_date": true})
 	case err == nil:
 		WriteJSON(w, http.StatusAccepted, map[string]bool{"staged": true})
+	default:
+		writeUpdateErr(w, err)
+	}
+}
+
+// handleUpdateViewer receives a new rc-viewer.exe and puts it in place at
+// once (nothing restarts): 200 with update.ViewerResult.
+func (s *Server) handleUpdateViewer(w http.ResponseWriter, r *http.Request) {
+	vu, ok := s.Update.(ViewerUpdater)
+	if s.Update == nil || !ok {
+		WriteError(w, http.StatusServiceUnavailable, CodeUnavailable, notAvailable)
+		return
+	}
+	sha := strings.ToLower(r.Header.Get(HeaderSHA256))
+	if b, err := hex.DecodeString(sha); err != nil || len(b) != 32 {
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, HeaderSHA256+" must be a hex SHA-256")
+		return
+	}
+	noteAudit(r, "sha256", sha)
+	noteAudit(r, "size", r.ContentLength)
+	switch {
+	case r.ContentLength < 0:
+		WriteError(w, http.StatusLengthRequired, CodeBadRequest, "Content-Length is required")
+		return
+	case r.ContentLength > update.MaxSize:
+		WriteError(w, http.StatusRequestEntityTooLarge, CodeTooLarge, update.ErrTooLarge.Error())
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, update.MaxSize)
+	res, err := vu.UpdateViewer(r.Context(), body, r.ContentLength, sha)
+	_, _ = io.Copy(io.Discard, body) // as handleUpdate
+	if err != nil {
+		writeUpdateErr(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, res)
+}
+
+// writeUpdateErr answers a failed update of rc.exe or the viewer.
+func writeUpdateErr(w http.ResponseWriter, err error) {
+	switch {
 	case errors.Is(err, update.ErrNotService):
 		WriteError(w, http.StatusConflict, CodeNotService, err.Error())
 	case errors.Is(err, update.ErrInProgress):
@@ -162,6 +217,39 @@ func (c *Client) Update(ctx context.Context, body io.Reader, size int64, sha, ve
 		return false, err
 	}
 	return res.UpToDate, nil
+}
+
+// UpdateViewer pushes size bytes of body (an rc-viewer.exe with hex SHA-256
+// sha) to the peer, which puts it in place of its viewer. Errors as Update's,
+// and ErrViewerUnsupported from a peer before 0.3.6.
+func (c *Client) UpdateViewer(ctx context.Context, body io.Reader, size int64, sha string) (update.ViewerResult, error) {
+	var res update.ViewerResult
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+"/v1/update/viewer", body)
+	if err != nil {
+		return res, err
+	}
+	req.ContentLength = size
+	if size == 0 {
+		req.Body = http.NoBody
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set(HeaderSHA256, sha)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return res, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		err := decodeError(resp)
+		var pe *Error
+		if errors.As(err, &pe) && pe.Status == http.StatusNotFound && pe.Code == CodeInternal {
+			// The route itself is missing (a plain 404, not a JSON error).
+			return res, &remoteError{pe, ErrViewerUnsupported}
+		}
+		return res, mapUpdate(err)
+	}
+	err = json.NewDecoder(resp.Body).Decode(&res)
+	return res, err
 }
 
 // mapUpdate makes an update error match the update package's sentinels.

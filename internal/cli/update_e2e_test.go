@@ -402,3 +402,103 @@ func TestServiceSwap_EarlyFailureDiscardsStaged(t *testing.T) {
 		t.Errorf("update.log:\n%s", b)
 	}
 }
+
+// viewerFake is a node's updater that also takes viewer updates: mode "ok"
+// installs it, "in_use" installs it while a viewer window is open,
+// "not_service" refuses.
+type viewerFake struct {
+	*fakeUpdater
+	vmu   sync.Mutex
+	vmode string
+	vsha  string   // the installed viewer
+	order []string // "exe" / "viewer", in the order they arrived
+}
+
+func (v *viewerFake) Stage(ctx context.Context, body io.Reader, size int64, sha, version string) (bool, error) {
+	v.vmu.Lock()
+	v.order = append(v.order, "exe")
+	v.vmu.Unlock()
+	return v.fakeUpdater.Stage(ctx, body, size, sha, version)
+}
+
+func (v *viewerFake) UpdateViewer(_ context.Context, body io.Reader, size int64, sha string) (update.ViewerResult, error) {
+	v.vmu.Lock()
+	defer v.vmu.Unlock()
+	v.order = append(v.order, "viewer")
+	if v.vmode == "not_service" {
+		return update.ViewerResult{}, update.ErrNotService
+	}
+	if sha == v.vsha {
+		return update.ViewerResult{UpToDate: true}, nil
+	}
+	b, err := io.ReadAll(body)
+	if err != nil || int64(len(b)) != size || hexSum(b) != sha {
+		return update.ViewerResult{}, update.ErrShaMismatch
+	}
+	v.vsha = sha
+	return update.ViewerResult{InUse: v.vmode == "in_use"}, nil
+}
+
+func (v *viewerFake) arrivals() []string {
+	v.vmu.Lock()
+	defer v.vmu.Unlock()
+	return slices.Clone(v.order)
+}
+
+// `rc update` also sends the rc-viewer.exe that sits next to this rc.exe,
+// after rc.exe (so the machine already runs code that takes it).
+func TestCLI_UpdateSendsTheViewer(t *testing.T) {
+	newExe(t)
+	// The viewer the CLI sends sits next to the (faked) rc.exe.
+	viewer := bytes.Repeat([]byte("new viewer "), 100_000)
+	vsha := hexSum(viewer)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cli.SelfExePath()), "rc-viewer.exe"), viewer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log := &stageLog{}
+	bravo := &viewerFake{fakeUpdater: &fakeUpdater{name: "bravo", mode: "ok", log: log, sha: "old"}, vmode: "in_use"}
+	charlie := &viewerFake{fakeUpdater: &fakeUpdater{name: "charlie", mode: "ok", log: log, sha: "old"}, vmode: "not_service"}
+	fakes := map[string]*viewerFake{"bravo": bravo, "charlie": charlie}
+	nodes := testenv.GroupWith(t, func(name string) []service.Option {
+		f, ok := fakes[name]
+		if !ok {
+			return nil
+		}
+		return []service.Option{service.WithUpdater(f), service.WithExeSHA(f.exeSHA)}
+	}, "alpha", "bravo", "charlie")
+	alpha := nodes[0]
+
+	out, errOut, code := alpha.RC("update", "bravo")
+	if code != 0 || strings.TrimSpace(out) != "bravo: updated, viewer updated (open viewer windows use it once reopened)" {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+	}
+	if got := bravo.arrivals(); !slices.Equal(got, []string{"exe", "viewer"}) || bravo.vsha != vsha {
+		t.Fatalf("arrivals %v, viewer %s", got, bravo.vsha)
+	}
+	if !strings.Contains(errOut, "bravo: sending rc-viewer.exe (") {
+		t.Errorf("no viewer progress line:\n%s", errOut)
+	}
+
+	out, _, code = alpha.RC("update", "bravo")
+	if code != 0 || strings.TrimSpace(out) != "bravo: up to date, viewer up to date" {
+		t.Errorf("again: exit %d %q", code, out)
+	}
+
+	// rc.exe goes in, the viewer is refused: a partial failure.
+	out, _, code = alpha.RC("update", "charlie")
+	if code != cli.ExitPartial || !strings.HasPrefix(strings.TrimSpace(out), "charlie: updated, viewer failed: ") {
+		t.Errorf("charlie: exit %d %q", code, out)
+	}
+
+	out, _, _ = alpha.RC("--json", "update", "bravo")
+	var res []struct {
+		Machine     string `json:"machine"`
+		Result      string `json:"result"`
+		Viewer      string `json:"viewer"`
+		ViewerInUse bool   `json:"viewer_in_use"`
+		ViewerError string `json:"viewer_error"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || len(res) != 1 || res[0].Result != "up_to_date" || res[0].Viewer != "up_to_date" {
+		t.Errorf("--json: %v %+v\n%s", err, res, out)
+	}
+}

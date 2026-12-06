@@ -96,6 +96,12 @@ func FakeSelfExe(path string) func() {
 	return func() { selfExe = old }
 }
 
+// SelfExePath is the rc.exe `rc update` sends (as FakeSelfExe set it).
+func SelfExePath() string {
+	p, _ := selfExe()
+	return p
+}
+
 // SetUpdateTiming overrides how often and how long `rc update` polls a
 // machine for its new version. It returns a restore func.
 func SetUpdateTiming(poll, wait time.Duration) func() {

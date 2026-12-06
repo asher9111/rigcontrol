@@ -77,7 +77,8 @@ type Options struct {
 
 // Stager receives uploads for one node. It is the peer API's Updater.
 type Stager struct {
-	o Options
+	o  Options
+	fs FS // file operations of the viewer swap (tests fake a running viewer)
 
 	mu   sync.Mutex
 	busy bool // an upload is streaming
@@ -102,7 +103,7 @@ func New(o Options) *Stager {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Stager{o: o}
+	return &Stager{o: o, fs: OSFS{}}
 }
 
 // Stage reads size bytes of body into rc.new.exe in the install dir, checks
@@ -147,7 +148,7 @@ func (s *Stager) Stage(ctx context.Context, body io.Reader, size int64, sha256he
 	s.emptyTrash()
 
 	staged := filepath.Join(s.o.Dir, NewExe)
-	if err := s.receive(ctx, body, size, sha, staged); err != nil {
+	if err := s.receive(ctx, body, size, sha, filepath.Join(s.o.Dir, partExe), staged); err != nil {
 		return false, err
 	}
 	args := []string{"service", "swap", "--service", s.o.Service, "--dir", s.o.Dir,
@@ -185,10 +186,9 @@ func (s *Stager) inProgress() bool {
 	return false
 }
 
-// receive writes exactly size bytes of body to a temp file, verifies their
-// hash and renames the file to dst; nothing is left behind on failure.
-func (s *Stager) receive(ctx context.Context, body io.Reader, size int64, sha, dst string) (err error) {
-	part := filepath.Join(s.o.Dir, partExe)
+// receive writes exactly size bytes of body to the temp file part, verifies
+// their hash and renames part to dst; nothing is left behind on failure.
+func (s *Stager) receive(ctx context.Context, body io.Reader, size int64, sha, part, dst string) (err error) {
 	f, err := os.Create(part)
 	if err != nil {
 		return err

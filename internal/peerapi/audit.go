@@ -27,7 +27,7 @@ var secretKeys = map[string]bool{
 }
 
 // noBodyRoutes never have their request body logged.
-var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true, "POST /v1/update": true, "POST /v1/input/stream": true, "POST /v1/pair/request": true}
+var noBodyRoutes = map[string]bool{"GET /v1/fs/file": true, "POST /v1/update": true, "POST /v1/update/viewer": true, "POST /v1/input/stream": true, "POST /v1/pair/request": true}
 
 // unauditedRoutes are served without a per-request audit entry because they
 // are polled (the viewer's thumbnails); rejected callers are still logged.

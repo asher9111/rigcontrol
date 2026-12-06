@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -35,6 +36,36 @@ type updateRow struct {
 	Machine string `json:"machine"`
 	Result  string `json:"result"` // updated | up_to_date | failed
 	Error   string `json:"error"`
+	// Viewer is how the rc-viewer.exe next to this rc.exe fared: updated |
+	// up_to_date | failed; "" when none was sent (no viewer here, or rc.exe
+	// failed).
+	Viewer      string `json:"viewer,omitempty"`
+	ViewerInUse bool   `json:"viewer_in_use,omitempty"` // open viewer windows keep the old one until reopened
+	ViewerError string `json:"viewer_error,omitempty"`
+}
+
+// line is the row as `rc update` prints it.
+func (r updateRow) line() string {
+	var s string
+	switch r.Result {
+	case "updated":
+		s = r.Machine + ": updated"
+	case "up_to_date":
+		s = r.Machine + ": up to date"
+	default:
+		return r.Machine + ": failed: " + r.Error
+	}
+	switch {
+	case r.Viewer == "updated" && r.ViewerInUse:
+		s += ", viewer updated (open viewer windows use it once reopened)"
+	case r.Viewer == "updated":
+		s += ", viewer updated"
+	case r.Viewer == "up_to_date":
+		s += ", viewer up to date"
+	case r.Viewer == "failed":
+		s += ", viewer failed: " + r.ViewerError
+	}
+	return s
 }
 
 // pushed is the exe `rc update` sends.
@@ -53,7 +84,11 @@ PC last) and restart its RigControl service with it. The machine checks the
 file's SHA-256, swaps it in and restarts; if the new version does not come up
 and answer within 60 seconds it puts the old one back by itself. A machine
 already running this exact build is reported "up to date" and left alone.
-Each machine is reported as "updated", "up to date" or "failed: <reason>".`,
+Each machine is reported as "updated", "up to date" or "failed: <reason>".
+
+The rc-viewer.exe next to this rc.exe goes along (after rc.exe): the machine
+puts it in place of its viewer. Viewer windows open there keep running the
+old one until they are closed and opened again.`,
 		Example: "  rc update rig\n  rc update --all",
 		Args:    UsageArgs(cobra.MaximumNArgs(1)),
 		RunE: withNode(opts, func(cmd *cobra.Command, n *node, args []string) error {
@@ -62,6 +97,10 @@ Each machine is reported as "updated", "up to date" or "failed: <reason>".`,
 			}
 			ctx := cmd.Context()
 			exe, err := ownExe()
+			if err != nil {
+				return err
+			}
+			viewer, hasViewer, err := ownViewer(exe.path)
 			if err != nil {
 				return err
 			}
@@ -87,22 +126,18 @@ Each machine is reported as "updated", "up to date" or "failed: <reason>".`,
 			reached, failed := 0, 0
 			for _, m := range names {
 				row, ok := updateMachine(ctx, n, m, exe, progress)
+				if hasViewer && row.Result != "failed" {
+					updateViewerOn(ctx, n, m, viewer, progress, &row)
+				}
 				rows = append(rows, row)
 				if ok {
 					reached++
 				}
-				if row.Result == "failed" {
+				if row.Result == "failed" || row.Viewer == "failed" {
 					failed++
 				}
 				if !opts.JSON {
-					switch row.Result {
-					case "updated":
-						fmt.Fprintf(out, "%s: updated\n", m)
-					case "up_to_date":
-						fmt.Fprintf(out, "%s: up to date\n", m)
-					default:
-						fmt.Fprintf(out, "%s: failed: %s\n", m, row.Error)
-					}
+					fmt.Fprintln(out, row.line())
 				}
 			}
 			if opts.JSON {
@@ -141,6 +176,53 @@ func ownExe() (pushed, error) {
 		return pushed{}, err
 	}
 	return pushed{path: path, sha: sha, version: headerVersion(peerapi.Version), size: fi.Size()}, nil
+}
+
+// ownViewer is the rc-viewer.exe next to rc.exe at exePath, with its hash;
+// ok is false when there is none.
+func ownViewer(exePath string) (v pushed, ok bool, err error) {
+	path := filepath.Join(filepath.Dir(exePath), update.ViewerExe)
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return pushed{}, false, nil
+	}
+	if err != nil {
+		return pushed{}, false, err
+	}
+	if fi.Size() > update.MaxSize {
+		return pushed{}, false, fmt.Errorf("%s is larger than %d MB", path, update.MaxSize>>20)
+	}
+	sha, err := update.HashFile(path)
+	if err != nil {
+		return pushed{}, false, err
+	}
+	return pushed{path: path, sha: sha, size: fi.Size()}, true, nil
+}
+
+// updateViewerOn sends viewer to machine m (which already runs this rc.exe)
+// and records the outcome in row.
+func updateViewerOn(ctx context.Context, n *node, m string, viewer pushed, progress io.Writer, row *updateRow) {
+	failWith := func(msg string) { row.Viewer, row.ViewerError = "failed", msg }
+	f, err := os.Open(viewer.path)
+	if err != nil {
+		failWith(err.Error())
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(progress, "%s: sending rc-viewer.exe (%s)\n", m, humanSize(uint64(viewer.size)))
+	uctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	res, err := n.client(m).UpdateViewer(uctx, f, viewer.size, viewer.sha)
+	cancel()
+	switch {
+	case errors.Is(err, peerapi.ErrViewerUnsupported):
+		failWith(m + " runs a RigControl that can't take a viewer update; run `rc update " + m + "` again")
+	case err != nil:
+		failWith(updateErr(err, m).Error())
+	case res.UpToDate:
+		row.Viewer = "up_to_date"
+	default:
+		row.Viewer, row.ViewerInUse = "updated", res.InUse
+	}
 }
 
 // headerVersion makes v fit the X-RC-Version header's token syntax.

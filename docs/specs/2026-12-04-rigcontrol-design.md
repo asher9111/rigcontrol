@@ -207,6 +207,9 @@ rc service install|uninstall|status
   `rc update <machine|--all>` pushes the caller's own `rc.exe` over the authenticated group channel,
   verified by SHA-256; only group members can push. The service stages it, a helper swaps the binary and restarts the
   service, and rolls back if the new service doesn't come up and answer within 60 s. Never automatic.
+  Since 0.3.6 it then sends the `rc-viewer.exe` next to the caller's `rc.exe` (`POST /v1/update/viewer`,
+  same checks): the node puts it in place at once, moving a running viewer's file aside (Windows allows
+  renaming a running exe), so open viewer windows keep the old one until reopened. Nothing restarts.
 - Human-readable tables by default, `--json` everywhere (stable field names, one JSON document per
   command; long operations emit JSON-lines progress events with `--json`).
 - Exit codes: 0 ok, 1 error, 2 usage, 3 machine unreachable, 4 partial transfer failure.
@@ -292,7 +295,7 @@ and never queue stale frames on a slow (Wi-Fi) link.
 - **Audit:** live sessions log start/stop, duration and bytes — never keystrokes or clipboard text.
 - **Settings:** `%APPDATA%\RigControl\viewer.json` (theme, quality, fps, window sizes).
 - **Not in Plan 3:** terminal (Plan 4: ConPTY + a terminal pane), H.264, whole-desktop live view,
-  `rc update` carrying the viewer (re-run install to update it), file drag-and-drop from Explorer.
+  file drag-and-drop from Explorer. (`rc update` carries the viewer since 0.3.6.)
 
 ### 7.2 Easy pairing (owner decision 2026-12-05: "Option A")
 

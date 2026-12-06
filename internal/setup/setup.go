@@ -99,10 +99,10 @@ type System struct {
 	// OpenViewer starts exe (rc-viewer.exe) with args for the user who is
 	// logged in at this PC, not elevated like this setup, and does not wait.
 	OpenViewer func(exe string, args []string) error
-	CopyFile  func(src, dst string) error
-	Remove    func(path string) error // a file or an empty folder
-	RemoveAll func(dir string) error
-	Sleep     func(time.Duration)
+	CopyFile   func(src, dst string) error
+	Remove     func(path string) error // a file or an empty folder
+	RemoveAll  func(dir string) error
+	Sleep      func(time.Duration)
 	// DeleteAtReboot has Windows delete path (a file or an empty folder)
 	// at the next restart.
 	DeleteAtReboot func(path string) error
@@ -493,7 +493,8 @@ func cleanUpSelf(s *System) {
 func isProgramFile(name string) bool {
 	n := strings.ToLower(name)
 	switch n {
-	case rcExe, viewerExe, setupExe, "rc.old.exe", "rc.failed.exe", "rc.new.exe", "rc.new.exe.part", "update.lock":
+	case rcExe, viewerExe, setupExe, "rc.old.exe", "rc.failed.exe", "rc.new.exe", "rc.new.exe.part", "update.lock",
+		"rc-viewer.new.exe", "rc-viewer.new.exe.part":
 		return true
 	}
 	if strings.HasSuffix(n, ".old") {

@@ -284,6 +284,7 @@ var allProgramFiles = []string{
 	"rc.exe", "rc-viewer.exe", "rc-setup.exe",
 	"rc.exe.old", "rc-viewer.exe.old", "rc.old.exe", "rc.failed.exe", "rc.trash.1733400000.exe",
 	"rc-123456.exe.tmp", "rc.new.exe", "rc.new.exe.part", "update.lock",
+	"rc-viewer.new.exe", "rc-viewer.new.exe.part", // a viewer update cut short
 }
 
 func TestUninstallFromTemp_RemovesProgramFolder(t *testing.T) {

@@ -111,7 +111,7 @@ func Swap(c Controller, fs FS, dir, expectSHA string, wait time.Duration) error 
 	if err := fs.Link(cur, old); err != nil {
 		return restartOld(fmt.Errorf("back up %s: %w", cur, err))
 	}
-	if err := replace(fs, dir, staged, cur); err != nil {
+	if _, err := replace(fs, dir, staged, cur); err != nil {
 		return restartOld(fmt.Errorf("put the new version in place: %w", err))
 	}
 
@@ -127,25 +127,26 @@ func Swap(c Controller, fs FS, dir, expectSHA string, wait time.Duration) error 
 }
 
 // replace renames src over dst. If dst cannot be replaced (a running
-// program holds it), dst is first moved aside to a trash name; if src still
-// cannot take its place, dst is moved back, so dst never stays missing.
-func replace(fs FS, dir, src, dst string) error {
-	err := fs.Rename(src, dst)
+// program holds it), dst is first moved aside to a trash name (movedAside);
+// if src still cannot take its place, dst is moved back, so dst never stays
+// missing.
+func replace(fs FS, dir, src, dst string) (movedAside bool, err error) {
+	err = fs.Rename(src, dst)
 	if err == nil {
-		return nil
+		return false, nil
 	}
 	aside := trashName(dir)
 	if aerr := fs.Rename(dst, aside); aerr != nil {
-		return err
+		return false, err
 	}
 	if err := fs.Rename(src, dst); err != nil {
 		if berr := fs.Rename(aside, dst); berr != nil {
-			return fmt.Errorf("%w; %s could not be put back from %s: %v", err, dst, aside, berr)
+			return false, fmt.Errorf("%w; %s could not be put back from %s: %v", err, dst, aside, berr)
 		}
-		return err
+		return false, err
 	}
 	logf("update: %s was in use; moved it aside as %s", dst, aside)
-	return nil
+	return true, nil
 }
 
 // Discard gets rid of a staged <dir>\rc.new.exe (the swap helper's own
@@ -206,7 +207,7 @@ func rollback(c Controller, fs FS, dir, oldSHA string, wait time.Duration, cause
 	if err := fs.Link(cur, failed); err != nil {
 		logf("update: keep the failed version as %s: %v", failed, err)
 	}
-	if err := replace(fs, dir, old, cur); err != nil {
+	if _, err := replace(fs, dir, old, cur); err != nil {
 		// rc.exe is still the failed build: start it anyway, something
 		// must answer.
 		err = fmt.Errorf("restore %s: %w", cur, err)
